@@ -4,6 +4,8 @@ description = "Hôte de plugins CLAP : recherche, chargement, réglages et fenê
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]
