@@ -1,3 +1,4 @@
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 use crate::clip::AudioClip;
@@ -14,6 +15,19 @@ pub struct Region {
     /// Premier échantillon lu dans le clip.
     pub offset: usize,
     pub length: usize,
+    /// Durée des fondus choisis par l'utilisateur ; 0 : aucun.
+    pub fade_in: usize,
+    pub fade_out: usize,
+}
+
+/// Gain d'un fondu selon son avancement, de 0 à 1. Puissance constante : deux
+/// clips différents qui se croisent gardent le même volume.
+pub fn fade_curve(progress: f32) -> f32 {
+    if progress >= 1.0 {
+        1.0
+    } else {
+        (progress.max(0.0) * FRAC_PI_2).sin()
+    }
 }
 
 impl Region {
@@ -33,8 +47,9 @@ impl Region {
 #[derive(Debug)]
 struct PlacedRegion {
     region: Region,
-    fade_in: bool,
-    fade_out: bool,
+    /// Fondu très court contre les clics, à défaut de fondu choisi.
+    soft_start: bool,
+    soft_end: bool,
 }
 
 /// Contenu d'une piste, immuable : modifier une piste, c'est lui donner une
@@ -53,14 +68,20 @@ impl Playlist {
         for region in &mut regions {
             region.offset = region.offset.min(region.clip.frames());
             region.length = region.length.min(region.clip.frames() - region.offset);
+            // Un fondu choisi mais minuscule ne doit pas réintroduire un clic.
+            for fade in [&mut region.fade_in, &mut region.fade_out] {
+                if *fade > 0 {
+                    *fade = (*fade).max(EDGE_FADE_FRAMES);
+                }
+            }
         }
         regions.retain(|region| region.length > 0);
         let placed = regions
             .iter()
             .map(|region| PlacedRegion {
-                fade_in: region.offset > 0
+                soft_start: region.offset > 0
                     && !regions.iter().any(|other| other.continues_into(region)),
-                fade_out: region.offset + region.length < region.clip.frames()
+                soft_end: region.offset + region.length < region.clip.frames()
                     && !regions.iter().any(|other| region.continues_into(other)),
                 region: region.clone(),
             })
@@ -79,6 +100,8 @@ impl Playlist {
             start,
             offset: 0,
             length,
+            fade_in: 0,
+            fade_out: 0,
         }])
     }
 
@@ -126,15 +149,18 @@ impl Playlist {
 impl PlacedRegion {
     #[inline]
     fn edge_gain(&self, frame: usize) -> f32 {
-        let ramp = |distance: usize| (distance as f32 / EDGE_FADE_FRAMES as f32).min(1.0);
-        let mut gain = 1.0;
-        if self.fade_in {
-            gain *= ramp(frame);
-        }
-        if self.fade_out {
-            gain *= ramp(self.region.length - 1 - frame);
-        }
-        gain
+        let edge = |distance: usize, fade: usize, soft: bool| {
+            if fade > 0 {
+                fade_curve(distance as f32 / fade as f32)
+            } else if soft {
+                (distance as f32 / EDGE_FADE_FRAMES as f32).min(1.0)
+            } else {
+                1.0
+            }
+        };
+        let region = &self.region;
+        edge(frame, region.fade_in, self.soft_start)
+            * edge(region.length - 1 - frame, region.fade_out, self.soft_end)
     }
 }
 
@@ -148,6 +174,8 @@ mod tests {
             start,
             offset,
             length,
+            fade_in: 0,
+            fade_out: 0,
         }
     }
 
@@ -178,6 +206,21 @@ mod tests {
         assert!(step < 0.01, "saut de {step}");
         assert_eq!(output[500], 1.0);
         assert_eq!(output[1_000], 0.0);
+    }
+
+    #[test]
+    fn chosen_fades_follow_the_curve() {
+        let clip = Arc::new(AudioClip::mono(vec![1.0; 10_000]));
+        let faded = Region {
+            fade_in: 4_000,
+            fade_out: 2_000,
+            ..region(&clip, 0, 0, 10_000)
+        };
+        let output = render(&Playlist::new(vec![faded]), 10_000);
+        assert_eq!((output[0], output[5_000], output[9_999]), (0.0, 1.0, 0.0));
+        // À mi-parcours : -3 dB.
+        assert!((output[2_000] - 0.5_f32.sqrt()).abs() < 1.0e-4);
+        assert!((output[8_999] - 0.5_f32.sqrt()).abs() < 1.0e-4);
     }
 
     #[test]

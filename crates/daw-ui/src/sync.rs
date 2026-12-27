@@ -230,7 +230,7 @@ mod tests {
             output
         };
         let whole = render(&project);
-        project.split_at(0.25, None);
+        project.split_at(0.25, &Default::default());
         assert_eq!(render(&project), whole, "couper est inaudible");
 
         project.clip_mut(2).unwrap().start = 1.0;

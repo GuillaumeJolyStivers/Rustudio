@@ -1,9 +1,10 @@
 //! Modèle du projet : source de vérité de l'interface, enregistrée telle quelle.
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use daw_core::{DEFAULT_TEMPO, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp};
+use daw_core::{DEFAULT_TEMPO, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve};
 use serde::{Deserialize, Serialize};
 
 use crate::media::LoadedAudio;
@@ -16,7 +17,11 @@ pub const MIN_CLIP_SECONDS: f64 = 0.01;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
 const MAX_START_SECONDS: f64 = 86_400.0;
 
-const FILE_VERSION: u32 = 1;
+/// 2 : fondus des clips.
+const FILE_VERSION: u32 = 2;
+
+/// Identifiants des clips choisis.
+pub type Selection = BTreeSet<u64>;
 
 pub fn fader_gain(db: f32) -> f32 {
     if db <= GAIN_FLOOR_DB {
@@ -37,11 +42,34 @@ pub struct Clip {
     /// Début de la portion dans le fichier.
     pub offset: f64,
     pub length: f64,
+    /// Durée des fondus.
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
 }
 
 impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.length
+    }
+
+    /// Garde les fondus dans le clip, sans qu'ils se chevauchent.
+    pub fn limit_fades(&mut self) {
+        self.fade_in = self.fade_in.clamp(0.0, self.length);
+        self.fade_out = self.fade_out.clamp(0.0, self.length - self.fade_in);
+    }
+
+    /// Gain des fondus à `time` secondes du début du clip.
+    pub fn fade_gain(&self, time: f64) -> f32 {
+        let edge = |distance: f64, fade: f64| {
+            if fade > 0.0 {
+                fade_curve((distance / fade) as f32)
+            } else {
+                1.0
+            }
+        };
+        edge(time, self.fade_in) * edge(self.length - time, self.fade_out)
     }
 
     pub fn region(&self, audio: &LoadedAudio) -> Region {
@@ -53,6 +81,8 @@ impl Clip {
             offset: frames(self.offset) as usize,
             // Calculée depuis la fin : deux clips jointifs le restent.
             length: (frames(self.end()) - start) as usize,
+            fade_in: frames(self.fade_in) as usize,
+            fade_out: frames(self.fade_out) as usize,
         }
     }
 }
@@ -81,6 +111,25 @@ impl Default for Project {
             master_db: 0.0,
             tracks: Vec::new(),
         }
+    }
+}
+
+/// Clips copiés, indépendants du projet d'où ils viennent.
+#[derive(Default)]
+pub struct Clipboard {
+    /// Rang de la piste et clip, placé par rapport au premier.
+    clips: Vec<(usize, Clip)>,
+    /// Du début du premier clip à la fin du dernier.
+    length: f64,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn clips(&self) -> impl Iterator<Item = &Clip> {
+        self.clips.iter().map(|(_, clip)| clip)
     }
 }
 
@@ -116,10 +165,20 @@ impl Project {
         Some(&mut self.tracks[track].clips[clip])
     }
 
-    pub fn remove_clip(&mut self, id: u64) {
-        if let Some((track, clip)) = self.find(id) {
-            self.tracks[track].clips.remove(clip);
+    pub fn remove_clips(&mut self, selection: &Selection) {
+        for track in &mut self.tracks {
+            track.clips.retain(|clip| !selection.contains(&clip.id));
         }
+    }
+
+    /// Clips choisis, avec le rang de leur piste.
+    pub fn selected_clips(&self, selection: &Selection) -> Vec<(usize, Clip)> {
+        let tracks = self.tracks.iter().enumerate();
+        tracks
+            .flat_map(|(index, track)| track.clips.iter().map(move |clip| (index, clip)))
+            .filter(|(_, clip)| selection.contains(&clip.id))
+            .map(|(index, clip)| (index, clip.clone()))
+            .collect()
     }
 
     pub fn move_to_track(&mut self, id: u64, target: usize) {
@@ -132,44 +191,90 @@ impl Project {
         }
     }
 
-    /// Copie le clip juste après lui-même et renvoie l'identifiant de la copie.
-    pub fn duplicate_clip(&mut self, id: u64) -> Option<u64> {
-        let (track, clip) = self.find(id)?;
-        let original = &self.tracks[track].clips[clip];
-        let copy = Clip {
-            id: self.next_id(),
-            start: original.end(),
-            ..original.clone()
-        };
-        let id = copy.id;
-        self.tracks[track].clips.push(copy);
-        Some(id)
+    pub fn copy(&self, selection: &Selection) -> Clipboard {
+        let mut clips = self.selected_clips(selection);
+        let starts = clips.iter().map(|(_, clip)| clip.start);
+        let start = starts.fold(f64::INFINITY, f64::min);
+        for (_, clip) in &mut clips {
+            clip.start -= start;
+        }
+        let length = clips.iter().map(|(_, clip)| clip.end());
+        Clipboard {
+            length: length.fold(0.0, f64::max),
+            clips,
+        }
     }
 
-    /// Coupe en deux le clip `selected` s'il passe sous `time`, sinon tous les
-    /// clips qui y passent. La partie gauche garde l'identifiant.
-    pub fn split_at(&mut self, time: f64, selected: Option<u64>) {
+    /// Colle à `time`, chaque clip sur la piste de même rang que l'original.
+    /// Crée les pistes manquantes. Renvoie les nouveaux clips.
+    pub fn paste(&mut self, clipboard: &Clipboard, time: f64) -> Selection {
+        let mut pasted = Selection::new();
+        for (track, clip) in &clipboard.clips {
+            while self.tracks.len() <= *track {
+                self.add_track();
+            }
+            let id = self.next_id();
+            self.tracks[*track].clips.push(Clip {
+                id,
+                start: time + clip.start,
+                ..clip.clone()
+            });
+            pasted.insert(id);
+        }
+        pasted
+    }
+
+    /// Copie les clips choisis juste après eux-mêmes et renvoie les copies.
+    pub fn duplicate(&mut self, selection: &Selection) -> Selection {
+        let copy = self.copy(selection);
+        let originals = self.clips().filter(|clip| selection.contains(&clip.id));
+        let start = originals
+            .map(|clip| clip.start)
+            .fold(f64::INFINITY, f64::min);
+        self.paste(&copy, start + copy.length)
+    }
+
+    /// Ajoute une piste vide, dans la limite permise.
+    pub fn add_track(&mut self) {
+        if self.tracks.len() < MAX_TRACKS {
+            self.tracks.push(Track {
+                name: format!("Piste {}", self.tracks.len() + 1),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Scinde les clips choisis qui passent sous `time` ; s'il n'y en a aucun,
+    /// tous les clips qui y passent. La partie gauche garde l'identifiant.
+    pub fn split_at(&mut self, time: f64, selection: &Selection) {
         let crosses = |clip: &Clip| {
             time - clip.start >= MIN_CLIP_SECONDS && clip.end() - time >= MIN_CLIP_SECONDS
         };
-        let only = selected.filter(|id| self.clips().any(|clip| clip.id == *id && crosses(clip)));
+        let restricted = self
+            .clips()
+            .any(|clip| selection.contains(&clip.id) && crosses(clip));
         let mut next_id = self.next_id();
         for track in &mut self.tracks {
             let mut created = Vec::new();
             for clip in &mut track.clips {
-                if !crosses(clip) || only.is_some_and(|id| id != clip.id) {
+                if !crosses(clip) || (restricted && !selection.contains(&clip.id)) {
                     continue;
                 }
                 let left = time - clip.start;
-                created.push(Clip {
+                let mut right = Clip {
                     id: next_id,
-                    source: clip.source.clone(),
                     start: time,
                     offset: clip.offset + left,
                     length: clip.length - left,
-                });
+                    fade_in: 0.0,
+                    ..clip.clone()
+                };
+                right.limit_fades();
+                created.push(right);
                 next_id += 1;
                 clip.length = left;
+                clip.fade_out = 0.0;
+                clip.limit_fades();
             }
             track.clips.append(&mut created);
         }
@@ -234,6 +339,7 @@ impl Project {
                 clip.start = clip.start.clamp(0.0, MAX_START_SECONDS);
                 clip.offset = clip.offset.max(0.0);
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
+                clip.limit_fades();
             }
         }
     }
@@ -250,6 +356,8 @@ pub mod tests {
             start,
             offset: 0.0,
             length,
+            fade_in: 0.0,
+            fade_out: 0.0,
         }
     }
 
@@ -273,7 +381,7 @@ pub mod tests {
         let base = project(vec![vec![clip(1, 0.0, 4.0)], vec![clip(2, 1.0, 4.0)]]);
 
         let mut one = base.clone();
-        one.split_at(3.0, Some(2));
+        one.split_at(3.0, &Selection::from([2]));
         assert_eq!(one.tracks[0].clips.len(), 1);
         let [left, right] = &one.tracks[1].clips[..] else {
             panic!("{one:?}");
@@ -285,22 +393,68 @@ pub mod tests {
         );
 
         let mut all = base.clone();
-        all.split_at(3.0, None);
+        all.split_at(3.0, &Selection::new());
         assert_eq!(all.clips().count(), 4);
 
         let mut none = base.clone();
-        none.split_at(0.0, None);
+        none.split_at(0.0, &Selection::new());
         assert_eq!(none, base);
     }
 
     #[test]
-    fn duplicate_follows_the_original() {
-        let mut project = project(vec![vec![clip(7, 1.0, 2.0)]]);
-        assert_eq!(project.duplicate_clip(7), Some(8));
-        assert_eq!(project.clip_mut(8).unwrap().start, 3.0);
-        project.remove_clip(7);
-        assert_eq!(project.clips().count(), 1);
-        assert_eq!(project.duplicate_clip(7), None);
+    fn duplicates_follow_the_whole_selection() {
+        let mut project = project(vec![vec![clip(7, 1.0, 2.0)], vec![clip(3, 2.0, 4.0)]]);
+        // La sélection va de 1 à 6 s : les copies sont décalées de 5 s.
+        let copies = project.duplicate(&Selection::from([3, 7]));
+        assert_eq!(copies, Selection::from([8, 9]));
+        assert_eq!(project.tracks[0].clips[1].start, 6.0);
+        assert_eq!(project.tracks[1].clips[1].start, 7.0);
+        project.remove_clips(&Selection::from([3, 7]));
+        assert_eq!(project.clips().count(), 2);
+        assert!(project.duplicate(&Selection::new()).is_empty());
+        assert_eq!(project.clips().count(), 2);
+    }
+
+    #[test]
+    fn pasting_keeps_the_layout_and_adds_missing_tracks() {
+        let mut source = project(vec![
+            vec![clip(1, 5.0, 1.0)],
+            vec![],
+            vec![clip(2, 6.0, 1.0)],
+        ]);
+        source.tracks[0].clips[0].fade_in = 0.5;
+        let clipboard = source.copy(&Selection::from([1, 2]));
+
+        let mut target = project(vec![vec![clip(1, 0.0, 1.0)]]);
+        let pasted = target.paste(&clipboard, 10.0);
+        assert_eq!(pasted, Selection::from([2, 3]));
+        assert_eq!(target.tracks.len(), 3);
+        let first = &target.tracks[0].clips[1];
+        assert_eq!((first.start, first.fade_in), (10.0, 0.5));
+        assert_eq!(target.tracks[2].clips[0].start, 11.0);
+        assert_eq!(target.paste(&clipboard, 20.0).len(), 2);
+    }
+
+    #[test]
+    fn splitting_keeps_each_fade_on_its_side() {
+        let mut project = project(vec![vec![clip(1, 0.0, 4.0)]]);
+        project.tracks[0].clips[0].fade_in = 3.0;
+        project.tracks[0].clips[0].fade_out = 1.0;
+        project.split_at(2.0, &Selection::new());
+        let [left, right] = &project.tracks[0].clips[..] else {
+            panic!("{project:?}");
+        };
+        assert_eq!((left.fade_in, left.fade_out), (2.0, 0.0));
+        assert_eq!((right.fade_in, right.fade_out), (0.0, 1.0));
+    }
+
+    #[test]
+    fn projects_without_fades_still_open() {
+        let json = r#"{"version":1,"project":{"tempo":120,"master_db":0,"tracks":[{"name":"A",
+            "gain_db":0,"pan":0,"muted":false,"soloed":false,
+            "clips":[{"source":"a.wav","start":0,"offset":0,"length":2}]}]}}"#;
+        let file: ProjectFile = serde_json::from_str(json).unwrap();
+        assert_eq!(file.project.clips().next().unwrap().fade_in, 0.0);
     }
 
     #[test]

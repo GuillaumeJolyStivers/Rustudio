@@ -1,6 +1,7 @@
 //! Tranche de mixage d'une piste, affichée à gauche de son couloir.
 
-use eframe::egui::{Button, Color32, Label, RichText, Slider, Ui};
+use eframe::egui::text::{CCursor, CCursorRange};
+use eframe::egui::{Button, Color32, Key, Label, RichText, Sense, Slider, TextEdit, Ui};
 
 use crate::peak_meter::PeakMeter;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, Track};
@@ -16,8 +17,7 @@ pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter) -> bool {
         let name_width = ui.available_width() - 100.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
-            ui.add(Label::new(RichText::new(&track.name).strong()).truncate())
-                .on_hover_text(&track.name);
+            name(ui, &mut track.name);
         });
         toggle(ui, &mut track.muted, "M", "Muet", MUTE_COLOR);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
@@ -43,6 +43,56 @@ pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter) -> bool {
     });
     meter.show_compact(ui);
     remove
+}
+
+/// Saisie d'un nouveau nom.
+#[derive(Clone)]
+struct Renaming {
+    text: String,
+    focused: bool,
+}
+
+/// Nom de la piste ; double-clic pour le modifier. Entrée ou clic ailleurs
+/// valide, Échap abandonne.
+fn name(ui: &mut Ui, name: &mut String) {
+    let id = ui.scope_id().with("rename");
+    let Some(mut renaming) = ui.data(|data| data.get_temp::<Renaming>(id)) else {
+        let label = Label::new(RichText::new(name.as_str()).strong())
+            .truncate()
+            .selectable(false)
+            .sense(Sense::click());
+        let hint = format!("{name}\nDouble-clic pour renommer");
+        if ui.add(label).on_hover_text(hint).double_clicked() {
+            let renaming = Renaming {
+                text: name.clone(),
+                focused: false,
+            };
+            ui.data_mut(|data| data.insert_temp(id, renaming));
+        }
+        return;
+    };
+    let mut output = TextEdit::singleline(&mut renaming.text)
+        .desired_width(f32::INFINITY)
+        .show(ui);
+    let response = output.response.response;
+    if !renaming.focused {
+        renaming.focused = true;
+        response.request_focus();
+        // Taper remplace l'ancien nom.
+        let end = CCursor::new(renaming.text.chars().count());
+        let all = CCursorRange::two(CCursor::new(0), end);
+        output.state.cursor.set_char_range(Some(all));
+        output.state.store(ui.ctx(), response.id);
+    } else if !response.has_focus() {
+        let cancelled = ui.input(|input| input.key_pressed(Key::Escape));
+        let text = renaming.text.trim();
+        if !cancelled && !text.is_empty() {
+            *name = text.to_owned();
+        }
+        ui.data_mut(|data| data.remove::<Renaming>(id));
+        return;
+    }
+    ui.data_mut(|data| data.insert_temp(id, renaming));
 }
 
 /// Curseur de volume en dB ; double-clic pour revenir à 0.
@@ -99,6 +149,56 @@ fn parse_pan(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{
+        Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2,
+    };
+
+    /// Double-clique sur le nom, tape « Voix » puis appuie sur `key`.
+    fn rename(key: Key) -> String {
+        let ctx = Context::default();
+        let mut track_name = "Piste".to_owned();
+        let mut clock = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            clock += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                time: Some(clock),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| name(ui, &mut track_name))
+                .drop_without_applying_deltas();
+        };
+        let pos = pos2(12.0, 12.0);
+        let modifiers = Modifiers::NONE;
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false, true, false] {
+            frame(vec![button(pressed)]);
+        }
+        frame(vec![]);
+        frame(vec![Event::Text(" Voix ".to_owned())]);
+        frame(vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        frame(vec![]);
+        track_name
+    }
+
+    #[test]
+    fn double_click_renames_and_escape_cancels() {
+        assert_eq!(rename(Key::Enter), "Voix");
+        assert_eq!(rename(Key::Escape), "Piste");
+    }
 
     #[test]
     fn pan_text_round_trips() {

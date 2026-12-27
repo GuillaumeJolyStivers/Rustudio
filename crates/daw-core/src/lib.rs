@@ -21,5 +21,5 @@ pub use engine::{
 };
 pub use meter::{MeterFrame, StereoPeak};
 pub use offline::render_offline;
-pub use playlist::{Playlist, Region};
+pub use playlist::{Playlist, Region, fade_curve};
 pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};

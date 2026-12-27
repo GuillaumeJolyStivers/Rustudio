@@ -2,13 +2,14 @@
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Mesh, Painter, Rect, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
+    PointerButton, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2,
+    vec2,
 };
 
 use crate::media::{LoadedAudio, Media, file_name};
 use crate::peak_meter::PeakMeter;
-use crate::project::{Clip, MIN_CLIP_SECONDS, Project};
+use crate::project::{Clip, MIN_CLIP_SECONDS, Project, Selection};
 use crate::strip;
 
 const STRIP_WIDTH: f32 = 230.0;
@@ -45,19 +46,102 @@ pub struct Playback {
     pub playhead: f64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum DragKind {
+    /// Déplace toute la sélection ; les autres gestes ne touchent qu'un clip.
     Move,
     TrimStart,
     TrimEnd,
+    FadeIn,
+    FadeOut,
 }
 
 struct ClipDrag {
     kind: DragKind,
-    /// Le clip avant le geste : tout est recalculé depuis lui.
+    /// Le clip attrapé, avant le geste : tout est recalculé depuis lui.
     original: Clip,
+    /// Toute la sélection avant le geste, avec le rang des pistes.
+    group: Vec<(usize, Clip)>,
     /// Instant attrapé par la souris.
     grabbed: f64,
+}
+
+impl ClipDrag {
+    /// Décale la sélection en bloc, sans la déformer aux limites du projet.
+    /// `row` : piste visée par le clip attrapé.
+    fn move_clips(&self, project: &mut Project, shift: f64, row: isize) {
+        let mut first = f64::INFINITY;
+        let (mut top, mut bottom, mut grabbed_row) = (usize::MAX, 0, 0);
+        for (track, clip) in &self.group {
+            first = first.min(clip.start);
+            top = top.min(*track);
+            bottom = bottom.max(*track);
+            if clip.id == self.original.id {
+                grabbed_row = *track as isize;
+            }
+        }
+        let highest = -(top as isize);
+        let lowest = project.tracks.len() as isize - 1 - bottom as isize;
+        if self.group.is_empty() || lowest < highest {
+            return;
+        }
+        let shift = shift.max(-first);
+        let rows = (row - grabbed_row).clamp(highest, lowest);
+        for (track, original) in &self.group {
+            if let Some(clip) = project.clip_mut(original.id) {
+                clip.start = original.start + shift;
+            }
+            project.move_to_track(original.id, track.saturating_add_signed(rows));
+        }
+    }
+
+    /// Rogne le clip attrapé ou règle un de ses fondus. `available` : durée du
+    /// fichier après le début du clip, si elle est connue.
+    fn reshape(
+        &self,
+        clip: &mut Clip,
+        moved: f64,
+        place: impl Fn(f64) -> f64,
+        available: Option<f64>,
+    ) {
+        let original = &self.original;
+        *clip = original.clone();
+        match self.kind {
+            DragKind::Move => {}
+            DragKind::TrimStart => {
+                // Sans dépasser le début du fichier ni celui de la timeline.
+                let earliest = (original.start - original.offset).max(0.0);
+                let latest = original.end() - MIN_CLIP_SECONDS;
+                let start = place(original.start + moved).max(earliest).min(latest);
+                clip.start = start;
+                clip.offset = original.offset + (start - original.start);
+                clip.length = original.end() - start;
+            }
+            DragKind::TrimEnd => {
+                let end = place(original.end() + moved);
+                clip.length = (end - original.start)
+                    .min(available.unwrap_or(original.length))
+                    .max(MIN_CLIP_SECONDS);
+            }
+            // Un fondu s'arrête là où commence l'autre.
+            DragKind::FadeIn => {
+                clip.fade_in = (original.fade_in + moved)
+                    .min(original.length - original.fade_out)
+                    .max(0.0);
+            }
+            DragKind::FadeOut => clip.fade_out = original.fade_out - moved,
+        }
+        clip.limit_fades();
+    }
+}
+
+/// Rectangle de sélection en cours, ancré au contenu et non à l'écran.
+struct Marquee {
+    time: f64,
+    /// Depuis le haut de la première piste.
+    y: f32,
+    /// Sélection conservée (Ctrl ou Maj).
+    before: Selection,
 }
 
 /// Zoom, défilement et geste en cours.
@@ -70,9 +154,10 @@ pub struct Timeline {
     width: f64,
     playhead_was_visible: bool,
     drag: Option<ClipDrag>,
+    marquee: Option<Marquee>,
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
-    pub selected: Option<u64>,
+    pub selected: Selection,
 }
 
 impl Timeline {
@@ -83,8 +168,9 @@ impl Timeline {
             width: 600.0,
             playhead_was_visible: true,
             drag: None,
+            marquee: None,
             rows_top: 0.0,
-            selected: None,
+            selected: Selection::new(),
         }
     }
 
@@ -153,6 +239,8 @@ impl Timeline {
         self.navigate(ui, lanes);
         self.follow(playback);
         self.apply_drag(ui, lanes, project, media);
+        // Annuler ou supprimer une piste a pu faire disparaître des clips.
+        self.selected.retain(|id| project.find(*id).is_some());
 
         let (row, _) = ui.allocate_exact_size(vec2(area.width(), RULER_HEIGHT), Sense::hover());
         let ruler = row.with_min_x(lanes.left());
@@ -191,7 +279,16 @@ impl Timeline {
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
                     ui.painter().hline(row.x_range(), row.bottom(), line);
                 }
+                // Le vide sous la dernière piste réagit comme un couloir.
+                let below = lanes.with_min_y(ui.cursor().top());
+                if below.is_positive() {
+                    seek = self
+                        .background(ui, below, ui.scope_id().with("below"))
+                        .or(seek);
+                }
             });
+        let rows = lanes.with_min_y(ruler.bottom());
+        self.apply_marquee(ui, rows, project);
         if let Some(index) = removed {
             project.tracks.remove(index);
         }
@@ -225,10 +322,9 @@ impl Timeline {
                 input.pointer.primary_down(),
             )
         });
-        let original = &drag.original;
-        let tempo = project.tempo;
-        if let (Some(pointer), Some(clip)) = (pointer, project.clip_mut(original.id)) {
+        if let Some(pointer) = pointer {
             let moved = self.raw_time(lanes, pointer.x) - drag.grabbed;
+            let tempo = project.tempo;
             let place = |time: f64| {
                 if free {
                     time
@@ -236,34 +332,93 @@ impl Timeline {
                     snap_to_beat(time, tempo)
                 }
             };
-            match drag.kind {
-                DragKind::Move => {
-                    clip.start = place(original.start + moved).max(0.0);
-                    let row = ((pointer.y - self.rows_top) / LANE_HEIGHT).max(0.0) as usize;
-                    let row = row.min(project.tracks.len() - 1);
-                    project.move_to_track(original.id, row);
-                }
-                DragKind::TrimStart => {
-                    // Sans dépasser le début du fichier ni celui de la timeline.
-                    let earliest = (original.start - original.offset).max(0.0);
-                    let latest = original.end() - MIN_CLIP_SECONDS;
-                    let start = place(original.start + moved).max(earliest).min(latest);
-                    clip.start = start;
-                    clip.offset = original.offset + (start - original.start);
-                    clip.length = original.end() - start;
-                }
-                DragKind::TrimEnd => {
-                    let available = media
-                        .get(&original.source)
-                        .map_or(original.length, |audio| audio.duration() - original.offset);
-                    let end = place(original.end() + moved);
-                    clip.length = (end - original.start).min(available).max(MIN_CLIP_SECONDS);
-                }
+            if drag.kind == DragKind::Move {
+                let shift = place(drag.original.start + moved) - drag.original.start;
+                let row = ((pointer.y - self.rows_top) / LANE_HEIGHT).max(0.0) as isize;
+                drag.move_clips(project, shift, row);
+            } else if let Some(clip) = project.clip_mut(drag.original.id) {
+                let available = media
+                    .get(&clip.source)
+                    .map(|audio| audio.duration() - drag.original.offset);
+                drag.reshape(clip, moved, place, available);
             }
         }
         if !down {
             self.drag = None;
         }
+    }
+
+    /// Fond des couloirs : clic pour placer la lecture et vider la sélection,
+    /// glisser pour tracer un rectangle, bouton du milieu pour défiler.
+    fn background(&mut self, ui: &Ui, rect: Rect, id: Id) -> Option<f64> {
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        if response.dragged_by(PointerButton::Middle) {
+            self.pan(f64::from(response.drag_delta().x));
+        }
+        let (origin, extend) =
+            ui.input(|input| (input.pointer.press_origin(), extends_selection(input)));
+        if response.drag_started_by(PointerButton::Primary)
+            && let Some(origin) = origin
+        {
+            if !extend {
+                self.selected.clear();
+            }
+            self.marquee = Some(Marquee {
+                time: self.raw_time(rect, origin.x),
+                y: origin.y - self.rows_top,
+                before: self.selected.clone(),
+            });
+        }
+        if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            if !extend {
+                self.selected.clear();
+            }
+            return Some(self.time(rect, pointer.x));
+        }
+        None
+    }
+
+    /// Choisit les clips touchés par le rectangle et le dessine.
+    fn apply_marquee(&mut self, ui: &Ui, lanes: Rect, project: &Project) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        let (pointer, down) =
+            ui.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
+        if let Some(pointer) = pointer {
+            let origin = pos2(self.x(lanes, marquee.time), self.rows_top + marquee.y);
+            let area = Rect::from_two_pos(origin, pointer);
+            self.selected = marquee.before.clone();
+            for (index, track) in project.tracks.iter().enumerate() {
+                let top = self.rows_top + index as f32 * LANE_HEIGHT;
+                let row = lanes.with_min_y(top).with_max_y(top + LANE_HEIGHT);
+                for clip in &track.clips {
+                    if self.clip_rect(row, clip).intersects(area) {
+                        self.selected.insert(clip.id);
+                    }
+                }
+            }
+            let color = ui.visuals().selection.bg_fill;
+            ui.painter_at(lanes).rect(
+                area,
+                CornerRadius::ZERO,
+                color.gamma_multiply(0.25),
+                Stroke::new(1.0, color),
+                StrokeKind::Inside,
+            );
+        }
+        if !down {
+            self.marquee = None;
+        }
+    }
+
+    fn clip_rect(&self, lane: Rect, clip: &Clip) -> Rect {
+        Rect::from_x_y_ranges(
+            self.x(lane, clip.start)..=self.x(lane, clip.end()),
+            lane.top() + 4.0..=lane.bottom() - 4.0,
+        )
     }
 
     /// Ctrl + molette : zoom. Maj + molette ou pavé tactile : défilement.
@@ -296,22 +451,8 @@ impl Timeline {
         media: &Media,
         beats: &[Beat],
     ) -> Option<f64> {
-        let mut seek = None;
         // Le fond avant les clips : egui donne la priorité au dernier déclaré.
-        let background = ui.interact(
-            lane,
-            ui.scope_id().with(("lane", index)),
-            Sense::click_and_drag(),
-        );
-        if background.dragged() {
-            self.pan(f64::from(background.drag_delta().x));
-        }
-        if background.clicked()
-            && let Some(pointer) = background.interact_pointer_pos()
-        {
-            self.selected = None;
-            seek = Some(self.time(lane, pointer.x));
-        }
+        let mut seek = self.background(ui, lane, ui.scope_id().with(("lane", index)));
 
         let painter = ui.painter_at(lane);
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -332,20 +473,63 @@ impl Timeline {
             CLIP_COLORS[index % CLIP_COLORS.len()]
         };
         for clip in &track.clips {
-            let rect = Rect::from_x_y_ranges(
-                self.x(lane, clip.start)..=self.x(lane, clip.end()),
-                lane.top() + 4.0..=lane.bottom() - 4.0,
-            );
+            let rect = self.clip_rect(lane, clip);
             if rect.intersects(lane) {
-                seek = self.interact_clip(ui, lane, rect, clip).or(seek);
+                seek = self.interact_clip(ui, lane, rect, clip, project).or(seek);
                 self.paint_clip(ui, &painter, lane, rect, clip, media, color);
             }
         }
         seek
     }
 
-    /// Sélection, saut et début de déplacement ou de rognage.
-    fn interact_clip(&mut self, ui: &Ui, lane: Rect, rect: Rect, clip: &Clip) -> Option<f64> {
+    /// Bouts des fondus, en haut du clip. Aucun si le clip est trop étroit.
+    fn fade_handles(&self, rect: Rect, clip: &Clip) -> Option<[Pos2; 2]> {
+        let inset = EDGE_WIDTH;
+        (rect.width() >= 6.0 * EDGE_WIDTH).then(|| {
+            let x = |time: f64| {
+                let x = rect.left() + (time * self.scale) as f32;
+                pos2(
+                    x.clamp(rect.left() + inset, rect.right() - inset),
+                    rect.top() + CLIP_HEADER / 2.0,
+                )
+            };
+            [x(clip.fade_in), x(clip.length - clip.fade_out)]
+        })
+    }
+
+    /// Ce que la souris attrape à cet endroit du clip.
+    fn grab_at(&self, rect: Rect, clip: &Clip, pointer: Pos2) -> DragKind {
+        if let Some([fade_in, fade_out]) = self.fade_handles(rect, clip) {
+            let distance = |handle: Pos2| (pointer.x - handle.x).abs();
+            let (to_in, to_out) = (distance(fade_in), distance(fade_out));
+            if pointer.y <= rect.top() + CLIP_HEADER && to_in.min(to_out) <= EDGE_WIDTH {
+                return if to_in < to_out {
+                    DragKind::FadeIn
+                } else {
+                    DragKind::FadeOut
+                };
+            }
+        }
+        if rect.width() < 3.0 * EDGE_WIDTH {
+            DragKind::Move
+        } else if pointer.x - rect.left() <= EDGE_WIDTH {
+            DragKind::TrimStart
+        } else if rect.right() - pointer.x <= EDGE_WIDTH {
+            DragKind::TrimEnd
+        } else {
+            DragKind::Move
+        }
+    }
+
+    /// Sélection, saut et début d'un geste sur un clip.
+    fn interact_clip(
+        &mut self,
+        ui: &Ui,
+        lane: Rect,
+        rect: Rect,
+        clip: &Clip,
+        project: &Project,
+    ) -> Option<f64> {
         let mut hit = rect.intersect(lane);
         // Un clip très court reste attrapable.
         hit.set_width(hit.width().max(6.0));
@@ -354,40 +538,51 @@ impl Timeline {
             ui.scope_id().with(("clip", clip.id)),
             Sense::click_and_drag(),
         );
-        let kind_at = |x: f32| {
-            if rect.width() < 3.0 * EDGE_WIDTH {
-                DragKind::Move
-            } else if x - rect.left() <= EDGE_WIDTH {
-                DragKind::TrimStart
-            } else if rect.right() - x <= EDGE_WIDTH {
-                DragKind::TrimEnd
-            } else {
-                DragKind::Move
-            }
-        };
         if let Some(pointer) = response.hover_pos() {
-            response = response.on_hover_cursor(match kind_at(pointer.x) {
+            response = response.on_hover_cursor(match self.grab_at(rect, clip, pointer) {
                 DragKind::Move => CursorIcon::Grab,
-                _ => CursorIcon::ResizeHorizontal,
+                DragKind::TrimStart | DragKind::TrimEnd => CursorIcon::ResizeHorizontal,
+                DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
         }
-        if response.drag_started()
-            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        if response.dragged_by(PointerButton::Middle) {
+            self.pan(f64::from(response.drag_delta().x));
+        }
+        let (origin, extend) =
+            ui.input(|input| (input.pointer.press_origin(), extends_selection(input)));
+        if response.drag_started_by(PointerButton::Primary)
+            && let Some(origin) = origin
         {
-            self.selected = Some(clip.id);
+            // Attraper un clip déjà choisi garde toute la sélection.
+            if !self.selected.contains(&clip.id) {
+                self.select(clip.id, extend);
+            }
             self.drag = Some(ClipDrag {
-                kind: kind_at(origin.x),
+                kind: self.grab_at(rect, clip, origin),
                 original: clip.clone(),
+                group: project.selected_clips(&self.selected),
                 grabbed: self.raw_time(lane, origin.x),
             });
         }
         if response.clicked() {
-            self.selected = Some(clip.id);
-            return response
-                .interact_pointer_pos()
-                .map(|pointer| self.time(lane, pointer.x));
+            if extend && self.selected.remove(&clip.id) {
+                return None;
+            }
+            self.select(clip.id, extend);
+            if !extend {
+                return response
+                    .interact_pointer_pos()
+                    .map(|pointer| self.time(lane, pointer.x));
+            }
         }
         None
+    }
+
+    fn select(&mut self, id: u64, extend: bool) {
+        if !extend {
+            self.selected.clear();
+        }
+        self.selected.insert(id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -401,7 +596,7 @@ impl Timeline {
         media: &Media,
         color: Color32,
     ) {
-        let outline = if self.selected == Some(clip.id) {
+        let outline = if self.selected.contains(&clip.id) {
             Stroke::new(2.0, ui.visuals().strong_text_color())
         } else {
             Stroke::new(1.0, color)
@@ -427,16 +622,45 @@ impl Timeline {
         painter
             .with_clip_rect(rect.intersect(lane).shrink(2.0))
             .text(
-                pos2(rect.left().max(lane.left()) + 6.0, rect.top() + 2.0),
+                pos2(rect.left().max(lane.left()) + 16.0, rect.top() + 2.0),
                 Align2::LEFT_TOP,
                 label,
                 FontId::proportional(11.0),
                 label_color,
             );
         if let Some(audio) = audio {
-            // Où commencerait le fichier s'il n'était pas rogné.
-            let file_start = clip.start - clip.offset;
-            self.paint_waveform(painter, lane, rect, audio, file_start, color);
+            self.paint_waveform(painter, lane, rect, audio, clip, color);
+        }
+        self.paint_fades(ui, painter, lane, rect, clip);
+    }
+
+    /// Courbe des fondus, et poignées si la souris est sur le clip.
+    fn paint_fades(&self, ui: &Ui, painter: &Painter, lane: Rect, rect: Rect, clip: &Clip) {
+        let color = ui.visuals().strong_text_color();
+        let body = rect.with_min_y(rect.top() + CLIP_HEADER);
+        let fades = [
+            (0.0, clip.fade_in),
+            (clip.length - clip.fade_out, clip.fade_out),
+        ];
+        for (from, duration) in fades {
+            if duration > 0.0 {
+                const STEPS: usize = 24;
+                let points = (0..=STEPS).map(|step| {
+                    let time = from + duration * step as f64 / STEPS as f64;
+                    let gain = clip.fade_gain(time);
+                    let x = self.x(lane, clip.start + time);
+                    pos2(x, body.bottom() - gain * body.height())
+                });
+                painter.line(points.collect(), Stroke::new(1.0, color));
+            }
+        }
+        let hovered = ui.rect_contains_pointer(rect.intersect(lane));
+        if (hovered || self.selected.contains(&clip.id))
+            && let Some(handles) = self.fade_handles(rect, clip)
+        {
+            for handle in handles {
+                painter.circle_filled(handle, 4.0, color);
+            }
         }
     }
 
@@ -445,20 +669,19 @@ impl Timeline {
         &self,
         painter: &Painter,
         lane: Rect,
-        clip: Rect,
+        rect: Rect,
         audio: &LoadedAudio,
-        start: f64,
+        clip: &Clip,
         color: Color32,
     ) {
-        let body = clip.with_min_y(clip.top() + CLIP_HEADER).shrink(2.0);
+        let body = rect.with_min_y(rect.top() + CLIP_HEADER).shrink(2.0);
         let visible = body.intersect(lane);
         if !visible.is_positive() {
             return;
         }
         let rate = f64::from(audio.sample_rate);
-        let frame_at = |x: f32| {
-            ((self.origin + f64::from(x - lane.left()) / self.scale - start) * rate) as usize
-        };
+        let time_at = |x: f32| self.raw_time(lane, x) - clip.start;
+        let frame_at = |x: f32| ((time_at(x) + clip.offset) * rate) as usize;
         let y = |sample: f32| body.center().y - sample.clamp(-1.0, 1.0) * body.height() / 2.0;
 
         let mut mesh = Mesh::default();
@@ -467,7 +690,8 @@ impl Timeline {
             let from = frame_at(x);
             let to = frame_at(x + 1.0).max(from + 1);
             if let Some(extent) = audio.waveform.extent(&audio.clip, from..to) {
-                let (top, bottom) = (y(extent.max), y(extent.min));
+                let gain = clip.fade_gain(time_at(x + 0.5));
+                let (top, bottom) = (y(extent.max * gain), y(extent.min * gain));
                 let bar = Rect::from_x_y_ranges(x..=x + 1.0, top..=bottom.max(top + 1.0));
                 mesh.add_colored_rect(bar, color);
             }
@@ -528,6 +752,11 @@ struct Beat {
     time: f64,
     is_bar: bool,
     bar: u64,
+}
+
+/// Ctrl ou Maj : ajoute à la sélection au lieu de la remplacer.
+fn extends_selection(input: &InputState) -> bool {
+    input.modifiers.command || input.modifiers.shift
 }
 
 fn snap_to_beat(time: f64, tempo: f32) -> f64 {
@@ -660,9 +889,9 @@ mod tests {
         let before = harness.project.clone();
         let seeks = harness.gesture((1.2, 50.0), (1.2, 50.0), Modifiers::NONE);
         close(seeks[0], 1.2);
-        assert_eq!(harness.timeline.selected, Some(1));
+        assert_eq!(harness.timeline.selected, Selection::from([1]));
         harness.gesture((4.0, 50.0), (4.0, 50.0), Modifiers::NONE);
-        assert_eq!(harness.timeline.selected, None);
+        assert!(harness.timeline.selected.is_empty());
         assert_eq!(harness.project, before);
     }
 
@@ -678,7 +907,7 @@ mod tests {
         );
         close(harness.clip(2).1.start, 1.5);
         assert_eq!(harness.clip(1).1.start, 0.0);
-        assert_eq!(harness.timeline.selected, Some(2));
+        assert_eq!(harness.timeline.selected, Selection::from([2]));
 
         harness.gesture((2.0, y), (2.23, y), Modifiers::ALT);
         close(harness.clip(2).1.start, 1.73);
@@ -718,6 +947,65 @@ mod tests {
         let shortest = harness.clip(1).1;
         close(shortest.length, MIN_CLIP_SECONDS);
         close(shortest.end(), 2.0);
+    }
+
+    #[test]
+    fn ctrl_click_builds_a_selection_that_moves_as_one() {
+        let mut harness = Harness::new();
+        harness.gesture((1.0, 50.0), (1.0, 50.0), Modifiers::NONE);
+        let seeks = harness.gesture((1.0, 150.0), (1.0, 150.0), Modifiers::COMMAND);
+        assert!(seeks.is_empty());
+        assert_eq!(harness.timeline.selected, Selection::from([1, 2]));
+
+        harness.gesture((1.0, 50.0), (2.0, 50.0), Modifiers::NONE);
+        close(harness.clip(1).1.start, 1.0);
+        close(harness.clip(2).1.start, 1.0);
+        // Le bloc occupe déjà les deux pistes : il ne peut que glisser, et
+        // s'arrête ensemble au début.
+        harness.project.clip_mut(2).unwrap().start = 1.5;
+        harness.gesture((2.0, 50.0), (0.0, 150.0), Modifiers::NONE);
+        assert_eq!((harness.clip(1).0, harness.clip(2).0), (0, 1));
+        close(harness.clip(1).1.start, 0.0);
+        close(harness.clip(2).1.start, 0.5);
+
+        harness.gesture((1.0, 50.0), (1.0, 50.0), Modifiers::COMMAND);
+        assert_eq!(harness.timeline.selected, Selection::from([2]));
+    }
+
+    #[test]
+    fn a_rectangle_selects_what_it_touches() {
+        let mut harness = Harness::new();
+        let before = harness.project.clone();
+        let origin = harness.timeline.origin;
+        harness.gesture((3.0, 50.0), (1.5, 60.0), Modifiers::NONE);
+        assert_eq!(harness.timeline.selected, Selection::from([1]));
+        // Depuis le vide sous les pistes, en ajoutant.
+        harness.gesture((3.0, 250.0), (1.5, 150.0), Modifiers::SHIFT);
+        assert_eq!(harness.timeline.selected, Selection::from([1, 2]));
+        harness.gesture((3.0, 250.0), (4.0, 50.0), Modifiers::NONE);
+        assert!(harness.timeline.selected.is_empty());
+        assert_eq!(harness.project, before);
+        assert_eq!(harness.timeline.origin, origin);
+    }
+
+    #[test]
+    fn fade_handles_stop_at_each_other() {
+        let mut harness = Harness::new();
+        let y = 4.0 + CLIP_HEADER / 2.0;
+        harness.gesture((0.07, y), (0.67, y), Modifiers::NONE);
+        close(harness.clip(1).1.fade_in, 0.6);
+        harness.gesture((1.93, y), (1.43, y), Modifiers::NONE);
+        close(harness.clip(1).1.fade_out, 0.5);
+        harness.gesture((0.6, y), (6.0, y), Modifiers::NONE);
+        close(harness.clip(1).1.fade_in, 1.5);
+        // Le clip n'a ni bougé ni changé de longueur.
+        assert_eq!(harness.clip(1).1.start, 0.0);
+        assert_eq!(harness.clip(1).1.length, 2.0);
+        // Rogner par la fin, sous la poignée, raccourcit les fondus.
+        harness.gesture((1.98, 50.0), (0.98, 50.0), Modifiers::NONE);
+        let clip = harness.clip(1).1;
+        close(clip.length, 1.0);
+        close(clip.fade_in + clip.fade_out, 1.0);
     }
 
     #[test]

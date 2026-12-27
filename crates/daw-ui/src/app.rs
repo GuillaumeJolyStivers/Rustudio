@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 use daw_core::{Command, EngineHandle, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition};
 use daw_io::{AudioOutput, export_wav};
 use eframe::egui::{
-    self, Button, CentralPanel, Context, DragValue, Id, Key, Modal, Modifiers, Panel, Ui,
+    self, Button, CentralPanel, Context, DragValue, Event, Id, Key, Modal, Modifiers, Panel, Ui,
     ViewportCommand, vec2,
 };
 
 use crate::document::Document;
 use crate::media::{Media, file_name};
 use crate::peak_meter::PeakMeter;
-use crate::project::{Clip, Track, fader_gain};
+use crate::project::{Clip, Clipboard, Track, fader_gain};
 use crate::strip::gain_slider;
 use crate::sync::{EngineSync, full_setup};
 use crate::timeline::{Playback, Timeline};
@@ -49,13 +49,18 @@ enum Action {
     Undo,
     Redo,
     Split,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
     Duplicate,
     Delete,
     AddTrack,
 }
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
-const SHORTCUTS: [(Modifiers, Key, Action); 11] = [
+/// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
+const SHORTCUTS: [(Modifiers, Key, Action); 12] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -71,6 +76,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 11] = [
     (Modifiers::COMMAND, Key::N, Action::New),
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
+    (Modifiers::COMMAND, Key::A, Action::SelectAll),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::NONE, Key::S, Action::Split),
     (Modifiers::NONE, Key::Delete, Action::Delete),
@@ -97,6 +103,7 @@ pub struct App {
     /// Fichiers ajoutés, en attente de décodage pour connaître leur durée.
     imports: Vec<PathBuf>,
     timeline: Timeline,
+    clipboard: Clipboard,
     fit_when_loaded: bool,
     track_meters: Vec<PeakMeter>,
     master_meter: PeakMeter,
@@ -117,6 +124,7 @@ impl App {
             media: Media::default(),
             imports: Vec::new(),
             timeline: Timeline::new(),
+            clipboard: Clipboard::default(),
             fit_when_loaded: false,
             track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
             master_meter: PeakMeter::new(now),
@@ -211,6 +219,8 @@ impl App {
                 start: 0.0,
                 offset: 0.0,
                 length: audio.duration(),
+                fade_in: 0.0,
+                fade_out: 0.0,
                 source: path.clone(),
             };
             project.tracks.push(Track {
@@ -265,7 +275,7 @@ impl App {
         for clip in self.document.project.clips() {
             self.media.request(&clip.source);
         }
-        self.timeline.selected = None;
+        self.timeline.selected.clear();
         self.fit_when_loaded = true;
         self.notice = None;
     }
@@ -379,7 +389,7 @@ impl App {
 
     fn run(&mut self, ctx: &Context, action: Action, playhead: f64) {
         let project = &mut self.document.project;
-        let selected = self.timeline.selected;
+        let selected = &mut self.timeline.selected;
         match action {
             Action::New => self.leave(ctx, Leave::New),
             Action::Open => self.leave(ctx, Leave::Open(None)),
@@ -393,25 +403,34 @@ impl App {
             Action::Undo => self.document.undo(),
             Action::Redo => self.document.redo(),
             Action::Split => project.split_at(playhead, selected),
+            Action::Cut | Action::Copy if !selected.is_empty() => {
+                self.clipboard = project.copy(selected);
+                // egui n'annonce « coller » que si le presse-papiers du système
+                // contient du texte.
+                let names = self.clipboard.clips().map(|clip| file_name(&clip.source));
+                ctx.copy_text(names.collect::<Vec<_>>().join("\n"));
+                if matches!(action, Action::Cut) {
+                    project.remove_clips(selected);
+                }
+            }
+            Action::Cut | Action::Copy => {}
+            Action::Paste => {
+                if !self.clipboard.is_empty() {
+                    *selected = project.paste(&self.clipboard, playhead);
+                    // Les clips peuvent venir d'un projet fermé depuis.
+                    for clip in self.clipboard.clips() {
+                        self.media.request(&clip.source);
+                    }
+                }
+            }
+            Action::SelectAll => *selected = project.clips().map(|clip| clip.id).collect(),
             Action::Duplicate => {
-                if let Some(copy) = selected.and_then(|id| project.duplicate_clip(id)) {
-                    self.timeline.selected = Some(copy);
+                if !selected.is_empty() {
+                    *selected = project.duplicate(selected);
                 }
             }
-            Action::Delete => {
-                if let Some(id) = self.timeline.selected.take() {
-                    project.remove_clip(id);
-                }
-            }
-            Action::AddTrack => {
-                if project.tracks.len() < MAX_TRACKS {
-                    let name = format!("Piste {}", project.tracks.len() + 1);
-                    project.tracks.push(Track {
-                        name,
-                        ..Default::default()
-                    });
-                }
-            }
+            Action::Delete => project.remove_clips(selected),
+            Action::AddTrack => project.add_track(),
         }
     }
 
@@ -434,7 +453,8 @@ impl App {
         };
         let project = &self.document.project;
         let has_clips = project.clips().next().is_some();
-        let has_selection = self.timeline.selected.is_some();
+        let has_selection = !self.timeline.selected.is_empty();
+        let can_paste = !self.clipboard.is_empty();
         let has_room = project.tracks.len() < MAX_TRACKS;
         ui.menu_button("Fichier", |ui| {
             item(ui, true, "Nouveau", "Ctrl+N", Action::New);
@@ -466,20 +486,31 @@ impl App {
                 Action::Redo,
             );
             ui.separator();
-            item(ui, has_clips, "Couper à la lecture", "S", Action::Split);
+            item(ui, has_selection, "Couper", "Ctrl+X", Action::Cut);
+            item(ui, has_selection, "Copier", "Ctrl+C", Action::Copy);
             item(
                 ui,
-                has_selection,
-                "Dupliquer le clip",
-                "Ctrl+D",
-                Action::Duplicate,
+                can_paste,
+                "Coller à la tête de lecture",
+                "Ctrl+V",
+                Action::Paste,
             );
+            item(ui, has_selection, "Dupliquer", "Ctrl+D", Action::Duplicate);
+            item(ui, has_selection, "Supprimer", "Suppr", Action::Delete);
             item(
                 ui,
-                has_selection,
-                "Supprimer le clip",
-                "Suppr",
-                Action::Delete,
+                has_clips,
+                "Tout sélectionner",
+                "Ctrl+A",
+                Action::SelectAll,
+            );
+            ui.separator();
+            item(
+                ui,
+                has_clips,
+                "Scinder à la tête de lecture",
+                "S",
+                Action::Split,
             );
             ui.separator();
             item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
@@ -663,6 +694,15 @@ impl App {
             self.toggle_playback(status.playing);
         }
         ctx.input_mut(|input| {
+            let clipboard = input.events.iter().find_map(|event| match event {
+                Event::Copy => Some(Action::Copy),
+                Event::Cut => Some(Action::Cut),
+                Event::Paste(_) | Event::PasteImage(_) => Some(Action::Paste),
+                _ => None,
+            });
+            if clipboard.is_some() {
+                return clipboard;
+            }
             SHORTCUTS
                 .iter()
                 .find(|(modifiers, key, _)| input.consume_key(*modifiers, *key))
