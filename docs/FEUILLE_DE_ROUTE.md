@@ -15,12 +15,14 @@
 | 9. Enregistrement | Micro par défaut, armement de piste, WAV 24 bits à côté du projet, latence mesurée puis compensée. Reste à valider : une vraie prise d'une heure |
 | 10. Longs fichiers | Au-delà de 30 s, lecture depuis le disque : WAV au taux du moteur lu sur place, autres formats décodés dans un fichier temporaire supprimé par le système |
 | 11. Effets et bus | Égaliseur et compresseur par piste et par bus, 4 bus, départs après le volume, anticipation de 5 ms compensée partout |
+| 12. Pistes MIDI | Notes dans des clips, éditeur de notes, synthétiseur intégré à 16 voix ; les clips MIDI suivent le tempo |
 
 ## À venir
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 12. MIDI et plugins | Pistes MIDI, puis hébergement CLAP | Un instrument CLAP joue une piste MIDI |
+| 13. Plugins CLAP | Recherche des plugins, instruments et effets CLAP, fenêtre et état du plugin | Un instrument CLAP joue une piste MIDI |
+| 14. Entrées MIDI | Clavier MIDI, enregistrement de notes, import de fichiers `.mid` | Une phrase jouée au clavier est rejouée à l'identique |
 
 ## Règles à conserver
 
@@ -35,4 +37,6 @@
 - Toutes les pistes ont le même retard, tous les bus aussi : un effet qui retarde le son
   passe par `Effects::set_latency`, et le reste du mixeur s'aligne. Ce retard ne change
   que dans le silence.
+- Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
+  en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo`.
 - L'export et la lecture partagent le même moteur.

@@ -6,6 +6,7 @@ mod document;
 mod media;
 mod mixer;
 mod peak_meter;
+mod piano;
 mod project;
 mod settings;
 mod strip;

@@ -1,0 +1,1170 @@
+//! Éditeur de notes d'un clip MIDI, et réglages de l'instrument de sa piste.
+
+use std::collections::BTreeSet;
+
+use daw_core::Command;
+use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wave};
+use eframe::egui::{
+    Align2, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Grid, Painter,
+    PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project};
+
+const CONTROLS_WIDTH: f32 = 230.0;
+const KEYS_WIDTH: f32 = 44.0;
+const RULER_HEIGHT: f32 = 16.0;
+const ROW_HEIGHT: f32 = 12.0;
+/// Zone d'étirement au bout d'une note.
+const EDGE_WIDTH: f32 = 6.0;
+const BEATS_PER_BAR: f64 = 4.0;
+const MIN_LINE_SPACING: f64 = 8.0;
+const MIN_SCALE: f64 = 5.0;
+const MAX_SCALE: f64 = 5_000.0;
+/// Pas de la grille, en temps.
+const GRIDS: [(f64, &str); 5] = [
+    (1.0, "1/4"),
+    (0.5, "1/8"),
+    (0.25, "1/16"),
+    (0.125, "1/32"),
+    (1.0 / 3.0, "1/8 triolet"),
+];
+const HELP: &str = "Clic : poser ou déplacer une note. Bord droit : durée. \
+                    Clic droit : effacer. Maj + glisser : choisir. Alt : sans grille.";
+const NOTE_COLOR: Color32 = Color32::from_rgb(70, 130, 180);
+const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
+
+#[derive(Clone, Copy, PartialEq)]
+enum DragKind {
+    Move,
+    Resize,
+}
+
+struct NoteDrag {
+    kind: DragKind,
+    /// Notes touchées, avant le geste : tout est recalculé depuis elles.
+    originals: Vec<(usize, Note)>,
+    /// Rang de la note attrapée.
+    grabbed: usize,
+    /// Où la souris l'a attrapée, en secondes et en hauteur.
+    from: (f64, i32),
+}
+
+impl NoteDrag {
+    /// Note attrapée, avant le geste.
+    fn original(&self) -> Option<&Note> {
+        let mut originals = self.originals.iter();
+        originals
+            .find(|(index, _)| *index == self.grabbed)
+            .map(|(_, note)| note)
+    }
+}
+
+struct Marquee {
+    /// Coin d'origine : instant, et hauteur comptée depuis la note la plus haute.
+    time: f64,
+    y: f32,
+    before: BTreeSet<usize>,
+}
+
+/// Ce que l'éditeur demande à l'application.
+#[derive(Default)]
+pub struct Request {
+    pub commands: Vec<Command>,
+    pub seek: Option<f64>,
+}
+
+pub struct PianoRoll {
+    /// Clip ouvert.
+    clip: Option<u64>,
+    selected: BTreeSet<usize>,
+    /// La dernière pression était dans l'éditeur : les raccourcis d'édition le
+    /// visent.
+    active: bool,
+    grid: f64,
+    /// Pixels par seconde.
+    scale: f64,
+    /// Instant du projet au bord gauche.
+    origin: f64,
+    /// Pixels entre la note la plus haute et le haut de la vue.
+    scroll: f32,
+    /// Tempo de l'image précédente.
+    tempo: f32,
+    /// Cadrer le clip à la prochaine image.
+    fit: bool,
+    /// Durée, en temps, et vélocité de la prochaine note.
+    length: f64,
+    velocity: f32,
+    drag: Option<NoteDrag>,
+    marquee: Option<Marquee>,
+    /// Note écoutée : piste et hauteur.
+    sounding: Option<(usize, u8)>,
+    clipboard: Vec<Note>,
+}
+
+impl PianoRoll {
+    pub fn new() -> Self {
+        Self {
+            clip: None,
+            selected: BTreeSet::new(),
+            active: false,
+            grid: 0.25,
+            scale: 100.0,
+            origin: 0.0,
+            scroll: 0.0,
+            tempo: 0.0,
+            fit: false,
+            length: 1.0,
+            velocity: 0.8,
+            drag: None,
+            marquee: None,
+            sounding: None,
+            clipboard: Vec::new(),
+        }
+    }
+
+    pub fn open(&mut self, clip: u64) {
+        if self.clip != Some(clip) {
+            self.clip = Some(clip);
+            self.selected.clear();
+            self.fit = true;
+        }
+        self.active = true;
+    }
+
+    pub fn close(&mut self) {
+        self.clip = None;
+        self.selected.clear();
+        self.active = false;
+        self.drag = None;
+        self.marquee = None;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.clip.is_some()
+    }
+
+    /// Vrai si copier, supprimer, etc. visent les notes plutôt que les clips.
+    pub fn is_active(&self) -> bool {
+        self.active && self.is_open()
+    }
+
+    fn clip_mut<'a>(&self, project: &'a mut Project) -> Option<&'a mut Clip> {
+        project.clip_mut(self.clip?)
+    }
+
+    fn notes_mut<'a>(&self, project: &'a mut Project) -> Option<&'a mut Vec<Note>> {
+        self.clip_mut(project)?.notes.as_mut()
+    }
+
+    pub fn select_all(&mut self, project: &mut Project) {
+        let count = self.notes_mut(project).map_or(0, |notes| notes.len());
+        self.selected = (0..count).collect();
+    }
+
+    pub fn delete(&mut self, project: &mut Project) {
+        if let Some(notes) = self.notes_mut(project) {
+            let mut index = 0;
+            notes.retain(|_| {
+                index += 1;
+                !self.selected.contains(&(index - 1))
+            });
+        }
+        self.selected.clear();
+    }
+
+    /// Notes choisies, dans l'ordre de leur rang.
+    fn chosen(&self, project: &mut Project) -> Vec<Note> {
+        let Some(notes) = self.notes_mut(project) else {
+            return Vec::new();
+        };
+        let chosen = self.selected.iter().filter_map(|index| notes.get(*index));
+        chosen.copied().collect()
+    }
+
+    /// Faux si rien n'est choisi.
+    pub fn copy(&mut self, project: &mut Project) -> bool {
+        let mut notes = self.chosen(project);
+        let first = first_start(&notes);
+        for note in &mut notes {
+            note.start -= first;
+        }
+        let copied = !notes.is_empty();
+        if copied {
+            self.clipboard = notes;
+        }
+        copied
+    }
+
+    /// Colle à `time`, un instant du projet, ramené dans le clip.
+    pub fn paste(&mut self, project: &mut Project, time: f64) {
+        let grid = self.grid * 60.0 / f64::from(project.tempo);
+        let Some(clip) = self.clip_mut(project) else {
+            return;
+        };
+        let time = ((time / grid).round() * grid).clamp(clip.start, clip.end());
+        let shift = time - clip.start + clip.offset;
+        let copies = self.clipboard.iter().map(|note| Note {
+            start: note.start + shift,
+            ..*note
+        });
+        let copies = copies.collect();
+        self.insert(project, copies);
+    }
+
+    /// Recopie les notes choisies juste après elles-mêmes.
+    pub fn duplicate(&mut self, project: &mut Project) {
+        let mut notes = self.chosen(project);
+        let end = notes.iter().map(Note::end).fold(0.0, f64::max);
+        let grid = self.grid * 60.0 / f64::from(project.tempo);
+        // Un nombre entier de pas, pour garder le rythme.
+        let shift = ((end - first_start(&notes)) / grid - 1.0e-6).ceil() * grid;
+        for note in &mut notes {
+            note.start += shift;
+        }
+        if !notes.is_empty() {
+            self.insert(project, notes);
+        }
+    }
+
+    /// Ajoute des notes et les choisit.
+    fn insert(&mut self, project: &mut Project, added: Vec<Note>) {
+        let tempo = project.tempo;
+        if let Some(clip) = self.clip_mut(project)
+            && let Some(notes) = &mut clip.notes
+        {
+            let first = notes.len();
+            notes.extend(added);
+            self.selected = (first..notes.len()).collect();
+            let end = notes[first..].iter().map(Note::end).fold(0.0, f64::max);
+            clip.cover(end, tempo);
+        }
+    }
+
+    /// Dessine l'éditeur. `playhead` en secondes.
+    pub fn show(&mut self, ui: &mut Ui, project: &mut Project, playhead: f64) -> Request {
+        let mut request = Request::default();
+        let found = self.clip.and_then(|id| project.find(id));
+        let is_midi = |(track, clip): (usize, usize)| project.tracks[track].clips[clip].is_midi();
+        let Some((track, clip)) = found.filter(|found| is_midi(*found)) else {
+            // Supprimé, ou annulé.
+            self.silence(&mut request);
+            self.close();
+            return request;
+        };
+        let count = |clip: &Clip| clip.notes.as_ref().map_or(0, Vec::len);
+        let count = count(&project.tracks[track].clips[clip]);
+        // Annuler a pu faire disparaître des notes.
+        self.selected.retain(|index| *index < count);
+
+        let area = ui.available_rect_before_wrap();
+        let (controls, roll) = area.split_left_right_at_x(area.left() + CONTROLS_WIDTH);
+        ui.scope_builder(
+            eframe::egui::UiBuilder::new().max_rect(controls.shrink2(vec2(6.0, 2.0))),
+            |ui| {
+                eframe::egui::ScrollArea::vertical()
+                    .id_salt("instrument")
+                    .show(ui, |ui| self.controls(ui, project, track, clip));
+            },
+        );
+        ui.allocate_rect(area, Sense::hover());
+        if self.is_open() && roll.width() > KEYS_WIDTH + 40.0 {
+            self.roll(ui, roll, project, (track, clip), playhead, &mut request);
+        }
+        let (pressed, pointer, down) = ui.input(|input| {
+            (
+                input.pointer.any_pressed(),
+                input.pointer.latest_pos(),
+                input.pointer.any_down(),
+            )
+        });
+        if pressed && let Some(pointer) = pointer {
+            self.active = area.contains(pointer);
+        }
+        if !down {
+            self.silence(&mut request);
+        }
+        request
+    }
+
+    fn controls(&mut self, ui: &mut Ui, project: &mut Project, track: usize, clip: usize) {
+        ui.horizontal(|ui| {
+            ui.strong(&project.tracks[track].name);
+            if ui
+                .small_button("×")
+                .on_hover_text("Fermer l'éditeur de notes")
+                .clicked()
+            {
+                self.close();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Grille");
+            let name = GRIDS
+                .iter()
+                .find(|(grid, _)| *grid == self.grid)
+                .map_or("", |(_, name)| *name);
+            ComboBox::from_id_salt("grid")
+                .selected_text(name)
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for (grid, name) in GRIDS {
+                        ui.selectable_value(&mut self.grid, grid, name);
+                    }
+                });
+        });
+        self.velocity_control(ui, project, track, clip);
+        ui.separator();
+        let settings = project.tracks[track]
+            .instrument
+            .get_or_insert_with(Default::default);
+        instrument(ui, settings);
+        ui.separator();
+        ui.weak(HELP);
+    }
+
+    /// Vélocité des notes choisies, ou de la prochaine note.
+    fn velocity_control(&mut self, ui: &mut Ui, project: &mut Project, track: usize, clip: usize) {
+        let Some(notes) = &mut project.tracks[track].clips[clip].notes else {
+            return;
+        };
+        let first = self.selected.first().and_then(|index| notes.get(*index));
+        let before = first.map_or(self.velocity, |note| note.velocity);
+        let mut percent = before * 100.0;
+        ui.horizontal(|ui| {
+            ui.label("Vélocité");
+            let control = DragValue::new(&mut percent)
+                .range(1.0..=100.0)
+                .max_decimals(0)
+                .suffix(" %");
+            if ui.add(control).changed() {
+                self.velocity = percent / 100.0;
+                let shift = self.velocity - before;
+                for index in &self.selected {
+                    if let Some(note) = notes.get_mut(*index) {
+                        note.velocity = (note.velocity + shift).clamp(0.01, 1.0);
+                    }
+                }
+            }
+        });
+    }
+
+    fn roll(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        project: &mut Project,
+        (track, clip): (usize, usize),
+        playhead: f64,
+        request: &mut Request,
+    ) {
+        let (keys, right) = area.split_left_right_at_x(area.left() + KEYS_WIDTH);
+        let (ruler, grid) = right.split_top_bottom_at_y(right.top() + RULER_HEIGHT);
+        let keys = keys.with_min_y(grid.top());
+        if std::mem::take(&mut self.fit) {
+            self.fit_clip(grid, &project.tracks[track].clips[clip]);
+        }
+        let tempo = project.tempo;
+        if self.tempo != tempo && self.tempo > 0.0 {
+            // Les notes gardent leur place en mesures : la vue aussi.
+            let ratio = f64::from(self.tempo) / f64::from(tempo);
+            self.origin *= ratio;
+            self.scale = (self.scale / ratio).clamp(MIN_SCALE, MAX_SCALE);
+        }
+        self.tempo = tempo;
+        self.navigate(ui, grid.union(keys), grid);
+
+        let response = ui.interact(grid, ui.scope_id().with("notes"), Sense::click_and_drag());
+        if response.dragged_by(PointerButton::Middle) {
+            let delta = response.drag_delta();
+            self.origin = (self.origin - f64::from(delta.x) / self.scale).max(0.0);
+            self.scroll -= delta.y;
+        }
+        self.scroll = self.scroll.clamp(0.0, max_scroll(grid));
+
+        let content = &mut project.tracks[track].clips[clip];
+        let input = ui.input(|input| Pointer {
+            at: input.pointer.latest_pos(),
+            primary: input.pointer.primary_pressed(),
+            primary_down: input.pointer.primary_down(),
+            // Un clic bref commence et finit dans la même image.
+            erasing: input.pointer.secondary_down() || input.pointer.secondary_pressed(),
+            free: input.modifiers.alt,
+            extend: input.modifiers.command || input.modifiers.shift,
+        });
+        if let Some(at) = input.at {
+            if response.contains_pointer() {
+                if input.primary {
+                    self.press(grid, content, at, &input, tempo);
+                } else if input.erasing {
+                    self.erase(grid, content, at);
+                }
+                let hovered = self.hit(grid, content, at);
+                let kind = self.drag.as_ref().map(|drag| drag.kind);
+                let kind = kind.or(hovered.map(|(_, kind)| kind));
+                ui.ctx().set_cursor_icon(match kind {
+                    Some(DragKind::Move) => CursorIcon::Grab,
+                    Some(DragKind::Resize) => CursorIcon::ResizeHorizontal,
+                    None => CursorIcon::Crosshair,
+                });
+            }
+            self.apply_drag(grid, content, at, input.free, tempo);
+            if let Some(pitch) = self.dragged_pitch(content) {
+                self.sound(track, pitch, request);
+            }
+        }
+        if !input.primary_down
+            && let Some(drag) = self.drag.take()
+        {
+            let notes = content.notes.as_deref().unwrap_or_default();
+            if notes.get(drag.grabbed) == drag.original() {
+                // Simple clic : ne garde que cette note d'un groupe.
+                self.selected = [drag.grabbed].into();
+            }
+            // Le clip s'agrandit pour garder audible ce qui vient d'être posé.
+            let touched = self.selected.iter().filter_map(|index| notes.get(*index));
+            let end = touched.map(Note::end).fold(0.0, f64::max);
+            content.cover(end, tempo);
+        }
+
+        self.paint_grid(ui, grid, ruler, content, tempo);
+        self.paint_notes(ui, grid, content);
+        self.marquee(ui, grid, content, &input);
+        self.keyboard(ui, keys, track, request);
+        let ruler_response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click());
+        if ruler_response.clicked()
+            && let Some(pointer) = ruler_response.interact_pointer_pos()
+        {
+            request.seek = Some(self.time(grid, pointer.x).max(0.0));
+        }
+        ui.painter_at(right).vline(
+            self.x(grid, playhead),
+            right.y_range(),
+            Stroke::new(1.5, PLAYHEAD),
+        );
+    }
+
+    fn fit_clip(&mut self, grid: Rect, clip: &Clip) {
+        self.origin = clip.start;
+        self.scale =
+            (f64::from(grid.width()) * 0.95 / clip.length.max(0.5)).clamp(MIN_SCALE, MAX_SCALE);
+        // Centré sur les notes, sinon sur le do central.
+        let notes = clip.notes.as_deref().unwrap_or_default();
+        let lowest = notes.iter().map(|note| note.pitch).min().unwrap_or(60);
+        let highest = notes.iter().map(|note| note.pitch).max().unwrap_or(60);
+        let middle = (f32::from(lowest) + f32::from(highest)) / 2.0;
+        self.scroll = (f32::from(MAX_PITCH) - middle + 0.5) * ROW_HEIGHT - grid.height() / 2.0;
+    }
+
+    /// Molette : hauteur. Maj + molette : temps. Ctrl + molette : zoom.
+    fn navigate(&mut self, ui: &Ui, area: Rect, grid: Rect) {
+        if !ui.rect_contains_pointer(area) {
+            return;
+        }
+        let (pointer, zoom, scroll) = ui.input(|input| {
+            (
+                input.pointer.hover_pos(),
+                input.zoom_delta(),
+                input.smooth_scroll_delta(),
+            )
+        });
+        if zoom != 1.0
+            && let Some(pointer) = pointer
+        {
+            let time = self.time(grid, pointer.x);
+            self.scale = (self.scale * f64::from(zoom)).clamp(MIN_SCALE, MAX_SCALE);
+            self.origin = (time - f64::from(pointer.x - grid.left()) / self.scale).max(0.0);
+        }
+        self.origin = (self.origin - f64::from(scroll.x) / self.scale).max(0.0);
+        self.scroll -= scroll.y;
+    }
+
+    fn x(&self, grid: Rect, time: f64) -> f32 {
+        grid.left() + ((time - self.origin) * self.scale) as f32
+    }
+
+    fn time(&self, grid: Rect, x: f32) -> f64 {
+        self.origin + f64::from(x - grid.left()) / self.scale
+    }
+
+    fn row_top(&self, grid: Rect, pitch: u8) -> f32 {
+        grid.top() + f32::from(MAX_PITCH - pitch) * ROW_HEIGHT - self.scroll
+    }
+
+    /// Peut sortir de la plage MIDI.
+    fn pitch(&self, grid: Rect, y: f32) -> i32 {
+        i32::from(MAX_PITCH) - ((y - grid.top() + self.scroll) / ROW_HEIGHT).floor() as i32
+    }
+
+    fn note_rect(&self, grid: Rect, clip: &Clip, note: &Note) -> Rect {
+        let shift = clip.start - clip.offset;
+        let top = self.row_top(grid, note.pitch);
+        let left = self.x(grid, note.start + shift);
+        let right = self.x(grid, note.end() + shift).max(left + 3.0);
+        Rect::from_x_y_ranges(left..=right, top..=top + ROW_HEIGHT)
+    }
+
+    /// Note sous la souris, et ce qu'on y attrape. La dernière dessinée gagne.
+    fn hit(&self, grid: Rect, clip: &Clip, at: Pos2) -> Option<(usize, DragKind)> {
+        let notes = clip.notes.as_ref()?;
+        let mut notes = notes.iter().enumerate().rev();
+        notes.find_map(|(index, note)| {
+            let rect = self.note_rect(grid, clip, note);
+            rect.contains(at).then(|| {
+                let edge = EDGE_WIDTH.min(rect.width() / 3.0);
+                if rect.right() - at.x <= edge {
+                    (index, DragKind::Resize)
+                } else {
+                    (index, DragKind::Move)
+                }
+            })
+        })
+    }
+
+    /// Bouton gauche : attrape une note, ou en pose une. Avec Ctrl ou Maj, change
+    /// la sélection.
+    fn press(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, input: &Pointer, tempo: f32) {
+        let time = self.time(grid, at.x);
+        let pitch = self.pitch(grid, at.y);
+        let hit = self.hit(grid, clip, at);
+        let shift = clip.start - clip.offset;
+        let Some(notes) = &mut clip.notes else {
+            return;
+        };
+        let (grabbed, kind) = match hit {
+            Some((index, _)) if input.extend => {
+                if !self.selected.remove(&index) {
+                    self.selected.insert(index);
+                }
+                return;
+            }
+            Some(hit) => hit,
+            None if input.extend => {
+                self.marquee = Some(Marquee {
+                    time,
+                    y: at.y - grid.top() + self.scroll,
+                    before: self.selected.clone(),
+                });
+                return;
+            }
+            None => {
+                let Ok(pitch) = u8::try_from(pitch) else {
+                    return;
+                };
+                let beat = 60.0 / f64::from(tempo);
+                let grid = self.grid * beat;
+                // Dans la case cliquée, pas à la ligne la plus proche.
+                let start = if input.free {
+                    time
+                } else {
+                    (time / grid + 1.0e-6).floor() * grid
+                };
+                notes.push(Note {
+                    start: (start - shift).max(0.0),
+                    length: self.length * beat,
+                    pitch: pitch.min(MAX_PITCH),
+                    velocity: self.velocity,
+                });
+                (notes.len() - 1, DragKind::Move)
+            }
+        };
+        // Attraper une note déjà choisie garde toute la sélection.
+        if !self.selected.contains(&grabbed) {
+            self.selected = [grabbed].into();
+        }
+        self.velocity = notes[grabbed].velocity;
+        let originals = self.selected.iter().filter_map(|index| {
+            let note = notes.get(*index)?;
+            Some((*index, *note))
+        });
+        self.drag = Some(NoteDrag {
+            kind,
+            originals: originals.collect(),
+            grabbed,
+            from: (time, pitch),
+        });
+    }
+
+    /// Bouton droit : efface les notes survolées.
+    fn erase(&mut self, grid: Rect, clip: &mut Clip, at: Pos2) {
+        if self.drag.is_none()
+            && let Some((index, _)) = self.hit(grid, clip, at)
+            && let Some(notes) = &mut clip.notes
+        {
+            notes.remove(index);
+            self.selected.clear();
+        }
+    }
+
+    fn apply_drag(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, free: bool, tempo: f32) {
+        let Some(drag) = &self.drag else {
+            return;
+        };
+        let shift = clip.start - clip.offset;
+        let (Some(notes), Some(grabbed)) = (&mut clip.notes, drag.original()) else {
+            return;
+        };
+        let beat = 60.0 / f64::from(tempo);
+        let step = self.grid * beat;
+        // La grille est celle du projet, pas celle du clip.
+        let place = |time: f64| {
+            if free {
+                time
+            } else {
+                ((time + shift) / step).round() * step - shift
+            }
+        };
+        let moved = self.time(grid, at.x) - drag.from.0;
+        match drag.kind {
+            DragKind::Move => {
+                // Un simple clic ne recale pas une note hors de la grille.
+                let still = moved.abs() * self.scale < 3.0;
+                let shift = if still {
+                    0.0
+                } else {
+                    place(grabbed.start + moved) - grabbed.start
+                };
+                let group = || drag.originals.iter().map(|(_, note)| note);
+                let first = group().map(|note| note.start).fold(f64::INFINITY, f64::min);
+                let lowest = group().map(|note| i32::from(note.pitch)).min();
+                let highest = group().map(|note| i32::from(note.pitch)).max();
+                let shift = shift.max(-first);
+                let rows = (self.pitch(grid, at.y) - drag.from.1).clamp(
+                    -lowest.unwrap_or(0),
+                    i32::from(MAX_PITCH) - highest.unwrap_or(0),
+                );
+                for (index, original) in &drag.originals {
+                    if let Some(note) = notes.get_mut(*index) {
+                        note.start = original.start + shift;
+                        // Borné juste au-dessus.
+                        note.pitch = (i32::from(original.pitch) + rows) as u8;
+                    }
+                }
+            }
+            DragKind::Resize => {
+                let change = place(grabbed.end() + moved) - grabbed.end();
+                let shortest = if free { MIN_NOTE_SECONDS } else { step };
+                for (index, original) in &drag.originals {
+                    if let Some(note) = notes.get_mut(*index) {
+                        note.length = (original.length + change).max(shortest.min(original.length));
+                    }
+                }
+                self.length = notes[drag.grabbed].length / beat;
+            }
+        }
+    }
+
+    /// Hauteur à faire entendre pendant un déplacement.
+    fn dragged_pitch(&self, clip: &Clip) -> Option<u8> {
+        let drag = self.drag.as_ref()?;
+        let note = clip.notes.as_ref()?.get(drag.grabbed)?;
+        (drag.kind == DragKind::Move).then_some(note.pitch)
+    }
+
+    fn sound(&mut self, track: usize, pitch: u8, request: &mut Request) {
+        if self.sounding == Some((track, pitch)) {
+            return;
+        }
+        self.silence(request);
+        self.sounding = Some((track, pitch));
+        request.commands.push(Command::PlayNote {
+            track,
+            pitch,
+            velocity: self.velocity,
+        });
+    }
+
+    fn silence(&mut self, request: &mut Request) {
+        if let Some((track, pitch)) = self.sounding.take() {
+            request.commands.push(Command::StopNote { track, pitch });
+        }
+    }
+
+    fn marquee(&mut self, ui: &Ui, grid: Rect, clip: &Clip, input: &Pointer) {
+        let Some(marquee) = &self.marquee else {
+            return;
+        };
+        if let Some(at) = input.at {
+            let origin = pos2(
+                self.x(grid, marquee.time),
+                marquee.y + grid.top() - self.scroll,
+            );
+            let area = Rect::from_two_pos(origin, at);
+            self.selected = marquee.before.clone();
+            let notes = clip.notes.as_deref().unwrap_or_default();
+            for (index, note) in notes.iter().enumerate() {
+                if self.note_rect(grid, clip, note).intersects(area) {
+                    self.selected.insert(index);
+                }
+            }
+            let color = ui.visuals().selection.bg_fill;
+            ui.painter_at(grid).rect(
+                area,
+                CornerRadius::ZERO,
+                color.gamma_multiply(0.25),
+                Stroke::new(1.0, color),
+                StrokeKind::Inside,
+            );
+        }
+        if !input.primary_down {
+            self.marquee = None;
+        }
+    }
+
+    fn visible_pitches(&self, grid: Rect) -> impl Iterator<Item = u8> + use<> {
+        let lowest = self.pitch(grid, grid.bottom()).clamp(0, 127) as u8;
+        let highest = self.pitch(grid, grid.top()).clamp(0, 127) as u8;
+        lowest..=highest
+    }
+
+    fn paint_grid(&self, ui: &Ui, grid: Rect, ruler: Rect, clip: &Clip, tempo: f32) {
+        let painter = ui.painter_at(grid);
+        let visuals = ui.visuals();
+        painter.rect_filled(grid, CornerRadius::ZERO, visuals.extreme_bg_color);
+        let line = visuals.widgets.noninteractive.bg_stroke.color;
+        for pitch in self.visible_pitches(grid) {
+            let top = self.row_top(grid, pitch);
+            if is_black(pitch) {
+                let row = grid.with_min_y(top).with_max_y(top + ROW_HEIGHT);
+                painter.rect_filled(row, CornerRadius::ZERO, line.gamma_multiply(0.3));
+            }
+            if pitch % 12 == 0 {
+                painter.hline(grid.x_range(), top + ROW_HEIGHT, (1.0, line));
+            }
+        }
+
+        let ruler_painter = ui.painter_at(ruler);
+        ruler_painter.rect_filled(ruler, CornerRadius::ZERO, visuals.faint_bg_color);
+        let beat = 60.0 / f64::from(tempo);
+        let mut step = self.grid;
+        while step * beat * self.scale < MIN_LINE_SPACING {
+            // Des triolets aux temps, puis de mesure en mesure.
+            step = if step < 1.0 {
+                1.0
+            } else {
+                step * BEATS_PER_BAR
+            };
+        }
+        let first = (self.origin / beat / step).floor() as u64;
+        let last = (self.time(grid, grid.right()) / beat / step).ceil() as u64;
+        for index in first..=last {
+            let position = index as f64 * step;
+            let whole = |unit: f64| (position / unit - (position / unit).round()).abs() < 1.0e-6;
+            let x = self.x(grid, position * beat);
+            let strength = if whole(BEATS_PER_BAR) {
+                1.0
+            } else if whole(1.0) {
+                0.6
+            } else {
+                0.25
+            };
+            painter.vline(x, grid.y_range(), (1.0, line.gamma_multiply(strength)));
+            if whole(BEATS_PER_BAR) {
+                ruler_painter.text(
+                    pos2(x + 3.0, ruler.top() + 1.0),
+                    Align2::LEFT_TOP,
+                    (position / BEATS_PER_BAR).round() as u64 + 1,
+                    FontId::proportional(11.0),
+                    visuals.text_color(),
+                );
+            }
+        }
+        // Hors du clip, rien ne s'entend.
+        let shade = Color32::from_black_alpha(28);
+        for outside in [
+            grid.with_max_x(self.x(grid, clip.start)),
+            grid.with_min_x(self.x(grid, clip.end())),
+        ] {
+            if outside.is_positive() {
+                painter.rect_filled(outside, CornerRadius::ZERO, shade);
+            }
+        }
+    }
+
+    fn paint_notes(&self, ui: &Ui, grid: Rect, clip: &Clip) {
+        let painter = ui.painter_at(grid);
+        let notes = clip.notes.as_deref().unwrap_or_default();
+        for (index, note) in notes.iter().enumerate() {
+            let rect = self.note_rect(grid, clip, note);
+            if !rect.intersects(grid) {
+                continue;
+            }
+            let outline = if self.selected.contains(&index) {
+                Stroke::new(2.0, ui.visuals().strong_text_color())
+            } else {
+                Stroke::new(1.0, NOTE_COLOR)
+            };
+            // Plus la note est forte, plus elle est foncée.
+            let color = NOTE_COLOR.gamma_multiply(0.25 + 0.75 * note.velocity);
+            painter.rect(
+                rect.shrink2(vec2(0.0, 0.5)),
+                CornerRadius::same(2),
+                color,
+                outline,
+                StrokeKind::Inside,
+            );
+        }
+    }
+
+    /// Clavier à gauche : appuyer fait entendre la note.
+    fn keyboard(&mut self, ui: &Ui, keys: Rect, track: usize, request: &mut Request) {
+        let painter = ui.painter_at(keys);
+        for pitch in self.visible_pitches(keys) {
+            let top = self.row_top(keys, pitch);
+            let key = keys.with_min_y(top).with_max_y(top + ROW_HEIGHT);
+            let pressed = self.sounding == Some((track, pitch));
+            self.paint_key(&painter, key, pitch, pressed);
+        }
+        let response = ui.interact(keys, ui.scope_id().with("keys"), Sense::click_and_drag());
+        if response.is_pointer_button_down_on()
+            && ui.input(|input| input.pointer.primary_down())
+            && let Some(at) = response.interact_pointer_pos()
+            && let Ok(pitch) = u8::try_from(self.pitch(keys, at.y))
+        {
+            self.sound(track, pitch.min(MAX_PITCH), request);
+        }
+    }
+
+    fn paint_key(&self, painter: &Painter, key: Rect, pitch: u8, pressed: bool) {
+        let color = if pressed {
+            NOTE_COLOR
+        } else if is_black(pitch) {
+            Color32::from_gray(50)
+        } else {
+            Color32::from_gray(240)
+        };
+        painter.rect_filled(key.shrink2(vec2(0.0, 0.5)), CornerRadius::ZERO, color);
+        if pitch % 12 == 0 {
+            painter.text(
+                key.right_center() - vec2(3.0, 0.0),
+                Align2::RIGHT_CENTER,
+                // Le do central, 60, est le do 3 des claviers français.
+                format!("Do{}", i32::from(pitch) / 12 - 2),
+                FontId::proportional(9.0),
+                Color32::BLACK,
+            );
+        }
+    }
+}
+
+struct Pointer {
+    at: Option<Pos2>,
+    primary: bool,
+    primary_down: bool,
+    erasing: bool,
+    /// Alt : ignore la grille.
+    free: bool,
+    /// Ctrl ou Maj : ajoute à la sélection.
+    extend: bool,
+}
+
+fn first_start(notes: &[Note]) -> f64 {
+    let starts = notes.iter().map(|note| note.start);
+    starts.fold(f64::INFINITY, f64::min)
+}
+
+fn max_scroll(grid: Rect) -> f32 {
+    ((f32::from(MAX_PITCH) + 1.0) * ROW_HEIGHT - grid.height()).max(0.0)
+}
+
+fn is_black(pitch: u8) -> bool {
+    matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+fn wave_name(wave: Wave) -> &'static str {
+    match wave {
+        Wave::Sine => "Sinus",
+        Wave::Triangle => "Triangle",
+        Wave::Saw => "Dents de scie",
+        Wave::Square => "Carré",
+    }
+}
+
+fn instrument(ui: &mut Ui, settings: &mut SynthSettings) {
+    ui.spacing_mut().slider_width = 70.0;
+    Grid::new("synth").num_columns(2).show(ui, |ui| {
+        ui.label("Onde");
+        ComboBox::from_id_salt("wave")
+            .selected_text(wave_name(settings.wave))
+            .show_ui(ui, |ui| {
+                for wave in [Wave::Sine, Wave::Triangle, Wave::Saw, Wave::Square] {
+                    ui.selectable_value(&mut settings.wave, wave, wave_name(wave));
+                }
+            });
+        ui.end_row();
+        let percent = |value| {
+            Slider::new(value, 0.0..=1.0)
+                .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+                .custom_parser(|text| {
+                    let number = text.trim().trim_end_matches('%').trim_end();
+                    Some(number.parse::<f64>().ok()? / 100.0)
+                })
+        };
+        let time = |value| {
+            Slider::new(value, ENVELOPE_RANGE)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" ms")
+        };
+        ui.label("Coupure");
+        ui.add(
+            Slider::new(&mut settings.cutoff_hz, CUTOFF_RANGE)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" Hz"),
+        );
+        ui.end_row();
+        ui.label("Résonance");
+        ui.add(percent(&mut settings.resonance));
+        ui.end_row();
+        ui.label("Attaque");
+        ui.add(time(&mut settings.attack_ms));
+        ui.end_row();
+        ui.label("Déclin");
+        ui.add(time(&mut settings.decay_ms));
+        ui.end_row();
+        ui.label("Maintien");
+        ui.add(percent(&mut settings.sustain));
+        ui.end_row();
+        ui.label("Extinction");
+        ui.add(time(&mut settings.release_ms));
+        ui.end_row();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Context, Event, Modifiers, RawInput};
+
+    /// Vrai éditeur dans un contexte egui sans fenêtre : 100 px/s, 120 BPM (une
+    /// double croche = 0,125 s), un clip vide de deux secondes placé à une seconde.
+    struct Harness {
+        ctx: Context,
+        roll: PianoRoll,
+        project: Project,
+        clock: f64,
+        commands: Vec<Command>,
+    }
+
+    const GRID: Rect = Rect {
+        min: pos2(CONTROLS_WIDTH + KEYS_WIDTH, RULER_HEIGHT),
+        max: pos2(1_000.0, 300.0),
+    };
+
+    impl Harness {
+        fn new() -> Self {
+            let mut project = Project::default();
+            project.add_midi_track();
+            let id = project.add_midi_clip(0, 1.0, 2.0).unwrap();
+            let mut roll = PianoRoll::new();
+            roll.open(id);
+            let mut harness = Self {
+                ctx: Context::default(),
+                roll,
+                project,
+                clock: 0.0,
+                commands: Vec::new(),
+            };
+            harness.frame(Vec::new(), Modifiers::NONE);
+            harness.roll.scale = 100.0;
+            harness.roll.origin = 1.0;
+            harness.roll.length = 0.5;
+            harness
+        }
+
+        fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            self.clock += 0.1;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_000.0, 300.0))),
+                time: Some(self.clock),
+                events,
+                ..Default::default()
+            };
+            let mut commands = Vec::new();
+            self.ctx
+                .run_ui(input, |ui| {
+                    let request = self.roll.show(ui, &mut self.project, 0.0);
+                    commands.extend(request.commands);
+                })
+                .drop_without_applying_deltas();
+            self.commands.extend(commands);
+        }
+
+        /// Glisse d'un point à l'autre, donnés en secondes du projet et hauteur.
+        fn gesture(
+            &mut self,
+            button: PointerButton,
+            from: (f64, u8),
+            to: (f64, u8),
+            modifiers: Modifiers,
+        ) {
+            let at = |(time, pitch): (f64, u8)| {
+                let y = self.roll.row_top(GRID, pitch) + ROW_HEIGHT / 2.0;
+                pos2(self.roll.x(GRID, time), y)
+            };
+            let (from, to) = (at(from), at(to));
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            };
+            self.frame(vec![Event::PointerMoved(from)], modifiers);
+            self.frame(vec![press(from, true)], modifiers);
+            for step in 1..=5 {
+                let position = from + (to - from) * (step as f32 / 5.0);
+                self.frame(vec![Event::PointerMoved(position)], modifiers);
+            }
+            self.frame(vec![press(to, false)], modifiers);
+        }
+
+        fn click(&mut self, at: (f64, u8), modifiers: Modifiers) {
+            self.gesture(PointerButton::Primary, at, at, modifiers);
+        }
+
+        fn drag(&mut self, from: (f64, u8), to: (f64, u8), modifiers: Modifiers) {
+            self.gesture(PointerButton::Primary, from, to, modifiers);
+        }
+
+        fn notes(&self) -> Vec<(f64, f64, u8)> {
+            let notes = self.project.tracks[0].clips[0].notes.as_ref().unwrap();
+            let round = |value: f64| (value * 1.0e4).round() / 1.0e4;
+            notes
+                .iter()
+                .map(|note| (round(note.start), round(note.length), note.pitch))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn clicking_places_a_note_in_the_cell_and_plays_it() {
+        let mut harness = Harness::new();
+        harness.click((1.6, 60), Modifiers::NONE);
+        // La case de 1,5 à 1,625 s ; compté depuis le début du clip.
+        assert_eq!(harness.notes(), [(0.5, 0.25, 60)]);
+        assert!(matches!(
+            harness.commands[..],
+            [
+                Command::PlayNote {
+                    track: 0,
+                    pitch: 60,
+                    ..
+                },
+                Command::StopNote {
+                    track: 0,
+                    pitch: 60
+                }
+            ]
+        ));
+        // Cliquer dessus la choisit sans la changer.
+        harness.click((1.6, 60), Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.5, 0.25, 60)]);
+        assert!(harness.roll.is_active());
+    }
+
+    #[test]
+    fn notes_move_stretch_and_are_erased() {
+        let mut harness = Harness::new();
+        harness.click((1.5, 60), Modifiers::NONE);
+        harness.drag((1.55, 60), (1.83, 64), Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.75, 0.25, 64)]);
+        harness.drag((1.99, 64), (2.23, 64), Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.75, 0.5, 64)]);
+        // La prochaine note garde cette durée.
+        harness.click((1.0, 55), Modifiers::NONE);
+        assert_eq!(harness.notes()[1], (0.0, 0.5, 55));
+        // Impossible de sortir par la gauche.
+        harness.drag((1.1, 55), (0.9, 55), Modifiers::ALT);
+        assert_eq!(harness.notes()[1].0, 0.0);
+        let right = PointerButton::Secondary;
+        harness.gesture(right, (1.9, 64), (1.9, 64), Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.0, 0.5, 55)]);
+    }
+
+    #[test]
+    fn a_selection_is_edited_as_one() {
+        let mut harness = Harness::new();
+        harness.click((1.0, 60), Modifiers::NONE);
+        harness.click((1.25, 64), Modifiers::NONE);
+        harness.click((2.0, 68), Modifiers::NONE);
+        harness.drag((1.01, 66), (1.4, 59), Modifiers::SHIFT);
+        // La note 2 était encore choisie : Maj ajoute.
+        harness.click((2.05, 68), Modifiers::COMMAND);
+        assert_eq!(harness.roll.selected, BTreeSet::from([0, 1]));
+
+        harness.roll.duplicate(&mut harness.project);
+        assert_eq!(
+            harness.notes()[3..],
+            [(0.5, 0.25, 60), (0.75, 0.25, 64)],
+            "juste après"
+        );
+        harness.drag((1.55, 60), (1.55, 58), Modifiers::NONE);
+        assert_eq!(harness.notes()[3..], [(0.5, 0.25, 58), (0.75, 0.25, 62)]);
+
+        assert!(harness.roll.copy(&mut harness.project));
+        harness.roll.delete(&mut harness.project);
+        assert_eq!(harness.notes().len(), 3);
+        harness.roll.paste(&mut harness.project, 2.51);
+        assert_eq!(harness.notes()[3..], [(1.5, 0.25, 58), (1.75, 0.25, 62)]);
+    }
+
+    #[test]
+    fn a_click_picks_one_note_of_a_group_and_a_short_right_click_erases() {
+        let mut harness = Harness::new();
+        harness.click((1.0, 60), Modifiers::NONE);
+        harness.click((1.5, 64), Modifiers::NONE);
+        harness.roll.select_all(&mut harness.project);
+        harness.click((1.1, 60), Modifiers::NONE);
+        assert_eq!(harness.roll.selected, BTreeSet::from([0]));
+
+        // Appui et relâchement dans la même image.
+        let pos = pos2(
+            harness.roll.x(GRID, 1.6),
+            harness.roll.row_top(GRID, 64) + 3.0,
+        );
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        harness.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        harness.frame(vec![button(true), button(false)], Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.0, 0.25, 60)]);
+    }
+
+    #[test]
+    fn the_view_follows_the_clip_when_the_tempo_changes() {
+        let mut harness = Harness::new();
+        let left = |harness: &Harness| {
+            let clip = &harness.project.tracks[0].clips[0];
+            (
+                harness.roll.x(GRID, clip.start),
+                harness.roll.x(GRID, clip.end()),
+            )
+        };
+        let before = left(&harness);
+        harness.project.set_tempo(60.0);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        assert_eq!(left(&harness), before);
+    }
+
+    #[test]
+    fn placing_a_note_past_the_end_extends_the_clip_to_the_bar() {
+        let mut harness = Harness::new();
+        // Le clip finit à 3 s ; la mesure suivante commence à 4 s.
+        harness.click((3.2, 60), Modifiers::NONE);
+        let clip = &harness.project.tracks[0].clips[0];
+        assert_eq!((clip.start, clip.length), (1.0, 3.0));
+    }
+
+    #[test]
+    fn the_editor_closes_with_its_clip() {
+        let mut harness = Harness::new();
+        harness.project.tracks.clear();
+        harness.frame(Vec::new(), Modifiers::NONE);
+        assert!(!harness.roll.is_open());
+    }
+}

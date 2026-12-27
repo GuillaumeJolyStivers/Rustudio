@@ -8,7 +8,7 @@ use eframe::egui::{
     vec2,
 };
 
-use crate::media::{LoadedAudio, Media, file_name};
+use crate::media::{LoadedAudio, Media};
 use crate::peak_meter::PeakMeter;
 use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
 use crate::strip;
@@ -213,6 +213,10 @@ pub struct Timeline {
     pub selected: Selection,
     /// Piste qui recevra la prochaine prise.
     pub armed: Option<usize>,
+    /// Clip MIDI à ouvrir dans l'éditeur de notes.
+    pub opened: Option<u64>,
+    /// Double-clic dans le vide : piste et instant.
+    blank: Option<(usize, f64)>,
 }
 
 impl Timeline {
@@ -229,6 +233,8 @@ impl Timeline {
             rows_top: 0.0,
             selected: Selection::new(),
             armed: None,
+            opened: None,
+            blank: None,
         }
     }
 
@@ -380,6 +386,12 @@ impl Timeline {
         let rows = lanes.with_min_y(ruler.bottom());
         self.apply_marquee(ui, rows, project);
         self.paint_loop_region(ui, rows, project.loop_range);
+        if let Some((track, time)) = self.blank.take() {
+            // Une mesure, celle où l'on a cliqué.
+            let bar = BEATS_PER_BAR * 60.0 / f64::from(project.tempo);
+            let start = (time / bar).floor() * bar;
+            self.opened = project.add_midi_clip(track, start, bar).or(self.opened);
+        }
         if let Some(index) = removed {
             project.tracks.remove(index);
             *editing = None;
@@ -434,9 +446,13 @@ impl Timeline {
                 let row = ((pointer.y - self.rows_top) / LANE_HEIGHT).max(0.0) as isize;
                 drag.move_clips(project, shift, row);
             } else if let Some(clip) = project.clip_mut(drag.original.id) {
-                let available = media
-                    .get(&clip.source)
-                    .map(|audio| audio.duration() - drag.original.offset);
+                let available = if clip.is_midi() {
+                    Some(f64::INFINITY)
+                } else {
+                    media
+                        .get(&clip.source)
+                        .map(|audio| audio.duration() - drag.original.offset)
+                };
                 drag.reshape(clip, moved, place, available);
             }
         }
@@ -645,7 +661,15 @@ impl Timeline {
         beats: &[Beat],
     ) -> Option<f64> {
         // Le fond avant les clips : egui donne la priorité au dernier déclaré.
-        let mut seek = self.background(ui, lane, ui.scope_id().with(("lane", index)));
+        let id = ui.scope_id().with(("lane", index));
+        let mut seek = self.background(ui, lane, id);
+        if project.tracks[index].is_midi()
+            && let Some(response) = ui.ctx().read_response(id)
+            && response.double_clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            self.blank = Some((index, self.time(lane, pointer.x)));
+        }
 
         let painter = ui.painter_at(lane);
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -678,7 +702,7 @@ impl Timeline {
     /// Bouts des fondus, en haut du clip. Aucun si le clip est trop étroit.
     fn fade_handles(&self, rect: Rect, clip: &Clip) -> Option<[Pos2; 2]> {
         let inset = EDGE_WIDTH;
-        (rect.width() >= 6.0 * EDGE_WIDTH).then(|| {
+        (!clip.is_midi() && rect.width() >= 6.0 * EDGE_WIDTH).then(|| {
             let x = |time: f64| {
                 let x = rect.left() + (time * self.scale) as f32;
                 pos2(
@@ -757,6 +781,9 @@ impl Timeline {
                 grabbed: self.raw_time(lane, origin.x),
             });
         }
+        if response.double_clicked() && clip.is_midi() {
+            self.opened = Some(clip.id);
+        }
         if response.clicked() {
             if extend && self.selected.remove(&clip.id) {
                 return None;
@@ -801,10 +828,10 @@ impl Timeline {
             outline,
             StrokeKind::Inside,
         );
-        let mut label = file_name(&clip.source);
+        let mut label = clip.label();
         let mut label_color = ui.visuals().strong_text_color();
         let audio = media.get(&clip.source);
-        if audio.is_none() {
+        if audio.is_none() && !clip.is_midi() {
             if media.has_failed(&clip.source) {
                 label.push_str(" (illisible ou introuvable)");
                 label_color = ui.visuals().error_fg_color;
@@ -824,7 +851,36 @@ impl Timeline {
         if let Some(audio) = audio {
             self.paint_waveform(painter, lane, rect, audio, clip, color);
         }
-        self.paint_fades(ui, painter, lane, rect, clip);
+        if clip.is_midi() {
+            self.paint_notes(painter, lane, rect, clip, color);
+        } else {
+            self.paint_fades(ui, painter, lane, rect, clip);
+        }
+    }
+
+    /// Aperçu des notes : un trait chacune, cadré sur leur étendue.
+    fn paint_notes(&self, painter: &Painter, lane: Rect, rect: Rect, clip: &Clip, color: Color32) {
+        let body = rect.with_min_y(rect.top() + CLIP_HEADER).shrink(3.0);
+        let notes = clip.notes.as_deref().unwrap_or_default();
+        let pitches = || notes.iter().map(|note| f32::from(note.pitch));
+        // Au moins une octave, pour qu'une note seule reste au milieu.
+        let lowest = pitches().fold(127.0, f32::min);
+        let highest = pitches().fold(0.0, f32::max);
+        let middle = (lowest + highest) / 2.0;
+        let half = ((highest - lowest) / 2.0).max(6.0);
+        let painter = painter.with_clip_rect(body.intersect(lane));
+        let mut mesh = Mesh::default();
+        for note in notes {
+            let left = self.x(lane, clip.start + note.start - clip.offset);
+            let width = ((note.length * self.scale) as f32).max(1.5);
+            let y = body.center().y
+                - (f32::from(note.pitch) - middle) / half * (body.height() / 2.0 - 2.0);
+            if left < lane.right() && left + width > lane.left() {
+                let bar = Rect::from_min_size(pos2(left, y - 1.5), vec2(width, 3.0));
+                mesh.add_colored_rect(bar, color);
+            }
+        }
+        painter.add(Shape::mesh(mesh));
     }
 
     /// Courbe des fondus, et poignées si la souris est sur le clip.

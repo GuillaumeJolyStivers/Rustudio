@@ -61,7 +61,7 @@ impl EngineSync {
         let empty = Track::default();
         for (index, sent) in self.tracks.iter_mut().enumerate() {
             let track = project.tracks.get(index).unwrap_or(&empty);
-            let is_ready = |clip: &Clip| media.get(&clip.source).is_some();
+            let is_ready = |clip: &Clip| clip.is_midi() || media.get(&clip.source).is_some();
             if settled
                 && (track.clips != sent.settings.clips
                     || !track
@@ -70,9 +70,13 @@ impl EngineSync {
                         .map(is_ready)
                         .eq(sent.ready.iter().copied()))
             {
-                send(playlist_command(index, track, media))?;
+                send(playlist_command(index, track, media, self.sample_rate))?;
                 sent.settings.clips.clone_from(&track.clips);
                 sent.ready = track.clips.iter().map(is_ready).collect();
+            }
+            if track.instrument != sent.settings.instrument {
+                send(instrument_command(index, track))?;
+                sent.settings.instrument = track.instrument;
             }
             if track.gain_db != sent.settings.gain_db {
                 send(gain_command(index, track))?;
@@ -123,11 +127,12 @@ impl EngineSync {
 
 /// Toutes les commandes décrivant le projet, pour un rendu hors ligne. Sans la
 /// boucle : l'export lit le projet une seule fois, du début à la fin.
-pub fn full_setup(project: &Project, media: &Media) -> Vec<Command> {
+pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Command> {
     let mut commands = Vec::new();
     for (index, track) in project.tracks.iter().enumerate() {
         commands.extend([
-            playlist_command(index, track, media),
+            playlist_command(index, track, media, sample_rate),
+            instrument_command(index, track),
             gain_command(index, track),
             pan_command(index, track),
             mute_command(index, track),
@@ -146,15 +151,27 @@ pub fn full_setup(project: &Project, media: &Media) -> Vec<Command> {
     commands
 }
 
-fn playlist_command(index: usize, track: &Track, media: &Media) -> Command {
+fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32) -> Command {
     let regions: Vec<_> = track
         .clips
         .iter()
         .filter_map(|clip| Some(clip.region(media.get(&clip.source)?)))
         .collect();
+    let clips = track.clips.iter();
+    let notes: Vec<_> = clips
+        .flat_map(|clip| clip.placed_notes(sample_rate))
+        .collect();
+    let has_content = !regions.is_empty() || !notes.is_empty();
     Command::SetPlaylist {
         track: index,
-        playlist: (!regions.is_empty()).then(|| Arc::new(Playlist::new(regions))),
+        playlist: has_content.then(|| Arc::new(Playlist::new(regions).with_notes(notes))),
+    }
+}
+
+fn instrument_command(track: usize, settings: &Track) -> Command {
+    Command::SetInstrument {
+        track,
+        settings: settings.instrument.unwrap_or_default(),
     }
 }
 
@@ -219,7 +236,7 @@ mod tests {
     use super::*;
     use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
-    use crate::project::{GAIN_FLOOR_DB, LoopRange};
+    use crate::project::{GAIN_FLOOR_DB, LoopRange, Note};
     use daw_core::{AudioClip, render_offline};
     use std::path::Path;
 
@@ -284,7 +301,7 @@ mod tests {
         ));
         // Et l'export l'ignore.
         assert!(
-            !full_setup(&project, &media)
+            !full_setup(&project, &media, 48_000)
                 .iter()
                 .any(|command| matches!(command, Command::SetLoop(_)))
         );
@@ -313,16 +330,58 @@ mod tests {
         assert!(changes(&mut sync, &project, &media, true).is_empty());
 
         let mut peak = 0.0_f32;
-        render_offline(48_000, full_setup(&project, &media), 1.0, |left, _| {
-            peak = left.iter().fold(peak, |peak, s| peak.max(s.abs()));
-            Ok::<(), std::io::Error>(())
-        })
+        render_offline(
+            48_000,
+            full_setup(&project, &media, 48_000),
+            1.0,
+            |left, _| {
+                peak = left.iter().fold(peak, |peak, s| peak.max(s.abs()));
+                Ok::<(), std::io::Error>(())
+            },
+        )
         .unwrap();
         assert_eq!(peak, 0.0, "le bus est coupé");
 
         project.remove_bus(0);
         // Sortie, départ et volume du bus reviennent à l'état neutre.
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 3);
+    }
+
+    #[test]
+    fn midi_reaches_the_engine_and_the_export() {
+        let media = Media::default();
+        let mut project = Project::default();
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.add_midi_track();
+        let id = project.add_midi_clip(0, 0.5, 1.0).unwrap();
+        // L'instrument est encore celui par défaut du moteur, mais il est nommé.
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+        project.clip_mut(id).unwrap().notes = Some(vec![Note {
+            start: 0.0,
+            length: 0.5,
+            pitch: 60,
+            velocity: 1.0,
+        }]);
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetPlaylist {
+                track: 0,
+                playlist: Some(_)
+            }]
+        ));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
+        let mut output = Vec::new();
+        let setup = full_setup(&project, &media, 48_000);
+        render_offline(48_000, setup, 1.0, |left, _| {
+            output.extend_from_slice(left);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        let first = output.iter().position(|sample| *sample != 0.0).unwrap();
+        assert!((24_000..24_010).contains(&first), "{first}");
+        assert!(output.len() > 48_000);
     }
 
     #[test]
@@ -345,10 +404,15 @@ mod tests {
         let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
         let render = |project: &Project| {
             let mut output = Vec::new();
-            render_offline(48_000, full_setup(project, &media), 1.0, |left, _| {
-                output.extend_from_slice(left);
-                Ok::<(), std::io::Error>(())
-            })
+            render_offline(
+                48_000,
+                full_setup(project, &media, 48_000),
+                1.0,
+                |left, _| {
+                    output.extend_from_slice(left);
+                    Ok::<(), std::io::Error>(())
+                },
+            )
             .unwrap();
             output
         };

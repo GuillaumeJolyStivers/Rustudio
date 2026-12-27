@@ -4,6 +4,7 @@ use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
 use crate::dsp::Smoother;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
+use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
 /// Partie de la timeline à lire, d'un seul tenant.
@@ -49,6 +50,9 @@ impl Mix {
 /// Piste audio : un contenu, une tranche, une sortie et des départs.
 pub(crate) struct Track {
     playlist: Option<Arc<Playlist>>,
+    pub synth: Synth,
+    /// Fin du contenu, extinction de la dernière note comprise.
+    end: u64,
     pub channel: Channel,
     muted: bool,
     soloed: bool,
@@ -67,6 +71,8 @@ impl Track {
         let level = |value| Smoother::new(value, GAIN_SMOOTHING_SECONDS, sample_rate);
         Self {
             playlist: None,
+            synth: Synth::new(sample_rate),
+            end: 0,
             channel: Channel::new(sample_rate),
             muted: false,
             soloed: false,
@@ -82,7 +88,22 @@ impl Track {
     /// détruire sur le thread audio.
     #[must_use]
     pub fn replace_playlist(&mut self, playlist: Option<Arc<Playlist>>) -> Option<Arc<Playlist>> {
-        std::mem::replace(&mut self.playlist, playlist)
+        let old = std::mem::replace(&mut self.playlist, playlist);
+        self.update_end();
+        old
+    }
+
+    pub fn set_instrument(&mut self, settings: SynthSettings) {
+        self.synth.configure(settings);
+        self.update_end();
+    }
+
+    fn update_end(&mut self) {
+        let tail = self.synth.tail();
+        self.end = self
+            .playlist
+            .as_ref()
+            .map_or(0, |playlist| playlist.end(tail));
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -133,11 +154,19 @@ impl Track {
 
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
+        if self.synth.is_active() {
+            return;
+        }
         self.channel.settle();
         if !self.channel.is_ringing() {
             self.to_master.snap();
             self.to_buses.iter_mut().for_each(Smoother::snap);
         }
+    }
+
+    /// Vrai si une note ou un effet s'entend encore sans la timeline.
+    pub fn is_ringing(&self) -> bool {
+        self.synth.is_active() || self.channel.is_ringing()
     }
 
     pub fn playlist(&self) -> Option<&Playlist> {
@@ -146,11 +175,12 @@ impl Track {
 
     /// Première position après le contenu, 0 si la piste est vide.
     pub fn end(&self) -> u64 {
-        self.playlist.as_ref().map_or(0, |playlist| playlist.end())
+        self.end
     }
 
     /// Ajoute `frames` échantillons (au plus `INTERNAL_BLOCK`) au mixage général et
-    /// aux bus. Sans `source`, seule la fin des effets s'entend.
+    /// aux bus. Sans `source`, seules les notes jouées à la main et la
+    /// fin des effets s'entendent.
     pub fn mix_into(
         &mut self,
         source: Option<Source>,
@@ -160,10 +190,23 @@ impl Track {
     ) -> Activity {
         let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
-        let fed = match (source, &self.playlist) {
+        let mut fed = match (source, &self.playlist) {
             (Some(source), Some(playlist)) => read(playlist, source, left, right),
             _ => false,
         };
+        let timeline = source.map(|source| {
+            let notes = self.playlist.as_ref().map_or(&[][..], |list| list.notes());
+            (notes, source.position, source.fades)
+        });
+        let mut played = [0.0; INTERNAL_BLOCK];
+        let played = &mut played[..frames];
+        if self.synth.render(timeline, played) {
+            fed = true;
+            for ((left, right), played) in left.iter_mut().zip(right.iter_mut()).zip(played) {
+                *left += *played;
+                *right += *played;
+            }
+        }
         let Some(activity) = self.channel.process(fed, left, right) else {
             self.settle();
             return Activity::default();

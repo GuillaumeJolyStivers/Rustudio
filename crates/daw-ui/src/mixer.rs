@@ -115,6 +115,8 @@ pub fn show_window(
         .resizable(false)
         // Quatre départs dépassent une petite fenêtre.
         .vscroll(true)
+        .default_height(700.0)
+        .max_height((ctx.content_rect().height() - 60.0).max(200.0))
         .default_pos(pos2(420.0, 90.0))
         .show(ctx, |ui| {
             if !enabled {

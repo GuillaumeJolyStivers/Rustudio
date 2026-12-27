@@ -15,6 +15,7 @@ use crate::document::Document;
 use crate::media::{Media, file_name};
 use crate::mixer;
 use crate::peak_meter::PeakMeter;
+use crate::piano::PianoRoll;
 use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
 use crate::settings::Settings;
 use crate::strip::volume;
@@ -87,6 +88,7 @@ enum Action {
     Duplicate,
     Delete,
     AddTrack,
+    AddMidiTrack,
 }
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
@@ -143,6 +145,7 @@ pub struct App {
     /// Fichiers ajoutés, en attente de décodage pour connaître leur durée.
     imports: Vec<PathBuf>,
     timeline: Timeline,
+    piano: PianoRoll,
     clipboard: Clipboard,
     /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
     metronome: bool,
@@ -176,6 +179,7 @@ impl App {
             media: Media::default(),
             imports: Vec::new(),
             timeline: Timeline::new(),
+            piano: PianoRoll::new(),
             clipboard: Clipboard::default(),
             metronome: false,
             fit_when_loaded: false,
@@ -280,6 +284,7 @@ impl App {
                 fade_in: 0.0,
                 fade_out: 0.0,
                 source: path.clone(),
+                notes: None,
             };
             project.tracks.push(Track {
                 name: file_name(&path),
@@ -331,7 +336,9 @@ impl App {
         self.imports.clear();
         self.media.clear();
         for clip in self.document.project.clips() {
-            self.media.request(&clip.source);
+            if !clip.is_midi() {
+                self.media.request(&clip.source);
+            }
         }
         self.timeline.selected.clear();
         self.fit_when_loaded = true;
@@ -425,6 +432,15 @@ impl App {
             }
             project.add_track();
             self.timeline.armed = Some(project.tracks.len() - 1);
+        }
+        // Annuler a pu mettre une piste MIDI à la place de la piste armée.
+        let armed = self
+            .timeline
+            .armed
+            .and_then(|index| self.document.project.tracks.get(index));
+        if armed.is_some_and(Track::is_midi) {
+            self.timeline.armed = None;
+            return Err("Armez une piste audio avec son bouton R.".to_owned());
         }
         self.update_input();
         let (Some(track), Some(input), Some(session)) =
@@ -629,12 +645,15 @@ impl App {
         else {
             return;
         };
-        if project.clips().any(|clip| clip.source == path) {
+        if project
+            .clips()
+            .any(|clip| !clip.is_midi() && clip.source == path)
+        {
             self.fail("Export refusé : ce fichier est utilisé par le projet.");
             return;
         }
 
-        let setup = full_setup(project, &self.media);
+        let setup = full_setup(project, &self.media, sample_rate);
         let gain = fader_gain(project.master_db);
         let (sender, receiver) = channel();
         let (target, ctx) = (path.clone(), ctx.clone());
@@ -673,6 +692,25 @@ impl App {
             return;
         }
         let project = &mut self.document.project;
+        if self.piano.is_active() {
+            // Dernier clic dans l'éditeur : ces actions visent les notes.
+            match action {
+                Action::Delete => return self.piano.delete(project),
+                Action::Duplicate => return self.piano.duplicate(project),
+                Action::SelectAll => return self.piano.select_all(project),
+                Action::Paste => return self.piano.paste(project, playhead),
+                Action::Cut | Action::Copy => {
+                    if self.piano.copy(project) {
+                        ctx.copy_text("Notes".to_owned());
+                        if matches!(action, Action::Cut) {
+                            self.piano.delete(project);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let selected = &mut self.timeline.selected;
         match action {
             Action::New => self.leave(ctx, Leave::New),
@@ -691,7 +729,7 @@ impl App {
                 self.clipboard = project.copy(selected);
                 // egui n'annonce « coller » que si le presse-papiers du système
                 // contient du texte.
-                let names = self.clipboard.clips().map(|clip| file_name(&clip.source));
+                let names = self.clipboard.clips().map(Clip::label);
                 ctx.copy_text(names.collect::<Vec<_>>().join("\n"));
                 if matches!(action, Action::Cut) {
                     project.remove_clips(selected);
@@ -703,7 +741,9 @@ impl App {
                     *selected = project.paste(&self.clipboard, playhead);
                     // Les clips peuvent venir d'un projet fermé depuis.
                     for clip in self.clipboard.clips() {
-                        self.media.request(&clip.source);
+                        if !clip.is_midi() {
+                            self.media.request(&clip.source);
+                        }
                     }
                 }
             }
@@ -719,6 +759,14 @@ impl App {
             }
             Action::Delete => project.remove_clips(selected),
             Action::AddTrack => project.add_track(),
+            Action::AddMidiTrack => {
+                let bar = 240.0 / f64::from(project.tempo);
+                let start = (playhead / bar).floor() * bar;
+                project.add_midi_track();
+                let track = project.tracks.len() - 1;
+                // Prêt à recevoir des notes : quatre mesures, ouvertes.
+                self.timeline.opened = project.add_midi_clip(track, start, 4.0 * bar);
+            }
         }
     }
 
@@ -748,8 +796,10 @@ impl App {
         };
         let project = &self.document.project;
         let has_clips = project.clips().next().is_some();
-        let has_selection = !self.timeline.selected.is_empty();
-        let can_paste = !self.clipboard.is_empty();
+        // L'éditeur de notes sait s'il a quelque chose à faire.
+        let notes = self.piano.is_active();
+        let has_selection = notes || !self.timeline.selected.is_empty();
+        let can_paste = notes || !self.clipboard.is_empty();
         let has_room = project.tracks.len() < MAX_TRACKS;
         ui.menu_button("Fichier", |ui| {
             item(ui, true, "Nouveau", "Ctrl+N", Action::New);
@@ -816,6 +866,13 @@ impl App {
             );
             ui.separator();
             item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
+            item(
+                ui,
+                has_room,
+                "Nouvelle piste MIDI",
+                "",
+                Action::AddMidiTrack,
+            );
         });
         chosen
     }
@@ -857,22 +914,25 @@ impl App {
                 action = Some(Action::Record);
             }
 
-            let tempo = &mut self.document.project.tempo;
-            let musical = MusicalPosition::from_seconds(status.playhead, *tempo);
+            let mut tempo = self.document.project.tempo;
+            let musical = MusicalPosition::from_seconds(status.playhead, tempo);
             ui.monospace(format!(
                 "{}  {:>4}.{}",
                 format_time(status.playhead),
                 musical.bar,
                 musical.beat
             ));
-            ui.add_enabled(
+            let tempo_control = ui.add_enabled(
                 !recording,
-                DragValue::new(tempo)
+                DragValue::new(&mut tempo)
                     .range(MIN_TEMPO..=MAX_TEMPO)
                     .speed(0.5)
                     .max_decimals(1)
                     .suffix(" BPM"),
             );
+            if tempo_control.changed() {
+                self.document.project.set_tempo(tempo);
+            }
             let looping = self.document.project.loop_range.enabled;
             if ui
                 .add_enabled(!recording, Button::selectable(looping, "Boucle"))
@@ -1229,13 +1289,29 @@ impl eframe::App for App {
             self.status(ui);
             ui.add_space(4.0);
         });
+        let mut request = Default::default();
+        if self.piano.is_open() {
+            let editable = self.recording.is_none();
+            request = Panel::bottom("piano")
+                .resizable(true)
+                .default_size(250.0)
+                .min_size(140.0)
+                .show(ui, |ui| {
+                    if !editable {
+                        ui.disable();
+                    }
+                    self.piano
+                        .show(ui, &mut self.document.project, status.playhead)
+                })
+                .inner;
+        }
         let seek = CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
                 if self.document.project.tracks.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.weak(
-                            "Ajoutez ou déposez des fichiers WAV, MP3 ou FLAC : une piste par fichier.",
+                            "Ajoutez ou déposez des fichiers WAV, MP3 ou FLAC : une piste par fichier. Pour écrire des notes : Édition, Nouvelle piste MIDI.",
                         )
                     });
                     return None;
@@ -1258,7 +1334,11 @@ impl eframe::App for App {
                 )
             })
             .inner;
-        if let (Some(time), Some(session)) = (seek, &self.session) {
+        if let Some(clip) = self.timeline.opened.take() {
+            self.piano.open(clip);
+        }
+        self.send(request.commands);
+        if let (Some(time), Some(session)) = (seek.or(request.seek), &self.session) {
             let frame = time * f64::from(session.engine.sample_rate());
             self.send([Command::Seek(frame as u64)]);
         }
@@ -1331,6 +1411,7 @@ fn take_clip(take: &RecordedTake, from: f64, id: u64) -> Option<Clip> {
     (length >= MIN_CLIP_SECONDS).then(|| Clip {
         id,
         source: take.path.clone(),
+        notes: None,
         start: start + trimmed,
         offset: trimmed,
         length,

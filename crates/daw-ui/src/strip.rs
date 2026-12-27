@@ -30,7 +30,10 @@ pub fn show(
             ui.set_width(name_width);
             name(ui, &mut track.name);
         });
-        toggle(ui, armed, "R", "Armer pour l'enregistrement", ARM_COLOR);
+        // Une prise audio n'a pas sa place sur une piste MIDI.
+        if !track.is_midi() {
+            toggle(ui, armed, "R", "Armer pour l'enregistrement", ARM_COLOR);
+        }
         mute_button(ui, &mut track.muted);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         remove = ui

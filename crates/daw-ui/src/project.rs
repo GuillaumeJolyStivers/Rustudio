@@ -6,12 +6,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use daw_core::effects::EffectSettings;
+use daw_core::synth::{self, SynthSettings};
 use daw_core::{
     DEFAULT_TEMPO, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::media::LoadedAudio;
+use crate::media::{LoadedAudio, file_name};
 
 /// En bas de course, un curseur de volume coupe complètement le son.
 pub const GAIN_FLOOR_DB: f32 = -60.0;
@@ -20,11 +21,13 @@ pub const GAIN_CEILING_DB: f32 = 6.0;
 pub const MIN_CLIP_SECONDS: f64 = 0.01;
 /// Durée minimale d'une boucle, au-dessus de ce qu'exige le moteur.
 pub const MIN_LOOP_SECONDS: f64 = 0.05;
+/// Durée minimale d'une note.
+pub const MIN_NOTE_SECONDS: f64 = 0.01;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
 const MAX_START_SECONDS: f64 = 86_400.0;
 
-/// 2 : fondus des clips. 3 : effets et bus.
-const FILE_VERSION: u32 = 3;
+/// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI.
+const FILE_VERSION: u32 = 4;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -37,12 +40,35 @@ pub fn fader_gain(db: f32) -> f32 {
     }
 }
 
-/// Portion d'un fichier audio placée sur une piste.
+/// Note d'un clip MIDI. Instants en secondes, comme le reste du projet : changer
+/// le tempo les recalcule (voir `Project::set_tempo`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// Depuis le début du contenu, avant rognage.
+    pub start: f64,
+    pub length: f64,
+    pub pitch: u8,
+    /// De 0 à 1.
+    pub velocity: f32,
+}
+
+impl Note {
+    pub fn end(&self) -> f64 {
+        self.start + self.length
+    }
+}
+
+/// Portion d'un fichier audio, ou suite de notes, placée sur une piste.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
     #[serde(skip)]
     pub id: u64,
+    /// Vide pour un clip MIDI.
+    #[serde(default)]
     pub source: PathBuf,
+    /// Présent seulement pour un clip MIDI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Vec<Note>>,
     /// Position sur la timeline.
     pub start: f64,
     /// Début de la portion dans le fichier.
@@ -58,6 +84,52 @@ pub struct Clip {
 impl Clip {
     pub fn end(&self) -> f64 {
         self.start + self.length
+    }
+
+    pub fn is_midi(&self) -> bool {
+        self.notes.is_some()
+    }
+
+    pub fn label(&self) -> String {
+        if self.is_midi() {
+            "Notes".to_owned()
+        } else {
+            file_name(&self.source)
+        }
+    }
+
+    /// Notes à jouer : celles qui commencent dans la partie gardée du clip,
+    /// raccourcies à sa fin.
+    pub fn placed_notes(&self, sample_rate: u32) -> impl Iterator<Item = synth::Note> {
+        let frames = move |seconds: f64| (seconds * f64::from(sample_rate)).round() as u64;
+        let shift = self.start - self.offset;
+        let end = self.end();
+        // Une coupe calée sur une note ne doit pas la perdre par un arrondi.
+        let from = self.offset - 1.0e-6;
+        let to = self.offset + self.length - 1.0e-6;
+        let notes = self.notes.iter().flatten();
+        notes
+            .filter(move |note| note.start >= from && note.start < to)
+            .map(move |note| {
+                let start = frames((note.start + shift).max(0.0));
+                let stop = frames((note.end() + shift).min(end));
+                synth::Note {
+                    start,
+                    length: stop.saturating_sub(start).max(1),
+                    pitch: note.pitch,
+                    velocity: note.velocity,
+                }
+            })
+    }
+
+    /// Allonge un clip MIDI jusqu'à la mesure qui contient `end`, compté depuis le
+    /// début du contenu.
+    pub fn cover(&mut self, end: f64, tempo: f32) {
+        if end > self.offset + self.length + 1.0e-6 {
+            let bar = 240.0 / f64::from(tempo);
+            let end = end - self.offset + self.start;
+            self.length = (end / bar - 1.0e-6).ceil() * bar - self.start;
+        }
     }
 
     /// Garde les fondus dans le clip, sans qu'ils se chevauchent.
@@ -108,10 +180,22 @@ pub struct Track {
     /// Niveau de départ vers chaque bus, en dB. Absent : aucun départ.
     #[serde(default)]
     pub sends: Vec<f32>,
+    /// Présent seulement pour une piste MIDI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<SynthSettings>,
     pub clips: Vec<Clip>,
 }
 
 impl Track {
+    pub fn is_midi(&self) -> bool {
+        self.instrument.is_some()
+    }
+
+    /// Une piste ne porte qu'un genre de clip.
+    pub fn accepts(&self, clip: &Clip) -> bool {
+        self.is_midi() == clip.is_midi()
+    }
+
     pub fn send_db(&self, bus: usize) -> f32 {
         self.sends.get(bus).copied().unwrap_or(GAIN_FLOOR_DB)
     }
@@ -294,7 +378,10 @@ impl Project {
     pub fn move_to_track(&mut self, id: u64, target: usize) {
         if let Some((track, clip)) = self.find(id)
             && track != target
-            && target < self.tracks.len()
+            && self
+                .tracks
+                .get(target)
+                .is_some_and(|target| target.accepts(&self.tracks[track].clips[clip]))
         {
             let clip = self.tracks[track].clips.remove(clip);
             self.tracks[target].clips.push(clip);
@@ -315,16 +402,29 @@ impl Project {
         }
     }
 
-    /// Colle à `time`, chaque clip sur la piste de même rang que l'original.
-    /// Crée les pistes manquantes. Renvoie les nouveaux clips.
+    /// Colle à `time`, chaque clip sur la piste de même rang que l'original, ou la
+    /// suivante du même genre. Crée les pistes manquantes. Renvoie les nouveaux clips.
     pub fn paste(&mut self, clipboard: &Clipboard, time: f64) -> Selection {
         let mut pasted = Selection::new();
         for (track, clip) in &clipboard.clips {
-            while self.tracks.len() <= *track {
-                self.add_track();
+            let suitable = |tracks: &[Track]| {
+                let mut later = tracks.iter().enumerate().skip(*track);
+                later
+                    .find(|(_, track)| track.accepts(clip))
+                    .map(|(index, _)| index)
+            };
+            while suitable(&self.tracks).is_none() && self.tracks.len() < MAX_TRACKS {
+                if clip.is_midi() {
+                    self.add_midi_track();
+                } else {
+                    self.add_track();
+                }
             }
+            let Some(target) = suitable(&self.tracks) else {
+                continue;
+            };
             let id = self.next_id();
-            self.tracks[*track].clips.push(Clip {
+            self.tracks[target].clips.push(Clip {
                 id,
                 start: time + clip.start,
                 ..clip.clone()
@@ -351,6 +451,60 @@ impl Project {
                 name: format!("Piste {}", self.tracks.len() + 1),
                 ..Default::default()
             });
+        }
+    }
+
+    /// Ajoute une piste MIDI vide, dans la limite permise.
+    pub fn add_midi_track(&mut self) {
+        if self.tracks.len() < MAX_TRACKS {
+            self.tracks.push(Track {
+                name: format!("MIDI {}", self.tracks.len() + 1),
+                instrument: Some(SynthSettings::default()),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Pose un clip MIDI vide, sans empiéter sur le suivant. Rien si la piste n'est
+    /// pas MIDI ou s'il n'y a pas de place.
+    pub fn add_midi_clip(&mut self, track: usize, start: f64, length: f64) -> Option<u64> {
+        let id = self.next_id();
+        let track = self.tracks.get_mut(track).filter(|track| track.is_midi())?;
+        let later = track.clips.iter().map(|clip| clip.start);
+        let next = later
+            .filter(|other| *other > start)
+            .fold(f64::INFINITY, f64::min);
+        let length = length.min(next - start);
+        if length < MIN_CLIP_SECONDS {
+            return None;
+        }
+        track.clips.push(Clip {
+            id,
+            source: PathBuf::new(),
+            notes: Some(Vec::new()),
+            start,
+            offset: 0.0,
+            length,
+            fade_in: 0.0,
+            fade_out: 0.0,
+        });
+        Some(id)
+    }
+
+    /// Change le tempo. Les clips MIDI gardent leur place en mesures, donc bougent
+    /// en secondes ; l'audio reste où il est.
+    pub fn set_tempo(&mut self, tempo: f32) {
+        let ratio = f64::from(self.tempo) / f64::from(tempo);
+        self.tempo = tempo;
+        let clips = self.tracks.iter_mut().flat_map(|track| &mut track.clips);
+        for clip in clips.filter(|clip| clip.is_midi()) {
+            for value in [&mut clip.start, &mut clip.offset, &mut clip.length] {
+                *value *= ratio;
+            }
+            for note in clip.notes.iter_mut().flatten() {
+                note.start *= ratio;
+                note.length *= ratio;
+            }
         }
     }
 
@@ -483,6 +637,7 @@ impl Project {
             track.gain_db = track.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
             track.pan = track.pan.clamp(-1.0, 1.0);
             track.effects = track.effects.sanitized();
+            track.instrument = track.instrument.map(SynthSettings::sanitized);
             track.output = track.output.filter(|bus| *bus < bus_count);
             track.sends.truncate(bus_count);
             for db in &mut track.sends {
@@ -492,7 +647,18 @@ impl Project {
             for clip in &mut track.clips {
                 id += 1;
                 clip.id = id;
-                clip.source = folder.join(&clip.source);
+                if clip.is_midi() {
+                    clip.source = PathBuf::new();
+                    (clip.fade_in, clip.fade_out) = (0.0, 0.0);
+                } else {
+                    clip.source = folder.join(&clip.source);
+                }
+                for note in clip.notes.iter_mut().flatten() {
+                    note.start = note.start.clamp(0.0, MAX_START_SECONDS);
+                    note.length = note.length.clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS);
+                    note.pitch = note.pitch.min(synth::MAX_PITCH);
+                    note.velocity = note.velocity.clamp(0.01, 1.0);
+                }
                 clip.start = clip.start.clamp(0.0, MAX_START_SECONDS);
                 clip.offset = clip.offset.max(0.0);
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
@@ -510,6 +676,7 @@ pub mod tests {
         Clip {
             id,
             source: PathBuf::from("clip.wav"),
+            notes: None,
             start,
             offset: 0.0,
             length,
@@ -630,6 +797,100 @@ pub mod tests {
         let file: ProjectFile = serde_json::from_str(json).unwrap();
         assert_eq!(file.project.clips().next().unwrap().fade_in, 0.0);
         assert!(!file.project.loop_range.is_set());
+    }
+
+    fn midi_project() -> Project {
+        let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
+        project.add_midi_track();
+        let id = project.add_midi_clip(1, 2.0, 2.0).unwrap();
+        project.clip_mut(id).unwrap().notes = Some(vec![
+            Note {
+                start: 0.0,
+                length: 0.5,
+                pitch: 60,
+                velocity: 0.8,
+            },
+            Note {
+                start: 0.5,
+                length: 1.0,
+                pitch: 64,
+                velocity: 0.8,
+            },
+        ]);
+        project
+    }
+
+    #[test]
+    fn midi_clips_follow_the_tempo_and_audio_does_not() {
+        let mut project = midi_project();
+        let before = project.clone();
+        project.set_tempo(60.0);
+        assert_eq!(project.tracks[0], before.tracks[0]);
+        let clip = &project.tracks[1].clips[0];
+        assert_eq!((clip.start, clip.length), (4.0, 4.0));
+        assert_eq!(clip.notes.as_ref().unwrap()[1].start, 1.0);
+        project.set_tempo(120.0);
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn splitting_and_trimming_midi_keeps_only_the_notes_inside() {
+        let mut project = midi_project();
+        let placed = |project: &Project| {
+            let clips = project.tracks[1].clips.iter();
+            clips
+                .map(|clip| {
+                    let notes = clip.placed_notes(1_000);
+                    notes.map(|note| (note.start, note.length)).collect()
+                })
+                .collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(placed(&project), [[(2_000, 500), (2_500, 1_000)]]);
+        project.split_at(2.5, &Selection::new());
+        assert_eq!(placed(&project), [[(2_000, 500)], [(2_500, 1_000)]]);
+        project.tracks[1].clips[1].length = 0.25;
+        project.tracks[1].clips[1].start = 5.0;
+        assert_eq!(placed(&project)[1], [(5_000, 250)]);
+    }
+
+    #[test]
+    fn midi_and_audio_clips_stay_on_their_own_tracks() {
+        let mut project = midi_project();
+        let (audio, midi) = (1, project.tracks[1].clips[0].id);
+        project.move_to_track(audio, 1);
+        project.move_to_track(midi, 0);
+        assert_eq!(
+            (project.find(audio), project.find(midi)),
+            (Some((0, 0)), Some((1, 0)))
+        );
+        assert_eq!(project.add_midi_clip(0, 0.0, 1.0), None);
+
+        // Collé dans un projet dont les pistes sont inversées.
+        let copied = project.copy(&[audio, midi].into());
+        let mut other = Project::default();
+        other.add_midi_track();
+        other.add_track();
+        other.paste(&copied, 0.0);
+        let kinds: Vec<_> = other
+            .tracks
+            .iter()
+            .map(|track| (track.is_midi(), track.clips.len()))
+            .collect();
+        assert_eq!(kinds, [(true, 0), (false, 1), (true, 1)]);
+    }
+
+    #[test]
+    fn midi_tracks_survive_a_save() {
+        let path = std::env::temp_dir().join(format!("rustudio-midi-{}", std::process::id()));
+        let mut saved = midi_project();
+        saved.tracks.remove(0);
+        saved.save(&path).unwrap();
+        let loaded = Project::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let mut loaded = loaded.unwrap();
+        // L'identifiant n'est pas enregistré.
+        loaded.tracks[0].clips[0].id = saved.tracks[0].clips[0].id;
+        assert_eq!(loaded, saved);
     }
 
     #[test]

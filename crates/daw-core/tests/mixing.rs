@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::effects::EffectSettings;
+use daw_core::synth::{Note, SynthSettings, Wave};
 use daw_core::{
     AudioClip, AudioProcessor, Command, MeterFrame, Playlist, Strip, create_engine, render_offline,
 };
@@ -269,7 +270,19 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
     effects.compressor.ratio = 4.0;
     let mut setup = Vec::new();
     for track in 0..daw_core::MAX_TRACKS {
-        setup.push(playlist(track, vec![0.1; RATE as usize * 4]));
+        let clip = Arc::new(AudioClip::mono(vec![0.1; RATE as usize * 4]));
+        let chord = (0..16).map(|voice| Note {
+            start: 0,
+            length: u64::from(RATE) * 4,
+            pitch: 40 + voice,
+            velocity: 0.1,
+        });
+        setup.push(Command::SetPlaylist {
+            track,
+            playlist: Some(Arc::new(
+                Playlist::single(clip, 0).with_notes(chord.collect()),
+            )),
+        });
         setup.push(Command::SetEffects {
             strip: Strip::Track(track),
             effects,
@@ -301,4 +314,105 @@ fn an_empty_project_exports_nothing() {
     let setup = vec![lookahead(Strip::Track(0))];
     let result = render_offline::<std::io::Error>(RATE, setup, 1.0, |_, _| panic!("vide"));
     assert!(result.is_ok());
+}
+
+fn notes(track: usize, notes: &[(u64, u64)]) -> Command {
+    let notes = notes.iter().map(|(start, length)| Note {
+        start: *start,
+        length: *length,
+        pitch: 69,
+        velocity: 1.0,
+    });
+    Command::SetPlaylist {
+        track,
+        playlist: Some(Arc::new(
+            Playlist::new(Vec::new()).with_notes(notes.collect()),
+        )),
+    }
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, s| peak.max(s.abs()))
+}
+
+fn soft_sine() -> Command {
+    Command::SetInstrument {
+        track: 0,
+        settings: SynthSettings {
+            wave: Wave::Sine,
+            sustain: 1.0,
+            release_ms: 100.0,
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn notes_are_exported_with_their_release() {
+    let output = export(vec![notes(0, &[(2_000, 9_600)]), soft_sine()]);
+    assert_eq!(output.len(), 11_600 + 4_802);
+    assert_eq!(peak(&output[..2_000]), 0.0);
+    assert!(peak(&output[2_000..2_100]) > 0.0);
+    assert!(
+        peak(&output[12_000..12_500]) > 0.05,
+        "la fin n'est pas coupée"
+    );
+    assert!(output.last().unwrap().abs() < 1.0e-4);
+    // Le retard des effets ne décale pas les notes non plus.
+    let delayed = export(vec![
+        notes(0, &[(2_000, 9_600)]),
+        soft_sine(),
+        lookahead(Strip::Track(0)),
+    ]);
+    assert!(output == delayed);
+}
+
+#[test]
+fn notes_loop_pause_and_seek_without_clicks() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(soft_sine()).unwrap();
+    handle
+        .send(notes(0, &[(0, 12_000), (12_000, 24_000)]))
+        .unwrap();
+    // La deuxième note dépasse la fin de la boucle.
+    handle.send(Command::SetLoop(Some(0..24_000))).unwrap();
+    handle.send(Command::Play).unwrap();
+    let mut output = render(&mut processor, 60_000);
+    for command in [
+        Command::Pause,
+        Command::Play,
+        Command::Seek(18_000),
+        Command::SetLoop(None),
+    ] {
+        handle.send(command).unwrap();
+        output.extend(render(&mut processor, 2_400));
+    }
+    // Pente d'un la à 440 Hz : 0,0144 ; deux notes se croisent.
+    let step = largest_step(&output);
+    assert!(step < 0.035, "saut de {step}");
+    assert!(peak(&output[50_000..60_000]) > 0.2, "la boucle rejoue");
+    output = render(&mut processor, 48_000);
+    assert!(!handle.transport().playing);
+    assert_eq!(peak(&output[40_000..]), 0.0);
+}
+
+#[test]
+fn a_note_can_be_auditioned_while_stopped() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(soft_sine()).unwrap();
+    assert_eq!(peak(&render(&mut processor, 2_400)), 0.0);
+    let (track, pitch) = (0, 69);
+    handle
+        .send(Command::PlayNote {
+            track,
+            pitch,
+            velocity: 1.0,
+        })
+        .unwrap();
+    assert!(peak(&render(&mut processor, 9_600)) > 0.2);
+    assert!(!handle.transport().playing);
+    handle.send(Command::StopNote { track, pitch }).unwrap();
+    let after = render(&mut processor, 9_600);
+    assert!(largest_step(&after) < 0.02);
+    assert_eq!(peak(&after[4_900..]), 0.0);
 }

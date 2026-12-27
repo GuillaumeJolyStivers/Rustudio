@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::clip::AudioClip;
 use crate::disk::{DiskClip, Fetch};
 use crate::engine::INTERNAL_BLOCK;
+use crate::synth::Note;
 
 /// Fondu appliqué aux bords créés par une coupe ou un rognage.
 const EDGE_FADE_FRAMES: usize = 128;
@@ -62,6 +63,11 @@ struct PlacedRegion {
 #[derive(Debug)]
 pub struct Playlist {
     regions: Vec<PlacedRegion>,
+    /// Triées par départ.
+    notes: Vec<Note>,
+    /// Fin de la dernière note, 0 s'il n'y en a pas. Calculée ici, et non sur le
+    /// thread audio.
+    notes_end: u64,
     end: u64,
 }
 
@@ -93,8 +99,23 @@ impl Playlist {
             .collect();
         Self {
             regions: placed,
+            notes: Vec::new(),
+            notes_end: 0,
             end: regions.iter().map(Region::end).max().unwrap_or(0),
         }
+    }
+
+    /// Ajoute des notes, jouées par l'instrument de la piste.
+    pub fn with_notes(mut self, mut notes: Vec<Note>) -> Self {
+        notes.retain(|note| note.length > 0);
+        notes.sort_by_key(|note| note.start);
+        self.notes_end = notes.iter().map(Note::end).max().unwrap_or(0);
+        self.notes = notes;
+        self
+    }
+
+    pub(crate) fn notes(&self) -> &[Note] {
+        &self.notes
     }
 
     /// Un clip entier, à partir de `start`.
@@ -182,13 +203,20 @@ impl Playlist {
         }
         Self {
             regions,
+            notes: self.notes.clone(),
+            notes_end: self.notes_end,
             end: self.end,
         }
     }
 
-    /// Première position après la dernière région.
-    pub fn end(&self) -> u64 {
-        self.end
+    /// Première position après la dernière région, ou après la dernière note si
+    /// elle met `note_tail` échantillons à s'éteindre.
+    pub fn end(&self, note_tail: u64) -> u64 {
+        if self.notes.is_empty() {
+            self.end
+        } else {
+            self.end.max(self.notes_end.saturating_add(note_tail))
+        }
     }
 
     /// Ajoute aux tampons ce qui recouvre le bloc commençant à `position`.
@@ -332,7 +360,7 @@ mod tests {
             region(&clip, 50, 0, 100),
             region(&clip, 0, 900, 10),
         ]);
-        assert_eq!(playlist.end(), 150);
+        assert_eq!(playlist.end(0), 150);
         let output = render(&playlist, 200);
         assert_eq!((output[49], output[50], output[100]), (0.25, 0.5, 0.25));
         assert_eq!(output[150], 0.0);

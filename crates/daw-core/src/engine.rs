@@ -13,6 +13,7 @@ use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::playlist::Playlist;
 use crate::streaming::Streamer;
+use crate::synth::SynthSettings;
 use crate::track::{Mix, Source, Track};
 use crate::transport::{DEFAULT_TEMPO, Transport};
 
@@ -59,6 +60,20 @@ pub enum Command {
     SetPlaylist {
         track: usize,
         playlist: Option<Arc<Playlist>>,
+    },
+    SetInstrument {
+        track: usize,
+        settings: SynthSettings,
+    },
+    /// Joue une note à la main, même à l'arrêt, jusqu'à `StopNote`.
+    PlayNote {
+        track: usize,
+        pitch: u8,
+        velocity: f32,
+    },
+    StopNote {
+        track: usize,
+        pitch: u8,
     },
     SetTrackGain {
         track: usize,
@@ -417,7 +432,7 @@ impl AudioProcessor {
 
     fn is_ringing(&self) -> bool {
         self.quiet_frames < self.latency()
-            || self.tracks.iter().any(|track| track.channel.is_ringing())
+            || self.tracks.iter().any(Track::is_ringing)
             || self.buses.iter().any(Channel::is_ringing)
     }
 
@@ -569,7 +584,27 @@ impl AudioProcessor {
                     None => playlist,
                 };
                 self.retire(retired);
-                self.content_end = self.tracks.iter().map(Track::end).max().unwrap_or(0);
+                self.update_end();
+            }
+            Command::SetInstrument { track, settings } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.set_instrument(settings);
+                }
+                self.update_end();
+            }
+            Command::PlayNote {
+                track,
+                pitch,
+                velocity,
+            } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.synth.play(pitch, velocity);
+                }
+            }
+            Command::StopNote { track, pitch } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.synth.stop(pitch);
+                }
             }
             Command::SetTrackGain { track, gain } => {
                 if let Some(track) = self.tracks.get_mut(track) {
@@ -619,6 +654,10 @@ impl AudioProcessor {
             }
             Command::SetEffects { strip, effects } => self.set_effects(strip, effects),
         }
+    }
+
+    fn update_end(&mut self) {
+        self.content_end = self.tracks.iter().map(Track::end).max().unwrap_or(0);
     }
 
     fn set_effects(&mut self, strip: Strip, effects: EffectSettings) {

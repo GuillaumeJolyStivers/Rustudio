@@ -19,6 +19,7 @@ mod metronome;
 mod offline;
 mod playlist;
 mod streaming;
+pub mod synth;
 mod track;
 mod transport;
 
