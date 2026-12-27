@@ -338,12 +338,12 @@ fn peak(samples: &[f32]) -> f32 {
 fn soft_sine() -> Command {
     Command::SetInstrument {
         track: 0,
-        settings: SynthSettings {
+        settings: Some(SynthSettings {
             wave: Wave::Sine,
             sustain: 1.0,
             release_ms: 100.0,
             ..Default::default()
-        },
+        }),
     }
 }
 

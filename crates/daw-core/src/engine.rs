@@ -12,6 +12,7 @@ use crate::effects::{Delay, EffectSettings, lookahead_frames};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::playlist::Playlist;
+use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
 use crate::track::{Mix, Source, Track};
@@ -61,9 +62,22 @@ pub enum Command {
         track: usize,
         playlist: Option<Arc<Playlist>>,
     },
+    /// Règle le synthétiseur intégré. `None` : la piste ne joue ses notes qu'avec un
+    /// instrument externe.
     SetInstrument {
         track: usize,
-        settings: SynthSettings,
+        settings: Option<SynthSettings>,
+    },
+    /// Installe ou retire l'instrument externe d'une piste.
+    SetInstrumentPlugin {
+        track: usize,
+        plugin: Option<Box<dyn Plugin>>,
+    },
+    /// Installe ou retire un plugin d'effet, à la place `slot` de la chaîne.
+    SetPlugin {
+        strip: Strip,
+        slot: usize,
+        plugin: Option<Box<dyn Plugin>>,
     },
     /// Joue une note à la main, même à l'arrêt, jusqu'à `StopNote`.
     PlayNote {
@@ -118,8 +132,26 @@ pub enum Command {
 impl Command {
     /// Vrai si l'exécuter pendant que le son sort produirait un clic.
     fn breaks_continuity(&self) -> bool {
-        matches!(self, Command::Seek(_) | Command::SetPlaylist { .. })
+        matches!(
+            self,
+            Command::Seek(_)
+                | Command::SetPlaylist { .. }
+                | Command::SetInstrument { settings: None, .. }
+        )
     }
+
+    fn moves_plugin(&self) -> bool {
+        matches!(
+            self,
+            Command::SetPlugin { .. } | Command::SetInstrumentPlugin { .. }
+        )
+    }
+}
+
+/// Objet que le thread audio n'utilise plus, rendu à l'UI pour destruction.
+enum Retired {
+    Playlist(Arc<Playlist>),
+    Plugin(Box<dyn Plugin>),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -203,8 +235,8 @@ pub(crate) fn build(
         tracks: std::array::from_fn(|_| Track::new(rate)),
         buses: std::array::from_fn(|_| Channel::new(rate)),
         lookahead: lookahead_frames(rate),
-        direct_delay: Delay::new(lookahead_frames(rate)),
-        click_delay: Delay::new(2 * lookahead_frames(rate)),
+        direct_delay: Delay::new(lookahead_frames(rate) + MAX_PLUGIN_LATENCY),
+        click_delay: Delay::new(2 * (lookahead_frames(rate) + MAX_PLUGIN_LATENCY)),
         // Rien n'a encore joué.
         quiet_frames: usize::MAX,
         content_end: 0,
@@ -221,7 +253,7 @@ pub(crate) fn build(
 pub struct EngineHandle {
     sample_rate: u32,
     commands: Producer<Command>,
-    garbage: Consumer<Arc<Playlist>>,
+    garbage: Consumer<Retired>,
     meters: Consumer<MeterFrame>,
     shared: Arc<Shared>,
     streamer: Streamer,
@@ -286,14 +318,33 @@ impl EngineHandle {
 
     /// Détruit ici, hors temps réel, les contenus que le thread audio a rendus.
     pub fn collect_garbage(&mut self) {
-        while self.garbage.pop().is_ok() {}
+        while let Ok(retired) = self.garbage.pop() {
+            match retired {
+                Retired::Playlist(playlist) => drop(playlist),
+                Retired::Plugin(plugin) => drop(plugin),
+            }
+        }
+    }
+}
+
+/// Retard commun aux tranches d'un étage.
+#[derive(Clone, Copy, PartialEq)]
+struct StageLatency {
+    /// Anticipation des compresseurs.
+    lookahead: usize,
+    plugins: usize,
+}
+
+impl StageLatency {
+    fn total(self) -> usize {
+        self.lookahead + self.plugins
     }
 }
 
 /// Moitié temps réel du moteur, à déplacer dans le callback audio.
 pub struct AudioProcessor {
     commands: Consumer<Command>,
-    garbage: Producer<Arc<Playlist>>,
+    garbage: Producer<Retired>,
     shared: Arc<Shared>,
     transport: Transport,
     tracks: [Track; MAX_TRACKS],
@@ -330,6 +381,10 @@ impl AudioProcessor {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn has_plugins(&self) -> bool {
+        self.tracks.iter().any(Track::has_plugins) || self.buses.iter().any(Channel::has_plugins)
     }
 
     /// Retard de la sortie sur la tête de lecture.
@@ -445,17 +500,22 @@ impl AudioProcessor {
             right.fill(0.0);
             return;
         }
+        let state = PlayState {
+            playing: source.is_some(),
+            position: source.map_or(self.transport.playhead(), |source| source.position),
+            tempo: self.transport.tempo(),
+        };
         let mut master = Mix::SILENCE;
         let mut buses = [Mix::SILENCE; MAX_BUSES];
         for (index, track) in self.tracks.iter_mut().enumerate() {
-            let activity = track.mix_into(source, frames, &mut master, &mut buses);
+            let activity = track.mix_into(&state, source, frames, &mut master, &mut buses);
             self.meter.observe(Strip::Track(index), activity);
         }
         let (mix_left, mix_right) = (&mut master.left[..frames], &mut master.right[..frames]);
         self.direct_delay.process(mix_left, mix_right);
         for (index, (channel, bus)) in self.buses.iter_mut().zip(&mut buses).enumerate() {
             let (bus_left, bus_right) = (&mut bus.left[..frames], &mut bus.right[..frames]);
-            let Some(activity) = channel.process(bus.fed, bus_left, bus_right) else {
+            let Some(activity) = channel.process(&state, bus.fed, bus_left, bus_right) else {
                 continue;
             };
             self.meter.observe(Strip::Bus(index), activity);
@@ -496,18 +556,27 @@ impl AudioProcessor {
     }
 
     /// Retards des deux étages, pistes puis bus, si `change` s'appliquait.
-    fn stage_latencies(&self, change: Option<(Strip, &EffectSettings)>) -> [usize; 2] {
+    fn stage_latencies(&self, change: Option<(Strip, &EffectSettings)>) -> [StageLatency; 2] {
         let ahead = |strip: Strip, channel: &Channel| match change {
             Some((changed, effects)) if changed == strip => effects.uses_lookahead(),
             _ => channel.effects().uses_lookahead(),
         };
         let mut tracks = self.tracks.iter().enumerate();
         let mut buses = self.buses.iter().enumerate();
+        let stage = |ahead: bool, plugins: Option<usize>| StageLatency {
+            lookahead: if ahead { self.lookahead } else { 0 },
+            plugins: plugins.unwrap_or(0).min(MAX_PLUGIN_LATENCY),
+        };
         [
-            tracks.any(|(index, track)| ahead(Strip::Track(index), &track.channel)),
-            buses.any(|(index, channel)| ahead(Strip::Bus(index), channel)),
+            stage(
+                tracks.any(|(index, track)| ahead(Strip::Track(index), &track.channel)),
+                self.tracks.iter().map(Track::plugin_latency).max(),
+            ),
+            stage(
+                buses.any(|(index, channel)| ahead(Strip::Bus(index), channel)),
+                self.buses.iter().map(Channel::plugin_latency).max(),
+            ),
         ]
-        .map(|any| if any { self.lookahead } else { 0 })
     }
 
     /// Vrai si la commande déplace le son dans le temps : à faire dans le silence.
@@ -531,7 +600,7 @@ impl AudioProcessor {
                 self.transport.set_ducked(true);
                 return;
             }
-            if self.changes_latency(next)
+            if (next.moves_plugin() || self.changes_latency(next))
                 && !(self.transport.is_silent() && self.quiet_frames >= self.latency())
             {
                 // Attend aussi que les retards se soient vidés.
@@ -546,7 +615,9 @@ impl AudioProcessor {
                 // attend qu'il soit passé, au plus 5 ms.
                 return;
             }
-            if matches!(next, Command::SetPlaylist { .. }) && self.garbage.is_full() {
+            if (next.moves_plugin() || matches!(next, Command::SetPlaylist { .. }))
+                && self.garbage.is_full()
+            {
                 // Pas de place pour rendre l'ancien contenu : on attend que l'UI vide.
                 return;
             }
@@ -583,7 +654,7 @@ impl AudioProcessor {
                     Some(track) => track.replace_playlist(playlist),
                     None => playlist,
                 };
-                self.retire(retired);
+                self.retire(retired.map(Retired::Playlist));
                 self.update_end();
             }
             Command::SetInstrument { track, settings } => {
@@ -592,18 +663,40 @@ impl AudioProcessor {
                 }
                 self.update_end();
             }
+            Command::SetInstrumentPlugin { track, plugin } => {
+                let before = self.stage_latencies(None);
+                let retired = match self.tracks.get_mut(track) {
+                    Some(track) => track.replace_instrument(plugin),
+                    None => plugin,
+                };
+                self.retire(retired.map(Retired::Plugin));
+                self.update_latencies(before);
+            }
+            Command::SetPlugin {
+                strip,
+                slot,
+                plugin,
+            } => {
+                let before = self.stage_latencies(None);
+                let retired = match self.channel_mut(strip) {
+                    Some(channel) => channel.replace_plugin(slot, plugin),
+                    None => plugin,
+                };
+                self.retire(retired.map(Retired::Plugin));
+                self.update_latencies(before);
+            }
             Command::PlayNote {
                 track,
                 pitch,
                 velocity,
             } => {
                 if let Some(track) = self.tracks.get_mut(track) {
-                    track.synth.play(pitch, velocity);
+                    track.play_note(pitch, velocity);
                 }
             }
             Command::StopNote { track, pitch } => {
                 if let Some(track) = self.tracks.get_mut(track) {
-                    track.synth.stop(pitch);
+                    track.stop_note(pitch);
                 }
             }
             Command::SetTrackGain { track, gain } => {
@@ -662,36 +755,46 @@ impl AudioProcessor {
 
     fn set_effects(&mut self, strip: Strip, effects: EffectSettings) {
         let before = self.stage_latencies(None);
-        let channel = match strip {
-            Strip::Track(index) => self.tracks.get_mut(index).map(|track| &mut track.channel),
-            Strip::Bus(index) => self.buses.get_mut(index),
-        };
-        if let Some(channel) = channel {
+        if let Some(channel) = self.channel_mut(strip) {
             channel.set_effects(effects);
         }
-        let after = self.stage_latencies(None);
-        if before == after {
-            return;
-        }
-        let [tracks, buses] = after;
-        for track in &mut self.tracks {
-            track.channel.set_latency(tracks);
-        }
-        for channel in &mut self.buses {
-            channel.set_latency(buses);
-        }
-        self.direct_delay.set_length(buses);
-        self.click_delay.set_length(tracks + buses);
+        self.update_latencies(before);
     }
 
-    /// Renvoie un contenu à l'UI pour destruction.
-    fn retire(&mut self, playlist: Option<Arc<Playlist>>) {
-        if let Some(playlist) = playlist
-            && let Err(PushError::Full(playlist)) = self.garbage.push(playlist)
+    fn channel_mut(&mut self, strip: Strip) -> Option<&mut Channel> {
+        match strip {
+            Strip::Track(index) => self.tracks.get_mut(index).map(|track| &mut track.channel),
+            Strip::Bus(index) => self.buses.get_mut(index),
+        }
+    }
+
+    /// Réaligne tout. Chaque tranche d'un étage attend la plus lente ; un plugin
+    /// changé de place peut modifier les attentes sans changer l'étage.
+    fn update_latencies(&mut self, before: [StageLatency; 2]) {
+        let after = self.stage_latencies(None);
+        let [tracks, buses] = after;
+        for track in &mut self.tracks {
+            let wait = tracks.plugins.saturating_sub(track.plugin_latency());
+            track.channel.set_latency(tracks.lookahead, wait);
+        }
+        for channel in &mut self.buses {
+            let wait = buses.plugins.saturating_sub(channel.plugin_latency());
+            channel.set_latency(buses.lookahead, wait);
+        }
+        if before != after {
+            self.direct_delay.set_length(buses.total());
+            self.click_delay.set_length(tracks.total() + buses.total());
+        }
+    }
+
+    /// Renvoie un objet à l'UI pour destruction.
+    fn retire(&mut self, retired: Option<Retired>) {
+        if let Some(retired) = retired
+            && let Err(PushError::Full(retired)) = self.garbage.push(retired)
         {
             // Inatteignable : `run_commands` a vérifié la place. Une fuite reste
             // préférable à une libération sur le thread audio.
-            std::mem::forget(playlist);
+            std::mem::forget(retired);
         }
     }
 

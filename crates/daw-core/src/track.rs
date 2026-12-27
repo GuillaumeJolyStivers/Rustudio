@@ -4,6 +4,7 @@ use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
 use crate::dsp::Smoother;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
+use crate::plugin::{PlayState, Plugin, Sequencer, is_audible};
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
@@ -50,7 +51,14 @@ impl Mix {
 /// Piste audio : un contenu, une tranche, une sortie et des départs.
 pub(crate) struct Track {
     playlist: Option<Arc<Playlist>>,
-    pub synth: Synth,
+    synth: Synth,
+    /// Faux : la piste attend un instrument externe et ne joue pas sans lui.
+    uses_synth: bool,
+    /// Remplace le synthétiseur.
+    instrument: Option<Box<dyn Plugin>>,
+    sequencer: Sequencer,
+    /// L'instrument externe vient de produire un son.
+    sounding: bool,
     /// Fin du contenu, extinction de la dernière note comprise.
     end: u64,
     pub channel: Channel,
@@ -72,6 +80,10 @@ impl Track {
         Self {
             playlist: None,
             synth: Synth::new(sample_rate),
+            uses_synth: true,
+            instrument: None,
+            sequencer: Sequencer::new(),
+            sounding: false,
             end: 0,
             channel: Channel::new(sample_rate),
             muted: false,
@@ -93,9 +105,50 @@ impl Track {
         old
     }
 
-    pub fn set_instrument(&mut self, settings: SynthSettings) {
-        self.synth.configure(settings);
+    /// Règle le synthétiseur intégré, ou le fait taire avec `None`.
+    pub fn set_instrument(&mut self, settings: Option<SynthSettings>) {
+        self.uses_synth = settings.is_some();
+        match settings {
+            Some(settings) => self.synth.configure(settings),
+            None => self.synth.silence(),
+        }
         self.update_end();
+    }
+
+    /// Installe ou retire un instrument externe et rend l'ancien, à ne pas détruire
+    /// sur le thread audio.
+    #[must_use]
+    pub fn replace_instrument(
+        &mut self,
+        instrument: Option<Box<dyn Plugin>>,
+    ) -> Option<Box<dyn Plugin>> {
+        self.sequencer.reset();
+        self.synth.silence();
+        self.sounding = false;
+        std::mem::replace(&mut self.instrument, instrument)
+    }
+
+    pub fn has_plugins(&self) -> bool {
+        self.instrument.is_some() || self.channel.has_plugins()
+    }
+
+    /// Retard cumulé de l'instrument et des plugins de la tranche.
+    pub fn plugin_latency(&self) -> usize {
+        let instrument = self.instrument.as_ref();
+        instrument.map_or(0, |plugin| plugin.latency()) + self.channel.plugin_latency()
+    }
+
+    pub fn play_note(&mut self, pitch: u8, velocity: f32) {
+        if self.instrument.is_some() {
+            self.sequencer.play(pitch, velocity);
+        } else if self.uses_synth {
+            self.synth.play(pitch, velocity);
+        }
+    }
+
+    pub fn stop_note(&mut self, pitch: u8) {
+        self.sequencer.stop(pitch);
+        self.synth.stop(pitch);
     }
 
     fn update_end(&mut self) {
@@ -154,19 +207,19 @@ impl Track {
 
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
-        if self.synth.is_active() {
+        if self.synth.is_active() || self.sounding {
             return;
         }
         self.channel.settle();
-        if !self.channel.is_ringing() {
+        if self.channel.is_settled() {
             self.to_master.snap();
             self.to_buses.iter_mut().for_each(Smoother::snap);
         }
     }
 
-    /// Vrai si une note ou un effet s'entend encore sans la timeline.
+    /// Vrai si une note, un effet ou un plugin peut s'entendre sans la timeline.
     pub fn is_ringing(&self) -> bool {
-        self.synth.is_active() || self.channel.is_ringing()
+        self.synth.is_active() || self.instrument.is_some() || self.channel.is_ringing()
     }
 
     pub fn playlist(&self) -> Option<&Playlist> {
@@ -183,6 +236,7 @@ impl Track {
     /// fin des effets s'entendent.
     pub fn mix_into(
         &mut self,
+        state: &PlayState,
         source: Option<Source>,
         frames: usize,
         master: &mut Mix,
@@ -194,20 +248,34 @@ impl Track {
             (Some(source), Some(playlist)) => read(playlist, source, left, right),
             _ => false,
         };
-        let timeline = source.map(|source| {
-            let notes = self.playlist.as_ref().map_or(&[][..], |list| list.notes());
-            (notes, source.position, source.fades)
-        });
-        let mut played = [0.0; INTERNAL_BLOCK];
-        let played = &mut played[..frames];
-        if self.synth.render(timeline, played) {
+        let notes = self.playlist.as_ref().map_or(&[][..], |list| list.notes());
+        let (mut in_left, mut in_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+        let (in_left, in_right) = (&mut in_left[..frames], &mut in_right[..frames]);
+        let played = if let Some(instrument) = &mut self.instrument {
+            // Pas de fondu du transport : à l'arrêt, les notes sont relâchées et
+            // l'instrument s'éteint à sa façon.
+            let timeline = source.map(|source| (notes, source.position));
+            let events = self.sequencer.advance(timeline, frames);
+            instrument.process(state, events, in_left, in_right);
+            self.sounding = is_audible(in_left, in_right);
+            self.sounding
+        } else if self.uses_synth {
+            let timeline = source.map(|source| (notes, source.position, source.fades));
+            let played = self.synth.render(timeline, in_left);
+            in_right.copy_from_slice(in_left);
+            played
+        } else {
+            false
+        };
+        if played {
             fed = true;
-            for ((left, right), played) in left.iter_mut().zip(right.iter_mut()).zip(played) {
-                *left += *played;
-                *right += *played;
+            let output = left.iter_mut().zip(right.iter_mut());
+            for ((left, right), (in_left, in_right)) in output.zip(in_left.iter().zip(in_right)) {
+                *left += *in_left;
+                *right += *in_right;
             }
         }
-        let Some(activity) = self.channel.process(fed, left, right) else {
+        let Some(activity) = self.channel.process(state, fed, left, right) else {
             self.settle();
             return Activity::default();
         };

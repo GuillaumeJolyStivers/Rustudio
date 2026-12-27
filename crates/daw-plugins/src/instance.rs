@@ -1,0 +1,488 @@
+//! Moitié « interface » d'un plugin : création, réglages, état et fenêtre. Ne
+//! quitte jamais le thread de l'interface.
+
+use std::ffi::{CStr, CString, c_void};
+use std::ptr::null;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use clap_sys::ext::audio_ports::{
+    CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, clap_plugin_audio_ports,
+};
+use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_plugin_gui};
+use clap_sys::ext::latency::{CLAP_EXT_LATENCY, clap_plugin_latency};
+use clap_sys::ext::note_ports::{
+    CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI, clap_plugin_note_ports,
+};
+use clap_sys::ext::params::*;
+use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, clap_plugin_render};
+use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::id::clap_id;
+use clap_sys::plugin::clap_plugin;
+use clap_sys::stream::{clap_istream, clap_ostream};
+use daw_core::{MAX_BLOCK, MAX_PLUGIN_LATENCY};
+use rtrb::{Producer, RingBuffer};
+
+use crate::host::{Host, Waker};
+use crate::library::{Loaded, text};
+use crate::processor::{Layout, Processor, input_events, output_events, param_event};
+use crate::state::PluginState;
+
+const PARAM_QUEUE: usize = 1024;
+/// Le temps qu'un réglage envoyé au thread audio revienne.
+const EDIT_DELAY: Duration = Duration::from_millis(250);
+/// Au-delà, un port est tenu pour une erreur du plugin.
+const MAX_CHANNELS: u32 = 64;
+
+/// Réglage d'un plugin, pour une liste générique.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parameter {
+    pub id: u32,
+    pub name: String,
+    pub module: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    pub value: f64,
+    /// Valeur écrite par le plugin, avec son unité.
+    pub text: String,
+    pub stepped: bool,
+    pub read_only: bool,
+}
+
+pub(crate) struct Instance {
+    plugin: *const clap_plugin,
+    pub host: Arc<Host>,
+    /// Libérée après le plugin.
+    _library: Rc<Loaded>,
+    params: *const clap_plugin_params,
+    state: *const clap_plugin_state,
+    gui: *const clap_plugin_gui,
+    /// Taux d'échantillonnage, une fois activé.
+    active: Option<u32>,
+    queue: Option<Producer<(clap_id, f64)>>,
+    edited: Option<(clap_id, f64, Instant)>,
+    #[cfg(windows)]
+    window: Option<crate::window::PluginWindow>,
+}
+
+impl Instance {
+    pub fn create(library: &Rc<Loaded>, id: &str, waker: Waker) -> Result<Self, String> {
+        let host = Host::new(waker);
+        let id = CString::new(id).map_err(|error| error.to_string())?;
+        // SAFETY: la fabrique est valide tant que `library` existe, et `host` vit
+        // au moins aussi longtemps que le plugin (voir `Drop`).
+        unsafe {
+            let factory = library.factory();
+            let plugin = (*factory)
+                .create_plugin
+                .map_or(null(), |create| create(factory, host.raw(), id.as_ptr()));
+            if plugin.is_null() {
+                return Err("absent de ce fichier".to_owned());
+            }
+            let mut this = Self {
+                plugin,
+                host,
+                _library: Rc::clone(library),
+                params: null(),
+                state: null(),
+                gui: null(),
+                active: None,
+                queue: None,
+                edited: None,
+                #[cfg(windows)]
+                window: None,
+            };
+            // En cas d'échec, `Drop` détruit le plugin, comme CLAP le demande.
+            if !(*plugin).init.is_some_and(|init| init(plugin)) {
+                return Err("initialisation refusée".to_owned());
+            }
+            this.params = this.extension(CLAP_EXT_PARAMS);
+            this.state = this.extension(CLAP_EXT_STATE);
+            this.gui = this.extension(CLAP_EXT_GUI);
+            Ok(this)
+        }
+    }
+
+    fn extension<T>(&self, id: &CStr) -> *const T {
+        // SAFETY: le plugin est initialisé.
+        unsafe {
+            (*self.plugin)
+                .get_extension
+                .map_or(null(), |get| get(self.plugin, id.as_ptr()))
+                .cast()
+        }
+    }
+
+    /// Canaux de chaque port et rang du port principal.
+    fn ports(&self, is_input: bool) -> (Vec<u32>, Option<usize>) {
+        let extension: *const clap_plugin_audio_ports = self.extension(CLAP_EXT_AUDIO_PORTS);
+        if extension.is_null() {
+            return (Vec::new(), None);
+        }
+        let mut counts = Vec::new();
+        let mut main = None;
+        // SAFETY: extension fournie par le plugin ; `info` est rempli s'il
+        // renvoie vrai.
+        unsafe {
+            let count = (*extension).count.map_or(0, |f| f(self.plugin, is_input));
+            for index in 0..count {
+                let mut info = std::mem::zeroed();
+                let known = (*extension)
+                    .get
+                    .is_some_and(|get| get(self.plugin, index, is_input, &mut info));
+                if known && info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 {
+                    main.get_or_insert(index as usize);
+                }
+                counts.push(if known { info.channel_count } else { 0 });
+            }
+        }
+        let main = main.or((!counts.is_empty()).then_some(0));
+        (counts, main)
+    }
+
+    fn wants_midi(&self) -> bool {
+        let extension: *const clap_plugin_note_ports = self.extension(CLAP_EXT_NOTE_PORTS);
+        if extension.is_null() {
+            return false;
+        }
+        // SAFETY: comme pour `ports`.
+        unsafe {
+            let mut info = std::mem::zeroed();
+            let known = (*extension)
+                .get
+                .is_some_and(|get| get(self.plugin, 0, true, &mut info));
+            known
+                && info.supported_dialects & CLAP_NOTE_DIALECT_CLAP == 0
+                && info.supported_dialects & CLAP_NOTE_DIALECT_MIDI != 0
+        }
+    }
+
+    /// Prépare le traitement et renvoie sa moitié audio. À n'appeler que si
+    /// l'ancienne a été rendue.
+    pub fn processor(&mut self, sample_rate: u32, instrument: bool) -> Result<Processor, String> {
+        assert!(!self.in_use());
+        if self.active != Some(sample_rate) {
+            self.deactivate();
+            // SAFETY: le plugin est initialisé et inactif.
+            let active = unsafe {
+                (*self.plugin).activate.is_some_and(|activate| {
+                    activate(self.plugin, sample_rate.into(), 1, MAX_BLOCK as u32)
+                })
+            };
+            if !active {
+                return Err("activation refusée".to_owned());
+            }
+            self.active = Some(sample_rate);
+            // Annoncer sa latence pendant l'activation est normal : elle est lue plus
+            // bas.
+            self.host.restart.store(false, Ordering::Release);
+        }
+        let (inputs, main_input) = self.ports(true);
+        let (outputs, main_output) = self.ports(false);
+        let has_sound = |counts: &[u32], main: Option<usize>| {
+            main.is_some_and(|main| counts[main] > 0)
+                && counts.iter().all(|count| *count <= MAX_CHANNELS)
+        };
+        if !has_sound(&outputs, main_output) {
+            return Err("aucune sortie audio".to_owned());
+        }
+        if !instrument && !has_sound(&inputs, main_input) {
+            return Err("aucune entrée audio".to_owned());
+        }
+        let latency = self.latency();
+        if latency > MAX_PLUGIN_LATENCY {
+            return Err(format!("retard trop grand ({latency} échantillons)"));
+        }
+        let layout = Layout {
+            inputs,
+            main_input,
+            outputs,
+            main_output,
+            midi: self.wants_midi(),
+            latency,
+            sample_rate,
+        };
+        let (sender, receiver) = RingBuffer::new(PARAM_QUEUE);
+        self.queue = Some(sender);
+        let host = Arc::clone(&self.host);
+        Ok(Processor::new(self.plugin, host, layout, receiver))
+    }
+
+    fn latency(&self) -> usize {
+        let extension: *const clap_plugin_latency = self.extension(CLAP_EXT_LATENCY);
+        if extension.is_null() {
+            return 0;
+        }
+        // SAFETY: extension fournie par le plugin, qui est activé.
+        unsafe { (*extension).get.map_or(0, |get| get(self.plugin) as usize) }
+    }
+
+    pub fn in_use(&self) -> bool {
+        self.host.in_use.load(Ordering::Acquire)
+    }
+
+    pub fn deactivate(&mut self) {
+        if self.active.take().is_some() {
+            // SAFETY: actif, et sa moitié audio a été rendue.
+            unsafe {
+                if let Some(deactivate) = (*self.plugin).deactivate {
+                    deactivate(self.plugin);
+                }
+            }
+        }
+    }
+
+    /// Prévient le plugin que le rendu n'est pas en temps réel.
+    pub fn set_offline(&self) {
+        let extension: *const clap_plugin_render = self.extension(CLAP_EXT_RENDER);
+        if !extension.is_null() {
+            // SAFETY: extension fournie par le plugin.
+            unsafe {
+                if let Some(set) = (*extension).set {
+                    set(self.plugin, CLAP_RENDER_OFFLINE);
+                }
+            }
+        }
+    }
+
+    /// Répond aux demandes du plugin. À appeler à chaque image.
+    pub fn pump(&mut self) {
+        if self.host.callback.swap(false, Ordering::AcqRel) {
+            // SAFETY: nous sommes sur le thread de l'interface.
+            unsafe {
+                if let Some(call) = (*self.plugin).on_main_thread {
+                    call(self.plugin);
+                }
+            }
+        }
+        // En service, les réglages passent avec le son.
+        if self.host.flush.swap(false, Ordering::AcqRel) && !self.in_use() {
+            self.flush(Vec::new());
+        }
+        #[cfg(windows)]
+        if let Some(window) = &self.window {
+            let size = self.host.gui_size.swap(0, Ordering::AcqRel);
+            if size != 0 {
+                window.resize((size >> 32) as u32, size as u32);
+            }
+            if window.is_closed() || self.host.gui_closed.swap(false, Ordering::AcqRel) {
+                self.window = None;
+            }
+        }
+    }
+
+    fn flush(&mut self, events: Vec<crate::processor::Event>) {
+        if self.params.is_null() {
+            return;
+        }
+        let input = input_events(&events);
+        let output = output_events(&self.host);
+        let flush = || {
+            // SAFETY: extension fournie par le plugin ; les listes vivent pendant
+            // l'appel, et aucun traitement n'est en cours.
+            unsafe {
+                if let Some(flush) = (*self.params).flush {
+                    flush(self.plugin, &input, &output);
+                }
+            }
+        };
+        // Actif, `flush` appartient au thread audio, dont nous tenons le rôle.
+        if self.active.is_some() {
+            self.host.on_audio_thread(flush);
+        } else {
+            flush();
+        }
+    }
+
+    pub fn save(&self) -> Option<PluginState> {
+        unsafe extern "C" fn write(
+            stream: *const clap_ostream,
+            buffer: *const c_void,
+            size: u64,
+        ) -> i64 {
+            // SAFETY: `ctx` vise le vecteur ci-dessous ; le plugin fournit `size`
+            // octets.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(buffer.cast::<u8>(), size as usize);
+                (*(*stream).ctx.cast::<Vec<u8>>()).extend_from_slice(bytes);
+            }
+            size as i64
+        }
+        if self.state.is_null() {
+            return None;
+        }
+        let mut bytes = Vec::<u8>::new();
+        let stream = clap_ostream {
+            ctx: (&raw mut bytes).cast(),
+            write: Some(write),
+        };
+        // SAFETY: extension fournie par le plugin.
+        let saved = unsafe {
+            (*self.state)
+                .save
+                .is_some_and(|save| save(self.plugin, &stream))
+        };
+        saved.then(|| PluginState::new(bytes))
+    }
+
+    /// Renvoie faux si le plugin refuse cet état.
+    pub fn load(&mut self, state: &PluginState) -> bool {
+        unsafe extern "C" fn read(
+            stream: *const clap_istream,
+            buffer: *mut c_void,
+            size: u64,
+        ) -> i64 {
+            // SAFETY: `ctx` vise la tranche ci-dessous ; le plugin offre `size`
+            // octets.
+            unsafe {
+                let rest = &mut *(*stream).ctx.cast::<&[u8]>();
+                let count = rest.len().min(size as usize);
+                buffer
+                    .cast::<u8>()
+                    .copy_from_nonoverlapping(rest.as_ptr(), count);
+                *rest = &rest[count..];
+                count as i64
+            }
+        }
+        if self.state.is_null() {
+            return false;
+        }
+        self.edited = None;
+        let mut rest = state.bytes();
+        let stream = clap_istream {
+            ctx: (&raw mut rest).cast(),
+            read: Some(read),
+        };
+        // SAFETY: extension fournie par le plugin.
+        unsafe {
+            (*self.state)
+                .load
+                .is_some_and(|load| load(self.plugin, &stream))
+        }
+    }
+
+    pub fn parameter_count(&self) -> usize {
+        if self.params.is_null() {
+            return 0;
+        }
+        // SAFETY: extension fournie par le plugin.
+        unsafe {
+            (*self.params)
+                .count
+                .map_or(0, |count| count(self.plugin) as usize)
+        }
+    }
+
+    /// `None` si le plugin cache ce réglage.
+    pub fn parameter(&self, index: usize) -> Option<Parameter> {
+        if self.params.is_null() {
+            return None;
+        }
+        // SAFETY: extension fournie par le plugin ; les structures sont remplies
+        // s'il renvoie vrai, et les textes finissent par un zéro.
+        unsafe {
+            let functions = &*self.params;
+            let mut info: clap_param_info = std::mem::zeroed();
+            if !functions.get_info?(self.plugin, index as u32, &mut info)
+                || info.flags & CLAP_PARAM_IS_HIDDEN != 0
+            {
+                return None;
+            }
+            let mut value = info.default_value;
+            functions.get_value?(self.plugin, info.id, &mut value);
+            if let Some((id, edited, when)) = self.edited
+                && id == info.id
+                && when.elapsed() < EDIT_DELAY
+            {
+                value = edited;
+            }
+            let mut buffer = [0; 256];
+            let written = functions.value_to_text.is_some_and(|convert| {
+                let capacity = buffer.len() as u32;
+                convert(self.plugin, info.id, value, buffer.as_mut_ptr(), capacity)
+            });
+            let shown = written.then(|| text(buffer.as_ptr())).flatten();
+            Some(Parameter {
+                id: info.id,
+                name: text(info.name.as_ptr()).unwrap_or_default(),
+                module: text(info.module.as_ptr()).unwrap_or_default(),
+                min: info.min_value,
+                max: info.max_value,
+                default: info.default_value,
+                value,
+                text: shown.unwrap_or_else(|| format!("{value:.2}")),
+                stepped: info.flags & CLAP_PARAM_IS_STEPPED != 0,
+                read_only: info.flags & CLAP_PARAM_IS_READONLY != 0,
+            })
+        }
+    }
+
+    pub fn set_parameter(&mut self, id: u32, value: f64) {
+        self.edited = Some((id, value, Instant::now()));
+        if !self.in_use() {
+            self.flush(vec![param_event(id, value)]);
+        } else if let Some(queue) = &mut self.queue {
+            // File pleine : le prochain geste enverra une valeur plus récente.
+            let _ = queue.push((id, value));
+        }
+    }
+
+    pub fn has_window(&self) -> bool {
+        cfg!(windows) && !self.gui.is_null()
+    }
+
+    pub fn is_window_open(&self) -> bool {
+        #[cfg(windows)]
+        return self.window.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub fn close_window(&mut self) {
+        #[cfg(windows)]
+        {
+            self.window = None;
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn open_window(&mut self, title: &str) -> Result<(), String> {
+        if let Some(window) = &self.window {
+            window.focus();
+            return Ok(());
+        }
+        self.host.gui_closed.store(false, Ordering::Relaxed);
+        self.host.gui_size.store(0, Ordering::Relaxed);
+        let window = crate::window::PluginWindow::open(self.plugin, self.gui, title)?;
+        self.window = Some(window);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    pub fn open_window(&mut self, _title: &str) -> Result<(), String> {
+        Err("fenêtre non prise en charge sur ce système".to_owned())
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.close_window();
+        if self.in_use() {
+            // Le thread audio s'en sert encore : mieux vaut une fuite qu'un accès à
+            // un objet détruit.
+            std::mem::forget(Arc::clone(&self.host));
+            std::mem::forget(Rc::clone(&self._library));
+            return;
+        }
+        self.deactivate();
+        // SAFETY: dernier appel, sur le thread de l'interface.
+        unsafe {
+            if let Some(destroy) = (*self.plugin).destroy {
+                destroy(self.plugin);
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/daw-core", "crates/daw-io", "crates/daw-ui"]
+members = ["crates/clap-essai", "crates/daw-core", "crates/daw-io", "crates/daw-plugins", "crates/daw-ui"]
 default-members = ["crates/daw-ui"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 daw-core = { path = "crates/daw-core" }
 daw-io = { path = "crates/daw-io" }
+daw-plugins = { path = "crates/daw-plugins" }
 
 # File SPSC wait-free, sans dépendance.
 rtrb = "0.3.6"
@@ -26,6 +27,11 @@ rubato = "5.1.1"
 
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18.0"
+# Interface binaire des plugins CLAP, et chargement de bibliothèques.
+clap-sys = "0.6.0"
+libloading = "0.8.9"
+windows-sys = "0.61.2"
+
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

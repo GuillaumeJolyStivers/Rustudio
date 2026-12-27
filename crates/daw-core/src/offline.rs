@@ -1,9 +1,15 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::engine::{Command, build};
+use crate::engine::{AudioProcessor, Command, build};
 
 const BLOCK_FRAMES: usize = 1024;
+/// Prolongement maximal après le contenu, pour la fin d'une réverbération.
+const MAX_TAIL_SECONDS: u32 = 10;
+/// Un plugin muet aussi longtemps a fini.
+const QUIET_SECONDS: u32 = 1;
+/// -80 dB.
+const QUIET: f32 = 1.0e-4;
 
 /// Rend tout le projet aussi vite que possible, avec le même code que la lecture.
 ///
@@ -51,6 +57,37 @@ pub fn render_offline<E: From<io::Error>>(
             sink(&left[late..], &right[late..])?;
         }
         remaining -= frames as u64;
+    }
+    if processor.has_plugins() && processor.content_end() > 0 {
+        render_tail(&mut processor, sample_rate, &mut sink)?;
+    }
+    Ok(())
+}
+
+/// Laisse les plugins s'éteindre. Le silence final n'est pas écrit.
+fn render_tail<E>(
+    processor: &mut AudioProcessor,
+    sample_rate: u32,
+    sink: &mut impl FnMut(&[f32], &[f32]) -> Result<(), E>,
+) -> Result<(), E> {
+    let blocks = |seconds: u32| (seconds * sample_rate) as usize / BLOCK_FRAMES;
+    let silence = [0.0; BLOCK_FRAMES];
+    let mut quiet = 0;
+    for _ in 0..blocks(MAX_TAIL_SECONDS) {
+        let (mut left, mut right) = ([0.0; BLOCK_FRAMES], [0.0; BLOCK_FRAMES]);
+        processor.process(&mut left, &mut right);
+        if left.iter().chain(&right).all(|sample| sample.abs() < QUIET) {
+            quiet += 1;
+            if quiet >= blocks(QUIET_SECONDS) {
+                break;
+            }
+            continue;
+        }
+        // Un écho peut suivre un silence.
+        for _ in 0..std::mem::take(&mut quiet) {
+            sink(&silence, &silence)?;
+        }
+        sink(&left, &right)?;
     }
     Ok(())
 }

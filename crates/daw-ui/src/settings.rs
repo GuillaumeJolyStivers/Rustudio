@@ -10,6 +10,9 @@ pub struct Settings {
     /// Latence mesurée, en secondes, par couple entrée et sortie.
     #[serde(default)]
     latencies: BTreeMap<String, f64>,
+    /// Dossiers de plugins ajoutés à ceux du système.
+    #[serde(default)]
+    pub plugin_folders: Vec<PathBuf>,
 }
 
 impl Settings {
@@ -52,6 +55,15 @@ fn key(input: &str, output: &str) -> String {
 }
 
 fn file() -> Option<PathBuf> {
+    Some(folder()?.join("reglages.json"))
+}
+
+/// Résultat de la dernière recherche de plugins.
+pub fn plugin_cache() -> Option<PathBuf> {
+    Some(folder()?.join("plugins.json"))
+}
+
+fn folder() -> Option<PathBuf> {
     let variable = |name| std::env::var_os(name).map(PathBuf::from);
     let folder = if cfg!(windows) {
         variable("APPDATA")
@@ -60,7 +72,7 @@ fn file() -> Option<PathBuf> {
     } else {
         variable("XDG_CONFIG_HOME").or_else(|| variable("HOME").map(|home| home.join(".config")))
     };
-    Some(folder?.join("Rustudio").join("reglages.json"))
+    Some(folder?.join("Rustudio"))
 }
 
 #[cfg(test)]

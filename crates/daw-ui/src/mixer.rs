@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::peak_meter::PeakMeter;
+use crate::plugins::Plugins;
 use crate::project::{Bus, GAIN_FLOOR_DB, Project};
 use crate::strip::{self, gain_slider};
 
@@ -66,7 +67,8 @@ fn show_bus(
             ui.set_width(name_width);
             strip::name(ui, &mut bus.name);
         });
-        strip::effects_button(ui, &bus.effects, strip, editing);
+        let active = strip::has_effects(&bus.effects, &bus.plugins);
+        strip::effects_button(ui, active, strip, editing);
         strip::mute_button(ui, &mut bus.muted);
         remove = ui
             .small_button("×")
@@ -91,6 +93,7 @@ fn show_bus(
 pub fn show_window(
     ctx: &Context,
     project: &mut Project,
+    plugins: &mut Plugins,
     editing: &mut Option<Strip>,
     reductions: impl Fn(Strip) -> f32,
     sample_rate: u32,
@@ -124,10 +127,19 @@ pub fn show_window(
             }
             ui.set_width(380.0);
             ui.spacing_mut().slider_width = 200.0;
-            let effects = match strip {
-                Strip::Track(index) => &mut project.tracks[index].effects,
-                Strip::Bus(index) => &mut project.buses[index].effects,
+            let next_id = project.next_plugin_id();
+            let (effects, chain) = match strip {
+                Strip::Track(index) => {
+                    let track = &mut project.tracks[index];
+                    (&mut track.effects, &mut track.plugins)
+                }
+                Strip::Bus(index) => {
+                    let bus = &mut project.buses[index];
+                    (&mut bus.effects, &mut bus.plugins)
+                }
             };
+            plugins.chain(ui, chain, next_id);
+            ui.separator();
             equalizer(ui, &mut effects.eq, sample_rate);
             ui.separator();
             compressor(ui, &mut effects.compressor, reductions(strip));
@@ -352,13 +364,22 @@ mod tests {
         project.tracks[0].effects.eq.low_cut_hz = 80.0;
         let before = project.clone();
         let ctx = Context::default();
-        let frame = |project: &mut Project, editing: &mut Option<Strip>| {
+        let mut plugins = Plugins::new(&ctx);
+        let mut frame = |project: &mut Project, editing: &mut Option<Strip>| {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 800.0))),
                 ..Default::default()
             };
             ctx.run_ui(input, |ui| {
-                show_window(ui.ctx(), project, editing, |_| 3.0, 48_000, true);
+                show_window(
+                    ui.ctx(),
+                    project,
+                    &mut plugins,
+                    editing,
+                    |_| 3.0,
+                    48_000,
+                    true,
+                );
             })
             .drop_without_applying_deltas();
         };

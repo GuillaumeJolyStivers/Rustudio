@@ -6,7 +6,7 @@ use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{Button, Color32, Key, Label, RichText, Sense, Slider, TextEdit, Ui};
 
 use crate::peak_meter::PeakMeter;
-use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, Track};
+use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Track};
 
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
 const EFFECTS_COLOR: Color32 = Color32::from_rgb(110, 175, 230);
@@ -52,7 +52,8 @@ pub fn show(
         // La place d'un bouton à droite.
         ui.spacing_mut().slider_width = 92.0;
         pan_slider(ui, &mut track.pan);
-        effects_button(ui, &track.effects, strip, editing);
+        let active = has_effects(&track.effects, &track.plugins);
+        effects_button(ui, active, strip, editing);
     });
     meter.show_compact(ui);
     remove
@@ -71,21 +72,20 @@ pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
     toggle(ui, muted, "M", "Muet", MUTE_COLOR);
 }
 
+pub fn has_effects(effects: &EffectSettings, plugins: &[PluginSlot]) -> bool {
+    effects.eq.enabled || effects.compressor.enabled || plugins.iter().any(|slot| slot.enabled)
+}
+
 /// Ouvre ou ferme les réglages d'une tranche. Coloré si un effet est actif.
-pub fn effects_button(
-    ui: &mut Ui,
-    effects: &EffectSettings,
-    strip: Strip,
-    editing: &mut Option<Strip>,
-) {
+pub fn effects_button(ui: &mut Ui, active: bool, strip: Strip, editing: &mut Option<Strip>) {
     let mut button = Button::selectable(*editing == Some(strip), "FX");
-    if effects.eq.enabled || effects.compressor.enabled {
+    if active {
         button =
             Button::new(RichText::new("FX").color(Color32::BLACK).strong()).fill(EFFECTS_COLOR);
     }
     if ui
         .add(button)
-        .on_hover_text("Égaliseur, compresseur, sortie et départs")
+        .on_hover_text("Plugins, égaliseur, compresseur, sortie et départs")
         .clicked()
     {
         *editing = (*editing != Some(strip)).then_some(strip);

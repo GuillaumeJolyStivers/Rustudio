@@ -16,12 +16,12 @@
 | 10. Longs fichiers | Au-delà de 30 s, lecture depuis le disque : WAV au taux du moteur lu sur place, autres formats décodés dans un fichier temporaire supprimé par le système |
 | 11. Effets et bus | Égaliseur et compresseur par piste et par bus, 4 bus, départs après le volume, anticipation de 5 ms compensée partout |
 | 12. Pistes MIDI | Notes dans des clips, éditeur de notes, synthétiseur intégré à 16 voix ; les clips MIDI suivent le tempo |
+| 13. Plugins CLAP | Recherche dans un processus à part, instruments et effets (4 par tranche), fenêtre du plugin sous Windows, liste de réglages ailleurs, état enregistré, retard compensé. Reste à valider : des plugins du commerce |
 
 ## À venir
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 13. Plugins CLAP | Recherche des plugins, instruments et effets CLAP, fenêtre et état du plugin | Un instrument CLAP joue une piste MIDI |
 | 14. Entrées MIDI | Clavier MIDI, enregistrement de notes, import de fichiers `.mid` | Une phrase jouée au clavier est rejouée à l'identique |
 
 ## Règles à conserver
@@ -39,4 +39,11 @@
   que dans le silence.
 - Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
   en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo`.
-- L'export et la lecture partagent le même moteur.
+- Le moteur ne connaît que le trait `daw_core::Plugin`. Tout ce qui est propre à CLAP est
+  dans `daw-plugins`, où `Rack` rapproche les plugins chargés de ceux du projet. Un plugin
+  n'est désactivé ou détruit qu'une fois sa moitié audio rendue par le moteur.
+- Lire un fichier `.clap` exécute son code : la recherche passe toujours par
+  `probe_in_child`. Un plugin chargé dans un projet tourne en revanche dans Rustudio.
+- `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
+- L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
+  plugins.

@@ -16,6 +16,7 @@ use crate::media::{Media, file_name};
 use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
+use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
 use crate::settings::Settings;
 use crate::strip::volume;
@@ -24,6 +25,8 @@ use crate::timeline::{Playback, Timeline};
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
 const IDLE_REFRESH: Duration = Duration::from_millis(200);
+/// Un plugin ne peut pas réveiller l'interface depuis le thread audio.
+const PLUGIN_REFRESH: Duration = Duration::from_millis(50);
 const ZOOM_STEP: f64 = 1.5;
 const PROJECT_EXTENSION: &str = "rustudio";
 /// Au-delà, le micro ne livrera rien.
@@ -135,6 +138,8 @@ struct Status {
 
 pub struct App {
     session: Option<Session>,
+    /// Après `session` : le moteur rend les plugins avant leur destruction.
+    plugins: Plugins,
     /// Ouverte seulement quand une piste est armée : le micro reste libre sinon.
     input: Option<AudioInput>,
     recording: Option<Recording>,
@@ -171,6 +176,7 @@ impl App {
         let now = Instant::now();
         let mut app = Self {
             session: None,
+            plugins: Plugins::new(ctx),
             input: None,
             recording: None,
             calibration: None,
@@ -196,6 +202,7 @@ impl App {
             notice: None,
         };
         app.open_session();
+        app.plugins.start(ctx, &app.settings);
         app.receive_files(ctx, initial_files);
         app
     }
@@ -333,6 +340,8 @@ impl App {
     fn replace_document(&mut self, document: Document) {
         self.send([Command::Pause, Command::Seek(0)]);
         self.document = document;
+        self.plugins.close_windows();
+        self.plugins.relocate(&mut self.document.project);
         self.imports.clear();
         self.media.clear();
         for clip in self.document.project.clips() {
@@ -361,6 +370,7 @@ impl App {
         if path.extension().is_none() {
             path.set_extension(PROJECT_EXTENSION);
         }
+        self.plugins.write_states(&mut self.document.project, true);
         match self.document.save(path.clone()) {
             Ok(()) => {
                 self.notice = Some(Notice::Info(format!("Enregistré : {}", path.display())));
@@ -619,6 +629,7 @@ impl App {
     }
 
     fn start_export(&mut self, ctx: &Context) {
+        self.plugins.write_states(&mut self.document.project, true);
         let project = &self.document.project;
         // Un export où il manque des sons doit être refusé, pas incomplet.
         let missing = project
@@ -653,7 +664,14 @@ impl App {
             return;
         }
 
-        let setup = full_setup(project, &self.media, sample_rate);
+        let mut setup = full_setup(project, &self.media, sample_rate);
+        match self.plugins.offline(project, sample_rate) {
+            Ok(commands) => setup.extend(commands),
+            Err(error) => {
+                self.fail(format!("Export refusé : {error}."));
+                return;
+            }
+        }
         let gain = fader_gain(project.master_db);
         let (sender, receiver) = channel();
         let (target, ctx) = (path.clone(), ctx.clone());
@@ -787,6 +805,7 @@ impl App {
 
     fn menus(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut chosen = None;
+        let mut result = Ok(());
         let mut item = |ui: &mut Ui, enabled: bool, label: &str, keys: &str, action: Action| {
             let button = Button::new(label).shortcut_text(keys);
             if ui.add_enabled(enabled, button).clicked() {
@@ -874,6 +893,12 @@ impl App {
                 Action::AddMidiTrack,
             );
         });
+        ui.menu_button("Plugins", |ui| {
+            result = self.plugins.menu(ui, &mut self.settings);
+        });
+        if let Err(error) = result {
+            self.fail(error);
+        }
         chosen
     }
 
@@ -1061,6 +1086,10 @@ impl App {
                 ui.spinner();
                 ui.label("Export en cours");
             }
+            if self.plugins.is_searching() {
+                ui.spinner();
+                ui.label("Recherche des plugins");
+            }
             match &self.notice {
                 Some(Notice::Info(text)) => {
                     ui.label(text);
@@ -1192,7 +1221,27 @@ impl App {
             // Rien ne doit interrompre la lecture pendant une prise.
             || self.recording.is_some();
         if !busy {
+            self.plugins.write_states(&mut self.document.project, false);
             self.document.commit();
+        }
+        let sample_rate = self
+            .session
+            .as_ref()
+            .map(|session| session.engine.sample_rate());
+        let session = &mut self.session;
+        let errors =
+            self.plugins
+                .update(
+                    &mut self.document.project,
+                    sample_rate,
+                    !busy,
+                    |command| match session {
+                        Some(session) => session.engine.send(command).map_err(|_| ()),
+                        None => Err(()),
+                    },
+                );
+        if !errors.is_empty() {
+            self.fail(errors.join(" · "));
         }
         let Some(session) = &mut self.session else {
             return;
@@ -1241,6 +1290,11 @@ impl eframe::App for App {
         }
         // Une fenêtre réduite n'est plus réveillée par l'affichage.
         ctx.request_repaint_after(IDLE_REFRESH);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Tant que la fenêtre principale, leur propriétaire, existe encore.
+        self.plugins.close_windows();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1300,8 +1354,12 @@ impl eframe::App for App {
                     if !editable {
                         ui.disable();
                     }
-                    self.piano
-                        .show(ui, &mut self.document.project, status.playhead)
+                    self.piano.show(
+                        ui,
+                        &mut self.document.project,
+                        &mut self.plugins,
+                        status.playhead,
+                    )
                 })
                 .inner;
         }
@@ -1353,6 +1411,7 @@ impl eframe::App for App {
         mixer::show_window(
             &ctx,
             &mut self.document.project,
+            &mut self.plugins,
             &mut self.editing,
             |strip| match strip {
                 Strip::Track(index) => tracks[index],
@@ -1361,6 +1420,8 @@ impl eframe::App for App {
             sample_rate,
             self.recording.is_none(),
         );
+        self.plugins
+            .windows(&ctx, &self.document.project, self.recording.is_none());
         self.confirm_dialog(&ctx);
 
         self.settle(&ctx);
@@ -1372,9 +1433,11 @@ impl eframe::App for App {
                 .iter()
                 .chain(&self.bus_meters)
                 .any(PeakMeter::is_moving);
-        if status.playing || meters_moving || self.input.is_some() {
+        if status.playing || meters_moving || self.input.is_some() || self.plugins.is_busy() {
             // Cadencé par la synchronisation verticale.
             ctx.request_repaint();
+        } else if !self.plugins.is_empty() {
+            ctx.request_repaint_after(PLUGIN_REFRESH);
         } else {
             ctx.request_repaint_after(IDLE_REFRESH);
         }

@@ -9,6 +9,7 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
+use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project};
 
 const CONTROLS_WIDTH: f32 = 230.0;
@@ -242,7 +243,13 @@ impl PianoRoll {
     }
 
     /// Dessine l'éditeur. `playhead` en secondes.
-    pub fn show(&mut self, ui: &mut Ui, project: &mut Project, playhead: f64) -> Request {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        plugins: &mut Plugins,
+        playhead: f64,
+    ) -> Request {
         let mut request = Request::default();
         let found = self.clip.and_then(|id| project.find(id));
         let is_midi = |(track, clip): (usize, usize)| project.tracks[track].clips[clip].is_midi();
@@ -264,7 +271,7 @@ impl PianoRoll {
             |ui| {
                 eframe::egui::ScrollArea::vertical()
                     .id_salt("instrument")
-                    .show(ui, |ui| self.controls(ui, project, track, clip));
+                    .show(ui, |ui| self.controls(ui, project, plugins, track, clip));
             },
         );
         ui.allocate_rect(area, Sense::hover());
@@ -287,7 +294,14 @@ impl PianoRoll {
         request
     }
 
-    fn controls(&mut self, ui: &mut Ui, project: &mut Project, track: usize, clip: usize) {
+    fn controls(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        plugins: &mut Plugins,
+        track: usize,
+        clip: usize,
+    ) {
         ui.horizontal(|ui| {
             ui.strong(&project.tracks[track].name);
             if ui
@@ -315,10 +329,13 @@ impl PianoRoll {
         });
         self.velocity_control(ui, project, track, clip);
         ui.separator();
-        let settings = project.tracks[track]
-            .instrument
-            .get_or_insert_with(Default::default);
-        instrument(ui, settings);
+        let next_id = project.next_plugin_id();
+        let track = &mut project.tracks[track];
+        plugins.instrument(ui, &mut track.instrument_plugin, next_id);
+        if track.instrument_plugin.is_none() {
+            let settings = track.instrument.get_or_insert_with(Default::default);
+            instrument(ui, settings);
+        }
         ui.separator();
         ui.weak(HELP);
     }
@@ -943,6 +960,7 @@ mod tests {
         ctx: Context,
         roll: PianoRoll,
         project: Project,
+        plugins: Plugins,
         clock: f64,
         commands: Vec<Command>,
     }
@@ -959,8 +977,10 @@ mod tests {
             let id = project.add_midi_clip(0, 1.0, 2.0).unwrap();
             let mut roll = PianoRoll::new();
             roll.open(id);
+            let ctx = Context::default();
             let mut harness = Self {
-                ctx: Context::default(),
+                plugins: Plugins::new(&ctx),
+                ctx,
                 roll,
                 project,
                 clock: 0.0,
@@ -985,7 +1005,9 @@ mod tests {
             let mut commands = Vec::new();
             self.ctx
                 .run_ui(input, |ui| {
-                    let request = self.roll.show(ui, &mut self.project, 0.0);
+                    let request = self
+                        .roll
+                        .show(ui, &mut self.project, &mut self.plugins, 0.0);
                     commands.extend(request.commands);
                 })
                 .drop_without_applying_deltas();

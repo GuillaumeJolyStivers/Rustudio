@@ -16,6 +16,8 @@ struct SentTrack {
     settings: Track,
     /// Clips dont l'audio était disponible lors de l'envoi.
     ready: Vec<bool>,
+    /// L'instrument est un plugin, même absent : le synthétiseur se tait.
+    external: bool,
 }
 
 pub struct EngineSync {
@@ -74,9 +76,11 @@ impl EngineSync {
                 sent.settings.clips.clone_from(&track.clips);
                 sent.ready = track.clips.iter().map(is_ready).collect();
             }
-            if track.instrument != sent.settings.instrument {
+            let external = track.instrument_plugin.is_some();
+            if (track.instrument, external) != (sent.settings.instrument, sent.external) {
                 send(instrument_command(index, track))?;
                 sent.settings.instrument = track.instrument;
+                sent.external = external;
             }
             if track.gain_db != sent.settings.gain_db {
                 send(gain_command(index, track))?;
@@ -171,7 +175,10 @@ fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32
 fn instrument_command(track: usize, settings: &Track) -> Command {
     Command::SetInstrument {
         track,
-        settings: settings.instrument.unwrap_or_default(),
+        settings: settings
+            .instrument_plugin
+            .is_none()
+            .then(|| settings.instrument.unwrap_or_default()),
     }
 }
 

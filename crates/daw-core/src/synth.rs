@@ -276,6 +276,12 @@ impl Synth {
         (self.settings.release_ms / 1_000.0 * self.sample_rate) as u64 + 2
     }
 
+    /// Coupe tout, sans fondu.
+    pub fn silence(&mut self) {
+        self.voices = [Voice::default(); VOICES];
+        self.expected = None;
+    }
+
     pub fn is_active(&self) -> bool {
         self.voices.iter().any(Voice::is_busy)
     }

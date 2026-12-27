@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 daw-core.workspace = true
 daw-io.workspace = true
+daw-plugins.workspace = true
 assert_no_alloc.workspace = true
 eframe.workspace = true
 rfd.workspace = true

@@ -18,6 +18,7 @@ mod meter;
 mod metronome;
 mod offline;
 mod playlist;
+mod plugin;
 mod streaming;
 pub mod synth;
 mod track;
@@ -32,4 +33,5 @@ pub use engine::{
 pub use meter::{MeterFrame, StereoPeak};
 pub use offline::render_offline;
 pub use playlist::{Playlist, Region, fade_curve};
+pub use plugin::{MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin};
 pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};

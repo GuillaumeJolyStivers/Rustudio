@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
-    DEFAULT_TEMPO, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve,
+    DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, Strip, dsp,
+    fade_curve,
 };
+use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
 use crate::media::{LoadedAudio, file_name};
@@ -26,8 +28,8 @@ pub const MIN_NOTE_SECONDS: f64 = 0.01;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
 const MAX_START_SECONDS: f64 = 86_400.0;
 
-/// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI.
-const FILE_VERSION: u32 = 4;
+/// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
+const FILE_VERSION: u32 = 5;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -38,6 +40,20 @@ pub fn fader_gain(db: f32) -> f32 {
     } else {
         dsp::db_to_gain(db)
     }
+}
+
+/// Plugin placé sur une tranche.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginSlot {
+    /// Unique parmi les plugins du projet. Refait à l'ouverture.
+    #[serde(skip)]
+    pub id: u64,
+    pub key: PluginKey,
+    pub name: String,
+    pub enabled: bool,
+    /// Absent tant que rien n'a changé depuis l'ajout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<PluginState>,
 }
 
 /// Note d'un clip MIDI. Instants en secondes, comme le reste du projet : changer
@@ -183,6 +199,12 @@ pub struct Track {
     /// Présent seulement pour une piste MIDI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<SynthSettings>,
+    /// Joue les notes à la place du synthétiseur intégré.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_plugin: Option<PluginSlot>,
+    /// Avant les effets intégrés, dans l'ordre.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginSlot>,
     pub clips: Vec<Clip>,
 }
 
@@ -225,6 +247,8 @@ pub struct Bus {
     pub muted: bool,
     #[serde(default)]
     pub effects: EffectSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginSlot>,
 }
 
 /// Région répétée. Garde sa place quand elle est désactivée.
@@ -344,6 +368,53 @@ impl Project {
 
     pub fn next_id(&self) -> u64 {
         self.clips().map(|clip| clip.id).max().unwrap_or(0) + 1
+    }
+
+    pub fn plugins(&self) -> impl Iterator<Item = &PluginSlot> {
+        let tracks = self.tracks.iter();
+        let buses = self.buses.iter().flat_map(|bus| &bus.plugins);
+        tracks
+            .flat_map(|track| track.instrument_plugin.iter().chain(&track.plugins))
+            .chain(buses)
+    }
+
+    pub fn plugins_mut(&mut self) -> impl Iterator<Item = &mut PluginSlot> {
+        let tracks = self.tracks.iter_mut();
+        let buses = self.buses.iter_mut().flat_map(|bus| &mut bus.plugins);
+        tracks
+            .flat_map(|track| track.instrument_plugin.iter_mut().chain(&mut track.plugins))
+            .chain(buses)
+    }
+
+    pub fn next_plugin_id(&self) -> u64 {
+        self.plugins().map(|slot| slot.id).max().unwrap_or(0) + 1
+    }
+
+    /// Plugins et leur place dans le moteur.
+    pub fn wanted_plugins(&self) -> Vec<Wanted<'_>> {
+        fn chain(strip: Strip, slots: &[PluginSlot]) -> impl Iterator<Item = (Place, &PluginSlot)> {
+            let slots = slots.iter().enumerate();
+            slots.map(move |(index, slot)| (Place::Effect(strip, index), slot))
+        }
+        let tracks = self.tracks.iter().enumerate().flat_map(|(index, track)| {
+            let instrument = track.instrument_plugin.iter();
+            instrument
+                .map(move |slot| (Place::Instrument(index), slot))
+                .chain(chain(Strip::Track(index), &track.plugins))
+        });
+        let buses = self.buses.iter().enumerate();
+        let buses = buses.flat_map(|(index, bus)| chain(Strip::Bus(index), &bus.plugins));
+        tracks
+            .chain(buses)
+            .map(|(place, slot)| Wanted {
+                id: slot.id,
+                key: &slot.key,
+                name: &slot.name,
+                state: slot.state.as_ref(),
+                place,
+                enabled: slot.enabled,
+            })
+            .collect()
     }
 
     /// Rang de la piste et du clip.
@@ -624,6 +695,7 @@ impl Project {
             bus.gain_db = bus.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
             bus.pan = bus.pan.clamp(-1.0, 1.0);
             bus.effects = bus.effects.sanitized();
+            bus.plugins.truncate(MAX_PLUGINS);
         }
         let bus_count = self.buses.len();
         let range = &mut self.loop_range;
@@ -638,6 +710,10 @@ impl Project {
             track.pan = track.pan.clamp(-1.0, 1.0);
             track.effects = track.effects.sanitized();
             track.instrument = track.instrument.map(SynthSettings::sanitized);
+            if track.instrument.is_none() {
+                track.instrument_plugin = None;
+            }
+            track.plugins.truncate(MAX_PLUGINS);
             track.output = track.output.filter(|bus| *bus < bus_count);
             track.sends.truncate(bus_count);
             for db in &mut track.sends {
@@ -664,6 +740,9 @@ impl Project {
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
             }
+        }
+        for (slot, id) in self.plugins_mut().zip(1..) {
+            slot.id = id;
         }
     }
 }
@@ -797,6 +876,41 @@ pub mod tests {
         let file: ProjectFile = serde_json::from_str(json).unwrap();
         assert_eq!(file.project.clips().next().unwrap().fade_in, 0.0);
         assert!(!file.project.loop_range.is_set());
+    }
+
+    #[test]
+    fn plugins_survive_a_save_and_know_their_place() {
+        let mut saved = midi_project();
+        saved.add_bus();
+        let slot = |id: u64| PluginSlot {
+            name: format!("Plugin {id}"),
+            state: Some(PluginState::new(vec![id as u8; 5])),
+            ..crate::plugins::missing(id)
+        };
+        saved.tracks[0].plugins = vec![slot(1), slot(2)];
+        saved.tracks[1].instrument_plugin = Some(slot(3));
+        saved.buses[0].plugins = vec![slot(4)];
+        let places: Vec<_> = saved
+            .wanted_plugins()
+            .iter()
+            .map(|wanted| (wanted.id, wanted.place))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (1, Place::Effect(Strip::Track(0), 0)),
+                (2, Place::Effect(Strip::Track(0), 1)),
+                (3, Place::Instrument(1)),
+                (4, Place::Effect(Strip::Bus(0), 0)),
+            ]
+        );
+        assert_eq!(saved.next_plugin_id(), 5);
+        let path = std::env::temp_dir().join(format!("rustudio-plugins-{}", std::process::id()));
+        saved.save(&path).unwrap();
+        let loaded = Project::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let loaded = loaded.unwrap();
+        assert!(loaded.plugins().eq(saved.plugins()));
     }
 
     fn midi_project() -> Project {
