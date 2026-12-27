@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 use daw_core::{
     Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition, Strip,
 };
-use daw_io::{AudioInput, AudioOutput, RecordedTake, Take, export_wav, measure_latency};
+use daw_io::{
+    AudioInput, AudioOutput, MidiInputs, NoteTake, RecordedNote, RecordedTake, Take, export_wav,
+    load_midi, measure_latency,
+};
 use eframe::egui::{
     self, Button, CentralPanel, Color32, Context, DragValue, Event, Id, Key, Modal, Modifiers,
     Panel, Ui, ViewportCommand, vec2,
@@ -17,7 +20,7 @@ use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
+use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Note, Track, fader_gain};
 use crate::settings::Settings;
 use crate::strip::volume;
 use crate::sync::{EngineSync, full_setup};
@@ -34,17 +37,26 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
 const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
+const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
 /// Flux audio ouvert et accès à son moteur.
 struct Session {
     output: AudioOutput,
     engine: EngineHandle,
     sync: EngineSync,
+    keyboards: MidiInputs,
+    /// Piste que le moteur fait jouer par les claviers.
+    live: Option<usize>,
+}
+
+enum Capture {
+    Audio(Take),
+    Notes(NoteTake),
 }
 
 /// Prise en cours, ou en train d'être finalisée.
 struct Recording {
-    take: Take,
+    capture: Capture,
     track: usize,
     /// Position de la tête de lecture au départ, en secondes.
     from: f64,
@@ -201,7 +213,7 @@ impl App {
             title: String::new(),
             notice: None,
         };
-        app.open_session();
+        app.open_session(ctx);
         app.plugins.start(ctx, &app.settings);
         app.receive_files(ctx, initial_files);
         app
@@ -212,18 +224,25 @@ impl App {
     }
 
     /// Ouvre (ou rouvre) la sortie audio. La synchronisation y recopiera le projet.
-    fn open_session(&mut self) {
+    fn open_session(&mut self, ctx: &Context) {
         // Libère d'abord l'ancien périphérique.
         self.session = None;
         self.notice = None;
         match AudioOutput::open_default() {
-            Ok((output, engine)) => {
+            Ok((output, mut engine)) => {
+                let Some(live) = engine.take_live_input() else {
+                    return;
+                };
+                let ctx = ctx.clone();
+                let keyboards = MidiInputs::new(live, move || ctx.request_repaint());
                 let sample_rate = engine.sample_rate();
                 self.media.set_sample_rate(sample_rate);
                 self.session = Some(Session {
                     output,
                     engine,
                     sync: EngineSync::new(sample_rate),
+                    keyboards,
+                    live: None,
                 });
             }
             Err(error) => self.fail(error.to_string()),
@@ -245,14 +264,13 @@ impl App {
     /// Fichiers déposés ou passés en argument : un projet s'ouvre, le reste
     /// s'ajoute.
     fn receive_files(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
-        let is_project = |path: &PathBuf| {
-            path.extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION))
-        };
-        let (projects, audio): (Vec<_>, Vec<_>) = paths
+        let (projects, others): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .map(|path| std::path::absolute(&path).unwrap_or(path))
-            .partition(is_project);
+            .partition(|path| has_extension(path, &[PROJECT_EXTENSION]));
+        let (midi, audio): (Vec<_>, Vec<_>) = others
+            .into_iter()
+            .partition(|path| has_extension(path, &MIDI_EXTENSIONS));
         if let Some(path) = projects.into_iter().next() {
             self.leave(ctx, Leave::Open(Some(path)));
         } else {
@@ -260,6 +278,38 @@ impl App {
                 self.media.request(path);
             }
             self.imports.extend(audio);
+            self.import_midi(&midi);
+        }
+    }
+
+    /// Ajoute une piste par instrument de chaque fichier MIDI.
+    fn import_midi(&mut self, paths: &[PathBuf]) {
+        let mut problems = Vec::new();
+        for path in paths {
+            let name = file_name(path);
+            let file = match load_midi(path) {
+                Ok(file) => file,
+                Err(error) => {
+                    problems.push(format!("{name} : {error}"));
+                    continue;
+                }
+            };
+            let project = &mut self.document.project;
+            self.fit_when_loaded |= project.clips().next().is_none();
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            if project.import_midi(&file, &stem) < file.tracks.len() {
+                problems.push(format!(
+                    "{name} : pistes en trop, le projet est limité à {MAX_TRACKS}"
+                ));
+            }
+            if file.tempo_changes {
+                problems.push(format!(
+                    "{name} change de tempo en cours de route : un seul est gardé"
+                ));
+            }
+        }
+        if !problems.is_empty() {
+            self.fail(format!("{}.", problems.join(" ; ")));
         }
     }
 
@@ -350,6 +400,8 @@ impl App {
             }
         }
         self.timeline.selected.clear();
+        // Sinon la piste de même rang ouvrirait le micro.
+        self.timeline.armed = None;
         self.fit_when_loaded = true;
         self.notice = None;
     }
@@ -391,6 +443,41 @@ impl App {
             .into_owned()
     }
 
+    fn armed_track(&self) -> Option<&Track> {
+        self.document.project.tracks.get(self.timeline.armed?)
+    }
+
+    /// Piste jouée par les claviers : la piste MIDI armée, sinon celle de
+    /// l'éditeur de notes.
+    fn live_track(&self) -> Option<usize> {
+        self.timeline
+            .armed
+            .filter(|_| self.armed_track().is_some_and(Track::is_midi))
+            .or_else(|| self.piano.track(&self.document.project))
+    }
+
+    /// Ouvre ou libère les claviers MIDI, et les relie à leur piste. Beaucoup de
+    /// pilotes n'acceptent qu'un logiciel à la fois : ils ne sont pris qu'au besoin.
+    fn update_keyboards(&mut self) {
+        let live = self.live_track();
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let mut searched = Ok(());
+        if live.is_some() {
+            searched = session.keyboards.search();
+        } else {
+            session.keyboards.close();
+        }
+        // En cas d'échec, renvoyé à la prochaine image.
+        if session.live != live && session.engine.send(Command::SetLiveTrack(live)).is_ok() {
+            session.live = live;
+        }
+        if let Err(error) = searched {
+            self.fail(format!("Claviers MIDI inaccessibles : {error}."));
+        }
+    }
+
     /// Ouvre ou libère le micro selon la piste armée.
     fn update_input(&mut self) {
         if self
@@ -400,7 +487,8 @@ impl App {
         {
             self.timeline.armed = None;
         }
-        if self.timeline.armed.is_none() {
+        // Une piste MIDI n'a pas besoin du micro.
+        if self.armed_track().is_none_or(Track::is_midi) {
             self.input = None;
         } else if self.input.is_none() {
             match AudioInput::open_default() {
@@ -431,6 +519,14 @@ impl App {
         if self.media.pending() > 0 {
             return Err("Attendez la fin du chargement avant d'enregistrer.".to_owned());
         }
+        if self.timeline.armed.is_none() {
+            self.timeline.armed = self.piano.track(&self.document.project);
+        }
+        if let Some(track) = self.timeline.armed
+            && self.armed_track().is_some_and(Track::is_midi)
+        {
+            return self.start_note_recording(track, from);
+        }
         // Les prises sont rangées à côté du projet : il lui faut un dossier.
         if self.document.path().is_none() && !self.save(false) {
             return Err("Enregistrez d'abord le projet : les prises vont à côté.".to_owned());
@@ -442,15 +538,6 @@ impl App {
             }
             project.add_track();
             self.timeline.armed = Some(project.tracks.len() - 1);
-        }
-        // Annuler a pu mettre une piste MIDI à la place de la piste armée.
-        let armed = self
-            .timeline
-            .armed
-            .and_then(|index| self.document.project.tracks.get(index));
-        if armed.is_some_and(Track::is_midi) {
-            self.timeline.armed = None;
-            return Err("Armez une piste audio avec son bouton R.".to_owned());
         }
         self.update_input();
         let (Some(track), Some(input), Some(session)) =
@@ -472,7 +559,7 @@ impl App {
             .start_take(&session.output, &path, move || ctx.request_repaint())
             .map_err(|error| format!("Enregistrement impossible : {error}."))?;
         self.recording = Some(Recording {
-            take,
+            capture: Capture::Audio(take),
             track,
             from,
             requested: Instant::now(),
@@ -483,22 +570,60 @@ impl App {
         Ok(())
     }
 
+    fn start_note_recording(&mut self, track: usize, from: f64) -> Result<(), String> {
+        self.update_keyboards();
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        if !session.keyboards.names().any(|(_, open)| open) {
+            return Err("Branchez un clavier MIDI pour enregistrer sur cette piste.".to_owned());
+        }
+        let take = session.keyboards.start_take(&session.output)?;
+        self.recording = Some(Recording {
+            capture: Capture::Notes(take),
+            track,
+            from,
+            requested: Instant::now(),
+            rolling: true,
+            stopping: false,
+        });
+        self.notice = None;
+        self.send([Command::SetRecording(true), Command::Play]);
+        Ok(())
+    }
+
     fn stop_recording(&mut self) {
-        if let Some(recording) = &mut self.recording
-            && !recording.stopping
-        {
-            recording.stopping = true;
-            recording.take.stop();
-            self.send([Command::Pause, Command::SetRecording(false)]);
+        let Some(mut recording) = self.recording.take_if(|recording| !recording.stopping) else {
+            return;
+        };
+        self.send([Command::Pause, Command::SetRecording(false)]);
+        match recording.capture {
+            Capture::Audio(take) => {
+                // Reste à écrire la fin du fichier.
+                take.stop();
+                recording.capture = Capture::Audio(take);
+                recording.stopping = true;
+                self.recording = Some(recording);
+            }
+            Capture::Notes(take) => {
+                self.place_notes(&take.finish(recording.from), recording.track);
+            }
         }
     }
 
     /// Surveille la prise en cours et pose le clip quand elle est écrite.
     fn poll_recording(&mut self) {
-        let Some(recording) = &self.recording else {
+        let Some(recording) = &mut self.recording else {
             return;
         };
-        if let Some(result) = recording.take.poll() {
+        let result = match &mut recording.capture {
+            Capture::Audio(take) => take.poll(),
+            Capture::Notes(take) => {
+                take.poll();
+                None
+            }
+        };
+        if let Some(result) = result {
             let (track, from) = (recording.track, recording.from);
             // Interrompue d'elle-même (disque plein…) : arrête aussi la lecture.
             self.stop_recording();
@@ -518,8 +643,11 @@ impl App {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        if !recording.rolling && !recording.stopping {
-            if recording.take.is_receiving() {
+        if let Capture::Audio(take) = &recording.capture
+            && !recording.rolling
+            && !recording.stopping
+        {
+            if take.is_receiving() {
                 recording.rolling = true;
                 self.send([Command::SetRecording(true), Command::Play]);
             } else if recording.requested.elapsed() > INPUT_TIMEOUT {
@@ -619,6 +747,23 @@ impl App {
         } else {
             Notice::Error(format!("{name} : {}.", warnings.join(" ; ")))
         });
+    }
+
+    /// Écrit les notes jouées dans la piste, en une seule étape d'annulation.
+    fn place_notes(&mut self, notes: &[RecordedNote], track: usize) {
+        let notes = notes.iter().map(|note| Note {
+            start: note.start,
+            length: note.length,
+            pitch: note.pitch,
+            velocity: note.velocity,
+        });
+        let count = notes.len();
+        if count == 0 {
+            self.notice = Some(Notice::Info("Aucune note jouée.".to_owned()));
+            return;
+        }
+        self.timeline.selected = self.document.project.record_notes(track, notes);
+        self.notice = Some(Notice::Info(format!("Prise ajoutée : {count} note(s)")));
     }
 
     fn can_export(&self) -> bool {
@@ -933,7 +1078,7 @@ impl App {
             }
             if ui
                 .add_enabled(self.session.is_some(), record)
-                .on_hover_text("R - enregistre le micro sur la piste armée, ou sur une nouvelle")
+                .on_hover_text("R - enregistre sur la piste armée : le micro, ou le clavier MIDI pour une piste MIDI")
                 .clicked()
             {
                 action = Some(Action::Record);
@@ -982,7 +1127,10 @@ impl App {
                 )
                 .clicked()
                 && let Some(paths) = rfd::FileDialog::new()
-                    .add_filter("Audio", &AUDIO_EXTENSIONS)
+                    .add_filter(
+                        "Audio et MIDI",
+                        &[&AUDIO_EXTENSIONS[..], &MIDI_EXTENSIONS].concat(),
+                    )
                     .pick_files()
             {
                 self.receive_files(ui.ctx(), paths);
@@ -1049,6 +1197,24 @@ impl App {
             } else {
                 restart = ui.button("Relancer l'audio").clicked();
             }
+            if let Some(session) = self.session.as_ref().filter(|s| s.live.is_some()) {
+                for (name, open) in session.keyboards.names() {
+                    if open {
+                        ui.weak(format!("Clavier : {name}"));
+                    } else {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Clavier occupé : {name}"),
+                        )
+                        .on_hover_text(
+                            "Un autre logiciel s'en sert. Fermez-le, puis désarmez et réarmez la piste.",
+                        );
+                    }
+                }
+                if self.timeline.armed.is_some() && session.keyboards.names().next().is_none() {
+                    ui.weak("Aucun clavier MIDI branché");
+                }
+            }
             if let Some(input) = &self.input {
                 let info = input.info();
                 let latency = self.latency().map_or("non mesurée".to_owned(), |latency| {
@@ -1108,7 +1274,7 @@ impl App {
             self.input = None;
         }
         if restart && self.recording.is_none() {
-            self.open_session();
+            self.open_session(ui.ctx());
         }
     }
 
@@ -1306,6 +1472,7 @@ impl eframe::App for App {
             }
         }
         self.update_input();
+        self.update_keyboards();
         self.finish_imports();
         self.finish_export();
         if self.fit_when_loaded && self.media.pending() == 0 {
@@ -1369,7 +1536,7 @@ impl eframe::App for App {
                 if self.document.project.tracks.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.weak(
-                            "Ajoutez ou déposez des fichiers WAV, MP3 ou FLAC : une piste par fichier. Pour écrire des notes : Édition, Nouvelle piste MIDI.",
+                            "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire des notes : Édition, Nouvelle piste MIDI.",
                         )
                     });
                     return None;
@@ -1442,6 +1609,14 @@ impl eframe::App for App {
             ctx.request_repaint_after(IDLE_REFRESH);
         }
     }
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().is_some_and(|found| {
+        extensions
+            .iter()
+            .any(|extension| found.eq_ignore_ascii_case(extension))
+    })
 }
 
 /// Premier nom libre : « Voix 1.wav », « Voix 2.wav »…

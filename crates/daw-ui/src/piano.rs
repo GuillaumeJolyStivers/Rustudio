@@ -145,6 +145,12 @@ impl PianoRoll {
         self.clip.is_some()
     }
 
+    /// Piste du clip ouvert, si c'est un clip de notes.
+    pub fn track(&self, project: &Project) -> Option<usize> {
+        let (track, _) = project.find(self.clip?)?;
+        project.tracks[track].is_midi().then_some(track)
+    }
+
     /// Vrai si copier, supprimer, etc. visent les notes plutôt que les clips.
     pub fn is_active(&self) -> bool {
         self.active && self.is_open()

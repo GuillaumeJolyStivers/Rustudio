@@ -11,6 +11,7 @@ daw-core.workspace = true
 assert_no_alloc.workspace = true
 cpal.workspace = true
 hound.workspace = true
+midir.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 symphonia.workspace = true

@@ -17,12 +17,11 @@
 | 11. Effets et bus | Égaliseur et compresseur par piste et par bus, 4 bus, départs après le volume, anticipation de 5 ms compensée partout |
 | 12. Pistes MIDI | Notes dans des clips, éditeur de notes, synthétiseur intégré à 16 voix ; les clips MIDI suivent le tempo |
 | 13. Plugins CLAP | Recherche dans un processus à part, instruments et effets (4 par tranche), fenêtre du plugin sous Windows, liste de réglages ailleurs, état enregistré, retard compensé. Reste à valider : des plugins du commerce |
+| 14. Entrées MIDI | Claviers branchés à chaud, joués en direct sur la piste armée ou ouverte dans l'éditeur, notes enregistrées à l'instant entendu, pédale de maintien, import de fichiers `.mid` (formats 0 et 1). Reste à valider : un vrai clavier |
 
 ## À venir
 
-| Étape | Contenu | Terminé quand |
-|---|---|---|
-| 14. Entrées MIDI | Clavier MIDI, enregistrement de notes, import de fichiers `.mid` | Une phrase jouée au clavier est rejouée à l'identique |
+Rien de planifié.
 
 ## Règles à conserver
 
@@ -44,6 +43,9 @@
   n'est désactivé ou détruit qu'une fois sa moitié audio rendue par le moteur.
 - Lire un fichier `.clap` exécute son code : la recherche passe toujours par
   `probe_in_child`. Un plugin chargé dans un projet tourne en revanche dans Rustudio.
+- Les notes d'un clavier vont du thread du pilote au thread audio par `LiveInput`, sans
+  passer par l'interface. Le verrou de `daw-io/midi.rs` n'est partagé qu'entre claviers et
+  interface. Une note commencée a toujours une fin (`Keys`), même clavier débranché.
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
   plugins.

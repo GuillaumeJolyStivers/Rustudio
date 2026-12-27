@@ -14,6 +14,7 @@ mod disk;
 pub mod dsp;
 pub mod effects;
 mod engine;
+mod live;
 mod meter;
 mod metronome;
 mod offline;
@@ -30,6 +31,7 @@ pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
     MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine,
 };
+pub use live::LiveInput;
 pub use meter::{MeterFrame, StereoPeak};
 pub use offline::render_offline;
 pub use playlist::{Playlist, Region, fade_curve};

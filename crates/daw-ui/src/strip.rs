@@ -30,10 +30,12 @@ pub fn show(
             ui.set_width(name_width);
             name(ui, &mut track.name);
         });
-        // Une prise audio n'a pas sa place sur une piste MIDI.
-        if !track.is_midi() {
-            toggle(ui, armed, "R", "Armer pour l'enregistrement", ARM_COLOR);
-        }
+        let hint = if track.is_midi() {
+            "Armer : le clavier MIDI joue cette piste et s'y enregistre"
+        } else {
+            "Armer pour l'enregistrement du micro"
+        };
+        toggle(ui, armed, "R", hint, ARM_COLOR);
         mute_button(ui, &mut track.muted);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         remove = ui

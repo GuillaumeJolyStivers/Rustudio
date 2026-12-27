@@ -11,6 +11,7 @@ use daw_core::{
     DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, Strip, dsp,
     fade_curve,
 };
+use daw_io::MidiFile;
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
@@ -562,6 +563,126 @@ impl Project {
         Some(id)
     }
 
+    /// Ajoute des notes jouées, triées, datées depuis le début du projet. Elles vont
+    /// dans le clip qui se trouve là, sinon dans un nouveau. Renvoie les clips touchés.
+    pub fn record_notes(
+        &mut self,
+        track: usize,
+        notes: impl IntoIterator<Item = Note>,
+    ) -> Selection {
+        let mut touched = Selection::new();
+        let mut next_id = self.next_id();
+        let bar = 240.0 / f64::from(self.tempo);
+        let Some(track) = self.tracks.get_mut(track).filter(|track| track.is_midi()) else {
+            return touched;
+        };
+        // Clip créé pour cette prise : il s'allonge jusqu'au clip suivant.
+        let mut created: Option<usize> = None;
+        for note in notes {
+            let clips = &mut track.clips;
+            let holds =
+                |clip: &Clip| note.start >= clip.start - 1.0e-6 && note.start < clip.end() - 1.0e-6;
+            let earlier = clips.iter().map(|clip| clip.start);
+            let latest = earlier
+                .filter(|start| *start <= note.start)
+                .fold(0.0, f64::max);
+            let index = clips
+                .iter()
+                .position(holds)
+                .or_else(|| created.filter(|index| clips[*index].start >= latest))
+                .unwrap_or_else(|| {
+                    let ends = clips.iter().map(Clip::end);
+                    let free = ends
+                        .filter(|end| *end <= note.start + 1.0e-6)
+                        .fold(0.0, f64::max);
+                    let first_bar = (note.start / bar + 1.0e-6).floor() * bar;
+                    clips.push(Clip {
+                        id: next_id,
+                        source: PathBuf::new(),
+                        notes: Some(Vec::new()),
+                        start: first_bar.max(free),
+                        offset: 0.0,
+                        length: 0.0,
+                        fade_in: 0.0,
+                        fade_out: 0.0,
+                    });
+                    next_id += 1;
+                    created = Some(clips.len() - 1);
+                    clips.len() - 1
+                });
+            let length = note.length.max(MIN_NOTE_SECONDS);
+            let end = note.start + length;
+            let starts = clips.iter().map(|clip| clip.start);
+            let clip_end = clips[index].end();
+            let next = starts
+                .filter(|start| *start > clips[index].start && *start >= clip_end - 1.0e-6)
+                .fold(f64::INFINITY, f64::min);
+            let clip = &mut clips[index];
+            if end > clip_end + 1.0e-6 {
+                // Mesure entière, sans mordre sur le clip suivant plus que la note.
+                let rounded = (end / bar - 1.0e-6).ceil() * bar;
+                clip.length = rounded.min(next).max(end) - clip.start;
+            }
+            let start = (note.start - clip.start).max(0.0) + clip.offset;
+            clip.notes.get_or_insert_default().push(Note {
+                start,
+                length,
+                ..note
+            });
+            touched.insert(clip.id);
+        }
+        touched
+    }
+
+    /// Ajoute une piste par piste du fichier, au début du projet, et renvoie leur
+    /// nombre. Un projet sans clip prend le tempo du fichier ; sinon les notes
+    /// suivent celui du projet.
+    pub fn import_midi(&mut self, file: &MidiFile, name: &str) -> usize {
+        if self.clips().next().is_none()
+            && let Some(tempo) = file.tempo
+        {
+            self.set_tempo(tempo);
+        }
+        let beat = 60.0 / f64::from(self.tempo);
+        let mut added = 0;
+        for source in &file.tracks {
+            if self.tracks.len() >= MAX_TRACKS {
+                break;
+            }
+            let notes = source.notes.iter().map(|note| Note {
+                start: note.start * beat,
+                length: (note.length * beat).clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS),
+                pitch: note.pitch,
+                velocity: note.velocity,
+            });
+            let notes: Vec<_> = notes
+                .filter(|note| note.start <= MAX_START_SECONDS)
+                .collect();
+            let end = notes.iter().map(Note::end).fold(0.0, f64::max);
+            let mut clip = Clip {
+                id: self.next_id(),
+                source: PathBuf::new(),
+                notes: Some(notes),
+                start: 0.0,
+                offset: 0.0,
+                length: 0.0,
+                fade_in: 0.0,
+                fade_out: 0.0,
+            };
+            clip.cover(end, self.tempo);
+            self.add_midi_track();
+            if let Some(track) = self.tracks.last_mut() {
+                track.name = source.name.clone().unwrap_or_else(|| name.to_owned());
+                if source.drums {
+                    track.name.push_str(" (percussions)");
+                }
+                track.clips.push(clip);
+            }
+            added += 1;
+        }
+        added
+    }
+
     /// Change le tempo. Les clips MIDI gardent leur place en mesures, donc bougent
     /// en secondes ; l'audio reste où il est.
     pub fn set_tempo(&mut self, tempo: f32) {
@@ -932,6 +1053,136 @@ pub mod tests {
             },
         ]);
         project
+    }
+
+    fn note(start: f64, length: f64, pitch: u8) -> Note {
+        Note {
+            start,
+            length,
+            pitch,
+            velocity: 0.5,
+        }
+    }
+
+    /// Notes de la première piste telles que le moteur les jouera à 48 kHz.
+    fn played(project: &Project) -> Vec<(u64, u64, u8)> {
+        let clips = project.tracks[0].clips.iter();
+        let mut notes: Vec<_> = clips
+            .flat_map(|clip| clip.placed_notes(48_000))
+            .map(|note| (note.start, note.length, note.pitch))
+            .collect();
+        notes.sort_unstable();
+        notes
+    }
+
+    /// (début, fin, nombre de notes) des clips de la première piste.
+    fn clips(project: &Project) -> Vec<(f64, f64, usize)> {
+        let clips = project.tracks[0].clips.iter();
+        clips
+            .map(|clip| {
+                let notes = clip.notes.as_ref().map_or(0, Vec::len);
+                (clip.start, clip.end(), notes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_recorded_phrase_is_played_back_as_it_was() {
+        // Une mesure dure 2 s.
+        let mut project = Project::default();
+        project.add_midi_track();
+        let phrase = [
+            note(2.5, 0.25, 60),
+            note(3.9, 0.5, 64),
+            note(3.9, 0.001, 67),
+            note(9.0, 3.5, 72),
+        ];
+        let touched = project.record_notes(0, phrase);
+        assert_eq!(touched.len(), 1);
+        assert_eq!(clips(&project), [(2.0, 14.0, 4)]);
+        assert_eq!(
+            played(&project),
+            [
+                (120_000, 12_000, 60),
+                (187_200, 480, 67),
+                (187_200, 24_000, 64),
+                (432_000, 168_000, 72)
+            ]
+        );
+    }
+
+    #[test]
+    fn recorded_notes_join_the_clips_already_there() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        project.add_midi_clip(0, 2.0, 2.0);
+        project.add_midi_clip(0, 7.0, 1.0);
+        // Rogné : son contenu commence une demi-seconde plus tôt.
+        project.tracks[0].clips[0].offset = 0.5;
+        let phrase = [
+            note(1.0, 0.5, 50),
+            note(2.0, 0.5, 51),
+            // Dépasse du premier clip.
+            note(3.5, 1.0, 52),
+            note(6.5, 0.2, 53),
+            note(7.5, 0.2, 54),
+            note(8.5, 0.2, 55),
+        ];
+        let touched = project.record_notes(0, phrase);
+        assert_eq!(touched.len(), 5);
+        assert_eq!(
+            clips(&project),
+            [
+                (2.0, 6.0, 2),
+                (7.0, 8.0, 1),
+                (0.0, 2.0, 1),
+                (6.0, 7.0, 1),
+                (8.0, 10.0, 1)
+            ]
+        );
+        let expected = phrase.map(|note| {
+            let frames = |seconds: f64| (seconds * 48_000.0).round() as u64;
+            (frames(note.start), note.pitch)
+        });
+        let placed = played(&project).into_iter();
+        assert!(placed.map(|(start, _, pitch)| (start, pitch)).eq(expected));
+        // Une piste audio refuse les notes.
+        project.add_track();
+        assert!(project.record_notes(1, phrase).is_empty());
+    }
+
+    #[test]
+    fn midi_files_become_tracks_in_time_with_the_project() {
+        let source = |name: Option<&str>, drums| daw_io::MidiTrack {
+            name: name.map(str::to_owned),
+            drums,
+            notes: vec![daw_io::MidiNote {
+                start: 4.0,
+                length: 2.0,
+                pitch: 60,
+                velocity: 1.0,
+            }],
+        };
+        let mut file = MidiFile {
+            tempo: Some(60.0),
+            tempo_changes: false,
+            tracks: vec![source(Some("Piano"), false), source(None, true)],
+        };
+        let mut project = Project::default();
+        assert_eq!(project.import_midi(&file, "chanson"), 2);
+        assert_eq!(project.tempo, 60.0);
+        let names = project.tracks.iter().map(|track| track.name.as_str());
+        assert!(names.eq(["Piano", "chanson (percussions)"]));
+        assert_eq!(clips(&project), [(0.0, 8.0, 1)]);
+        assert_eq!(played(&project), [(192_000, 96_000, 60)]);
+
+        // Ajouté à un projet qui a déjà son tempo : les notes le suivent.
+        file.tempo = Some(120.0);
+        file.tracks = vec![source(None, false); MAX_TRACKS];
+        assert_eq!(project.import_midi(&file, "suite"), MAX_TRACKS - 2);
+        assert_eq!(project.tempo, 60.0);
+        let notes = project.tracks[2].clips[0].notes.as_ref().unwrap();
+        assert_eq!((notes[0].start, notes[0].length), (4.0, 2.0));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS};
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
+use crate::live::{LiveInput, LiveOutput, live};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::playlist::Playlist;
@@ -89,6 +90,9 @@ pub enum Command {
         track: usize,
         pitch: u8,
     },
+    /// Piste qui joue les notes de [`LiveInput`]. Les touches enfoncées sont
+    /// relâchées sur l'ancienne.
+    SetLiveTrack(Option<usize>),
     SetTrackGain {
         track: usize,
         gain: f32,
@@ -218,6 +222,7 @@ pub(crate) fn build(
         disk_waits: AtomicU32::new(0),
     });
     let rate = sample_rate as f32;
+    let (live_input, live_output) = live();
 
     let handle = EngineHandle {
         sample_rate,
@@ -226,9 +231,11 @@ pub(crate) fn build(
         meters: meter_rx,
         shared: Arc::clone(&shared),
         streamer: Streamer::new(),
+        live: Some(live_input),
     };
     let processor = AudioProcessor {
         commands: command_rx,
+        live: live_output,
         garbage: garbage_tx,
         shared,
         transport: Transport::new(fade_frames),
@@ -257,6 +264,7 @@ pub struct EngineHandle {
     meters: Consumer<MeterFrame>,
     shared: Arc<Shared>,
     streamer: Streamer,
+    live: Option<LiveInput>,
 }
 
 impl EngineHandle {
@@ -269,6 +277,11 @@ impl EngineHandle {
         self.streamer
             .observe(&command, &self.shared, self.sample_rate);
         self.commands.push(command).map_err(|_| CommandQueueFull)
+    }
+
+    /// Entrée des notes jouées en direct. Il n'y en a qu'une.
+    pub fn take_live_input(&mut self) -> Option<LiveInput> {
+        self.live.take()
     }
 
     /// Gain linéaire du bus maître, lissé côté audio.
@@ -344,6 +357,7 @@ impl StageLatency {
 /// Moitié temps réel du moteur, à déplacer dans le callback audio.
 pub struct AudioProcessor {
     commands: Consumer<Command>,
+    live: LiveOutput,
     garbage: Producer<Retired>,
     shared: Arc<Shared>,
     transport: Transport,
@@ -439,6 +453,7 @@ impl AudioProcessor {
 
     fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.run_commands();
+        self.play_live();
         self.check_disk();
         self.master_gain.set_target(f32::from_bits(
             self.shared.master_gain.load(Ordering::Relaxed),
@@ -628,6 +643,50 @@ impl AudioProcessor {
         self.transport.set_ducked(false);
     }
 
+    /// Transmet les notes jouées en direct. Celles qui n'ont pas de piste sont
+    /// perdues : elles ne doivent pas sonner plus tard.
+    fn play_live(&mut self) {
+        let mut started = 0_u128;
+        for _ in 0..self.live.waiting() {
+            let Some(note) = self.live.peek() else {
+                break;
+            };
+            let key = 1_u128 << note.pitch;
+            if note.velocity.is_some() {
+                started |= key;
+            } else if started & key != 0 {
+                // Frappe plus courte qu'un bloc : finie tout de suite, elle ne
+                // sonnerait pas. La suite attend le prochain bloc.
+                break;
+            }
+            self.live.pop();
+            let Some(track) = self.live.track.and_then(|track| self.tracks.get_mut(track)) else {
+                continue;
+            };
+            self.live.held[usize::from(note.pitch)] = note.velocity.is_some();
+            match note.velocity {
+                Some(velocity) => track.play_note(note.pitch, velocity),
+                None => track.stop_note(note.pitch),
+            }
+        }
+    }
+
+    fn set_live_track(&mut self, track: Option<usize>) {
+        if track == self.live.track {
+            return;
+        }
+        let old = self.live.track.and_then(|track| self.tracks.get_mut(track));
+        if let Some(old) = old {
+            for (pitch, held) in (0..).zip(self.live.held) {
+                if held {
+                    old.stop_note(pitch);
+                }
+            }
+        }
+        self.live.held.fill(false);
+        self.live.track = track;
+    }
+
     pub(crate) fn execute(&mut self, command: Command) {
         match command {
             Command::Play => {
@@ -699,6 +758,7 @@ impl AudioProcessor {
                     track.stop_note(pitch);
                 }
             }
+            Command::SetLiveTrack(track) => self.set_live_track(track),
             Command::SetTrackGain { track, gain } => {
                 if let Some(track) = self.tracks.get_mut(track) {
                     track.channel.set_gain(gain);

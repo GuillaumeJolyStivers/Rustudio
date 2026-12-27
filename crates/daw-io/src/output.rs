@@ -21,7 +21,7 @@ const ANCHOR_CAPACITY: usize = 8192;
 
 /// Flux de sortie actif. Le détruire arrête le son.
 pub struct AudioOutput {
-    _stream: Stream,
+    stream: Stream,
     info: StreamInfo,
     status: Arc<Status>,
     /// Lu seulement par le thread d'écriture d'une prise. Le callback n'a que
@@ -49,7 +49,7 @@ impl AudioOutput {
 
         Ok((
             Self {
-                _stream: stream,
+                stream,
                 info,
                 status,
                 anchors: Arc::new(Mutex::new(anchor_rx)),
@@ -60,6 +60,11 @@ impl AudioOutput {
 
     pub fn info(&self) -> &StreamInfo {
         &self.info
+    }
+
+    /// Date actuelle sur l'horloge des repères de lecture.
+    pub(crate) fn now(&self) -> u64 {
+        nanos(self.stream.now())
     }
 
     pub fn fault(&self) -> Option<StreamFault> {
