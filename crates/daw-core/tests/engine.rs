@@ -467,3 +467,28 @@ fn the_metronome_follows_a_loop_even_without_tracks() {
     // Premier temps plus aigu : il monte plus vite.
     assert!(left[96_001] > left[120_001] * 1.4);
 }
+
+#[test]
+fn recording_rolls_past_the_loop_and_the_content() {
+    let (mut handle, mut processor) = engine();
+    // Même sans aucun contenu.
+    handle.send(Command::SetRecording(true)).unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 1_000);
+    assert_eq!(processor.playing_position(), Some(1_000));
+
+    set_clip(&mut handle, 0, constant(0.5, 2_000));
+    handle.send(Command::SetLoop(Some(0..5_000))).unwrap();
+    render(&mut processor, 50_000);
+    let playhead = handle.transport().playhead;
+    assert!(playhead > 50_000, "{playhead}");
+
+    handle.send(Command::Pause).unwrap();
+    handle.send(Command::SetRecording(false)).unwrap();
+    render(&mut processor, 1_000);
+    assert_eq!(processor.playing_position(), None);
+    assert!(handle.transport().playhead >= playhead);
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 256);
+    assert_eq!(handle.transport().playhead, 256, "repart du début");
+}

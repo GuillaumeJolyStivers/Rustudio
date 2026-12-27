@@ -31,6 +31,7 @@ const MAX_SCALE: f64 = 20_000.0;
 const MIN_FIT_SECONDS: f64 = 8.0;
 
 const LOOP: Color32 = Color32::from_rgb(90, 160, 90);
+const RECORDING: Color32 = Color32::from_rgb(220, 60, 60);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
 const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(70, 130, 180),
@@ -47,6 +48,8 @@ pub struct Playback {
     pub playing: bool,
     /// En secondes.
     pub playhead: f64,
+    /// Début de la prise en cours sur la piste armée.
+    pub recording_from: Option<f64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -206,6 +209,8 @@ pub struct Timeline {
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
     pub selected: Selection,
+    /// Piste qui recevra la prochaine prise.
+    pub armed: Option<usize>,
 }
 
 impl Timeline {
@@ -221,6 +226,7 @@ impl Timeline {
             loop_drag: None,
             rows_top: 0.0,
             selected: Selection::new(),
+            armed: None,
         }
     }
 
@@ -326,11 +332,30 @@ impl Timeline {
                         .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
                     // `new_child` n'alloue rien : la place est déjà réservée.
                     let track = &mut project.tracks[index];
-                    if strip::show(&mut ui.new_child(builder), track, &meters[index]) {
+                    let mut armed = self.armed == Some(index);
+                    let was_armed = armed;
+                    let strip_ui = &mut ui.new_child(builder);
+                    if strip::show(strip_ui, track, &meters[index], &mut armed) {
                         removed = Some(index);
+                    }
+                    if armed != was_armed {
+                        // Une seule entrée audio, donc une seule piste armée.
+                        self.armed = armed.then_some(index);
                     }
                     let lane = row.with_min_x(split);
                     seek = self.lane(ui, lane, index, project, media, &beats).or(seek);
+                    if let Some(from) = playback.recording_from
+                        && self.armed == Some(index)
+                    {
+                        let take = lane
+                            .shrink2(vec2(0.0, 4.0))
+                            .with_min_x(self.x(lane, from))
+                            .with_max_x(self.x(lane, playback.playhead));
+                        if take.is_positive() {
+                            ui.painter_at(lane)
+                                .rect_filled(take, 4, RECORDING.gamma_multiply(0.4));
+                        }
+                    }
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
                     ui.painter().hline(row.x_range(), row.bottom(), line);
                 }
@@ -347,6 +372,11 @@ impl Timeline {
         self.paint_loop_region(ui, rows, project.loop_range);
         if let Some(index) = removed {
             project.tracks.remove(index);
+            self.armed = match self.armed {
+                Some(armed) if armed == index => None,
+                Some(armed) if armed > index => Some(armed - 1),
+                armed => armed,
+            };
         }
 
         // Au-dessus de tout le reste.
@@ -937,6 +967,7 @@ mod tests {
     const STOPPED: Playback = Playback {
         playing: false,
         playhead: 0.0,
+        recording_from: None,
     };
 
     /// Vraie timeline dans un contexte egui sans fenêtre : 100 px/s, 120 BPM (un
@@ -1212,6 +1243,7 @@ mod tests {
         let at = |playhead| Playback {
             playing: true,
             playhead,
+            recording_from: None,
         };
         timeline.follow(at(9.9));
         timeline.follow(at(10.1));

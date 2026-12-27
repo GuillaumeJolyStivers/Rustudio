@@ -5,6 +5,7 @@ mod document;
 mod media;
 mod peak_meter;
 mod project;
+mod settings;
 mod strip;
 mod sync;
 mod timeline;

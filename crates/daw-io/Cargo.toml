@@ -1,6 +1,6 @@
 [package]
 name = "daw-io"
-description = "Sortie audio (cpal), décodage (symphonia) et rééchantillonnage (rubato)."
+description = "Entrée et sortie audio (cpal), décodage (symphonia) et rééchantillonnage (rubato)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ daw-core.workspace = true
 assert_no_alloc.workspace = true
 cpal.workspace = true
 hound.workspace = true
+rtrb.workspace = true
 rubato.workspace = true
 symphonia.workspace = true
 

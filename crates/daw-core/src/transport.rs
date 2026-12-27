@@ -46,6 +46,8 @@ pub(crate) struct Transport {
     playhead: u64,
     tempo: f32,
     loop_range: Option<Range<u64>>,
+    /// Enregistrement : ni boucle, ni arrêt à la fin du contenu.
+    recording: bool,
     fade_position: usize,
     fade_length: usize,
 }
@@ -58,6 +60,7 @@ impl Transport {
             playhead: 0,
             tempo: DEFAULT_TEMPO,
             loop_range: None,
+            recording: false,
             fade_position: 0,
             fade_length: fade_length.max(1),
         }
@@ -97,6 +100,14 @@ impl Transport {
         self.loop_range = range;
     }
 
+    pub fn set_recording(&mut self, recording: bool) {
+        self.recording = recording;
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+
     /// Fin de la boucle, 0 sans boucle.
     pub fn loop_end(&self) -> u64 {
         self.loop_range.as_ref().map_or(0, |range| range.end)
@@ -106,7 +117,7 @@ impl Transport {
     fn upcoming_loop(&self) -> Option<&Range<u64>> {
         self.loop_range
             .as_ref()
-            .filter(|range| self.playhead < range.end)
+            .filter(|range| !self.recording && self.playhead < range.end)
     }
 
     fn seam_length(&self, range: &Range<u64>) -> u64 {
@@ -182,7 +193,7 @@ impl Transport {
             return;
         }
         self.playhead = position;
-        if self.playing && position >= content_end {
+        if self.playing && !self.recording && position >= content_end {
             self.playhead = content_end.max(self.loop_end());
             self.playing = false;
             self.fade_position = 0;

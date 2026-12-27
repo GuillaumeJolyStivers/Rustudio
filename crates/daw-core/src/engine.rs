@@ -36,6 +36,9 @@ pub enum Command {
     /// Région répétée, en échantillons. Ignorée sous [`MIN_LOOP_FRAMES`]. La
     /// lecture y entre par le début ou le milieu, jamais par la fin.
     SetLoop(Option<Range<u64>>),
+    /// Pendant un enregistrement, la lecture ignore la boucle et continue après
+    /// la fin du contenu.
+    SetRecording(bool),
     /// Remplace tout le contenu d'une piste.
     SetPlaylist {
         track: usize,
@@ -220,6 +223,13 @@ impl AudioProcessor {
         self.content_end
     }
 
+    /// Position atteinte à la fin du dernier bloc rendu, si la lecture tourne.
+    pub fn playing_position(&self) -> Option<u64> {
+        self.transport
+            .is_playing()
+            .then(|| self.transport.playhead())
+    }
+
     fn end(&self) -> u64 {
         self.content_end.max(self.transport.loop_end())
     }
@@ -300,7 +310,7 @@ impl AudioProcessor {
                 self.transport.set_ducked(true);
                 return;
             }
-            if matches!(next, Command::SetLoop(_))
+            if matches!(next, Command::SetLoop(_) | Command::SetRecording(_))
                 && self.transport.is_in_seam()
                 && !self.transport.is_silent()
             {
@@ -322,10 +332,14 @@ impl AudioProcessor {
     pub(crate) fn execute(&mut self, command: Command) {
         match command {
             Command::Play => {
-                if self.transport.is_silent() && self.transport.playhead() >= self.end() {
+                let recording = self.transport.is_recording();
+                if self.transport.is_silent()
+                    && !recording
+                    && self.transport.playhead() >= self.end()
+                {
                     self.transport.seek(0);
                 }
-                if self.end() > 0 {
+                if self.end() > 0 || recording {
                     self.transport.play();
                 }
             }
@@ -335,6 +349,7 @@ impl AudioProcessor {
             Command::SetLoop(range) => self.transport.set_loop(
                 range.filter(|range| range.end.saturating_sub(range.start) >= MIN_LOOP_FRAMES),
             ),
+            Command::SetRecording(recording) => self.transport.set_recording(recording),
             Command::SetPlaylist { track, playlist } => {
                 let retired = match self.tracks.get_mut(track) {
                     Some(track) => track.replace_playlist(playlist),

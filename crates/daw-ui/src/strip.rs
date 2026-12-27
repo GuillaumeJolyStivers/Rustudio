@@ -7,18 +7,20 @@ use crate::peak_meter::PeakMeter;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, Track};
 
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
+const ARM_COLOR: Color32 = Color32::from_rgb(230, 70, 70);
 const SOLO_COLOR: Color32 = Color32::from_rgb(225, 180, 60);
 
 /// Dessine la tranche et renvoie vrai si la suppression de la piste est demandée.
-pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter) -> bool {
+pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter, armed: &mut bool) -> bool {
     let mut remove = false;
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal(|ui| {
-        let name_width = ui.available_width() - 100.0;
+        let name_width = ui.available_width() - 128.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
             name(ui, &mut track.name);
         });
+        toggle(ui, armed, "R", "Armer pour l'enregistrement", ARM_COLOR);
         toggle(ui, &mut track.muted, "M", "Muet", MUTE_COLOR);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         remove = ui

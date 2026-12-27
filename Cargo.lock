@@ -765,6 +765,7 @@ dependencies = [
  "cpal",
  "daw-core",
  "hound",
+ "rtrb",
  "rubato",
  "symphonia",
 ]

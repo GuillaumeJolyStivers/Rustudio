@@ -1,136 +1,50 @@
 //! Sortie audio par défaut du système, via cpal.
 
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{ErrorKind, FromSample, I24, SampleFormat, SizedSample, Stream, StreamConfig};
+use cpal::{FromSample, SizedSample, Stream, StreamConfig};
 use daw_core::{AudioProcessor, EngineHandle, create_engine};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::stream::{
+    Status, StreamError, StreamFault, StreamInfo, for_format, frames_to_nanos, nanos,
+};
+use crate::take::Anchor;
 
 /// Taille des tampons intermédiaires. Un callback plus grand est traité en
 /// plusieurs passes : le pilote peut demander n'importe quelle taille.
 const SCRATCH_FRAMES: usize = 1024;
-
-#[derive(Debug)]
-pub enum OutputError {
-    NoDevice,
-    UnsupportedFormat(SampleFormat),
-    Backend(cpal::Error),
-}
-
-impl fmt::Display for OutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoDevice => f.write_str("aucun périphérique de sortie audio"),
-            Self::UnsupportedFormat(format) => {
-                write!(f, "format d'échantillon non pris en charge : {format}")
-            }
-            Self::Backend(error) => write!(f, "erreur du pilote audio : {error}"),
-        }
-    }
-}
-
-impl std::error::Error for OutputError {}
-
-impl From<cpal::Error> for OutputError {
-    fn from(error: cpal::Error) -> Self {
-        Self::Backend(error)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct OutputInfo {
-    pub device: String,
-    pub sample_rate: u32,
-    pub channels: u16,
-    pub format: String,
-}
-
-/// Panne après laquelle le flux doit être recréé.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum OutputFault {
-    DeviceLost = 1,
-    Failed = 2,
-}
-
-impl fmt::Display for OutputFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::DeviceLost => "le périphérique audio a été déconnecté ou reconfiguré",
-            Self::Failed => "le flux audio s'est interrompu",
-        })
-    }
-}
-
-/// État du flux. cpal peut signaler ses erreurs depuis le thread audio : elles
-/// sont donc réduites à des atomiques, sans formatage ni journalisation.
-#[derive(Default)]
-struct Status {
-    fault: AtomicU8,
-    xruns: AtomicU32,
-}
-
-impl Status {
-    fn record(&self, kind: ErrorKind) {
-        let fault = match kind {
-            ErrorKind::Xrun => {
-                self.xruns.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            // Le flux continue : nouveau périphérique suivi, ou priorité refusée.
-            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => return,
-            ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated => OutputFault::DeviceLost,
-            _ => OutputFault::Failed,
-        };
-        self.fault.store(fault as u8, Ordering::Relaxed);
-    }
-}
+/// Plusieurs secondes de callbacks, le temps qu'un disque lent réponde.
+const ANCHOR_CAPACITY: usize = 8192;
 
 /// Flux de sortie actif. Le détruire arrête le son.
 pub struct AudioOutput {
     _stream: Stream,
-    info: OutputInfo,
+    info: StreamInfo,
     status: Arc<Status>,
+    /// Lu seulement par le thread d'écriture d'une prise. Le callback n'a que
+    /// l'autre bout de la file : il ne touche jamais ce verrou.
+    pub(crate) anchors: Arc<Mutex<Consumer<Anchor>>>,
 }
 
 impl AudioOutput {
     /// Ouvre le périphérique par défaut et démarre un moteur à son taux natif.
-    pub fn open_default() -> Result<(Self, EngineHandle), OutputError> {
+    pub fn open_default() -> Result<(Self, EngineHandle), StreamError> {
         let device = cpal::default_host()
             .default_output_device()
-            .ok_or(OutputError::NoDevice)?;
+            .ok_or(StreamError::NoOutput)?;
         let supported = device.default_output_config()?;
         let format = supported.sample_format();
         let config = supported.config();
-        let info = OutputInfo {
-            device: device
-                .description()
-                .map_or_else(|_| "Sortie audio".into(), |d| d.name().to_owned()),
-            sample_rate: config.sample_rate,
-            channels: config.channels,
-            format: format.to_string(),
-        };
+        let info = StreamInfo::new(&device, &config, format);
 
         let (handle, processor) = create_engine(config.sample_rate);
         let status = Arc::new(Status::default());
-        let build = match format {
-            SampleFormat::I8 => build_stream::<i8>,
-            SampleFormat::I16 => build_stream::<i16>,
-            SampleFormat::I24 => build_stream::<I24>,
-            SampleFormat::I32 => build_stream::<i32>,
-            SampleFormat::I64 => build_stream::<i64>,
-            SampleFormat::U8 => build_stream::<u8>,
-            SampleFormat::U16 => build_stream::<u16>,
-            SampleFormat::U32 => build_stream::<u32>,
-            SampleFormat::U64 => build_stream::<u64>,
-            SampleFormat::F32 => build_stream::<f32>,
-            SampleFormat::F64 => build_stream::<f64>,
-            other => return Err(OutputError::UnsupportedFormat(other)),
-        };
-        let stream = build(&device, config, processor, Arc::clone(&status))?;
+        let (anchor_tx, anchor_rx) = RingBuffer::new(ANCHOR_CAPACITY);
+        let build = for_format!(format, build_stream);
+        let stream = build(&device, config, processor, anchor_tx, Arc::clone(&status))?;
         stream.play()?;
 
         Ok((
@@ -138,26 +52,23 @@ impl AudioOutput {
                 _stream: stream,
                 info,
                 status,
+                anchors: Arc::new(Mutex::new(anchor_rx)),
             },
             handle,
         ))
     }
 
-    pub fn info(&self) -> &OutputInfo {
+    pub fn info(&self) -> &StreamInfo {
         &self.info
     }
 
-    pub fn fault(&self) -> Option<OutputFault> {
-        match self.status.fault.load(Ordering::Relaxed) {
-            0 => None,
-            code if code == OutputFault::DeviceLost as u8 => Some(OutputFault::DeviceLost),
-            _ => Some(OutputFault::Failed),
-        }
+    pub fn fault(&self) -> Option<StreamFault> {
+        self.status.fault()
     }
 
     /// Nombre de coupures (tampon livré trop tard) signalées par le pilote.
     pub fn xruns(&self) -> u32 {
-        self.status.xruns.load(Ordering::Relaxed)
+        self.status.xruns()
     }
 }
 
@@ -165,17 +76,29 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     processor: AudioProcessor,
+    mut anchors: Producer<Anchor>,
     status: Arc<Status>,
 ) -> Result<Stream, cpal::Error>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut renderer = Renderer::new(processor, usize::from(config.channels));
+    let channels = usize::from(config.channels.max(1));
+    let sample_rate = config.sample_rate;
+    let mut renderer = Renderer::new(processor, channels);
     device.build_output_stream(
         config,
         // En debug, toute allocation ou libération ici abandonne le processus.
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            assert_no_alloc(|| renderer.render(data));
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            assert_no_alloc(|| {
+                renderer.render(data);
+                if let Some(position) = renderer.processor.playing_position() {
+                    let frames = (data.len() / channels) as u64;
+                    let heard =
+                        nanos(info.timestamp().playback) + frames_to_nanos(frames, sample_rate);
+                    // File pleine : aucune prise en cours ne la lit.
+                    let _ = anchors.push(Anchor { heard, position });
+                }
+            });
         },
         move |error: cpal::Error| status.record(error.kind()),
         None,
@@ -274,19 +197,5 @@ mod tests {
         let mut data = vec![0_u16; 64];
         Renderer::new(processor, 2).render(&mut data);
         assert!(data.iter().all(|sample| *sample == 32_768));
-    }
-
-    #[test]
-    fn status_separates_glitches_from_faults() {
-        let status = Status::default();
-        status.record(ErrorKind::Xrun);
-        status.record(ErrorKind::DeviceChanged);
-        assert_eq!(status.xruns.load(Ordering::Relaxed), 1);
-        assert_eq!(status.fault.load(Ordering::Relaxed), 0);
-        status.record(ErrorKind::DeviceNotAvailable);
-        assert_eq!(
-            status.fault.load(Ordering::Relaxed),
-            OutputFault::DeviceLost as u8
-        );
     }
 }
