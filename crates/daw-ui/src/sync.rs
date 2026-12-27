@@ -4,10 +4,11 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use daw_core::{Command, MAX_TRACKS, Playlist};
+use daw_core::effects::EffectSettings;
+use daw_core::{Command, MAX_BUSES, MAX_TRACKS, Playlist, Strip};
 
 use crate::media::Media;
-use crate::project::{Clip, Project, Track, fader_gain};
+use crate::project::{Bus, Clip, Project, Track, fader_gain};
 
 /// Dernier état connu du moteur pour une piste.
 #[derive(Default)]
@@ -22,6 +23,7 @@ pub struct EngineSync {
     tempo: Option<f32>,
     loop_range: Option<Range<u64>>,
     tracks: [SentTrack; MAX_TRACKS],
+    buses: [Bus; MAX_BUSES],
 }
 
 impl EngineSync {
@@ -32,6 +34,7 @@ impl EngineSync {
             tempo: None,
             loop_range: None,
             tracks: std::array::from_fn(|_| SentTrack::default()),
+            buses: Default::default(),
         }
     }
 
@@ -87,6 +90,32 @@ impl EngineSync {
                 send(solo_command(index, track))?;
                 sent.settings.soloed = track.soloed;
             }
+            if track.effects != sent.settings.effects {
+                send(effects_command(Strip::Track(index), track.effects))?;
+                sent.settings.effects = track.effects;
+            }
+            if track.output != sent.settings.output {
+                send(output_command(index, track))?;
+                sent.settings.output = track.output;
+            }
+            for bus in 0..MAX_BUSES {
+                if track.send_db(bus) != sent.settings.send_db(bus) {
+                    send(send_command(index, track, bus))?;
+                    sent.settings.set_send(bus, track.send_db(bus));
+                }
+            }
+        }
+        let empty = Bus::default();
+        for (index, sent) in self.buses.iter_mut().enumerate() {
+            let bus = project.buses.get(index).unwrap_or(&empty);
+            if bus.effects != sent.effects {
+                send(effects_command(Strip::Bus(index), bus.effects))?;
+                sent.effects = bus.effects;
+            }
+            if (bus.gain_db, bus.pan, bus.muted) != (sent.gain_db, sent.pan, sent.muted) {
+                send(bus_command(index, bus))?;
+                (sent.gain_db, sent.pan, sent.muted) = (bus.gain_db, bus.pan, bus.muted);
+            }
         }
         Ok(())
     }
@@ -95,18 +124,26 @@ impl EngineSync {
 /// Toutes les commandes décrivant le projet, pour un rendu hors ligne. Sans la
 /// boucle : l'export lit le projet une seule fois, du début à la fin.
 pub fn full_setup(project: &Project, media: &Media) -> Vec<Command> {
-    let tracks = project.tracks.iter().enumerate();
-    tracks
-        .flat_map(|(index, track)| {
-            [
-                playlist_command(index, track, media),
-                gain_command(index, track),
-                pan_command(index, track),
-                mute_command(index, track),
-                solo_command(index, track),
-            ]
-        })
-        .collect()
+    let mut commands = Vec::new();
+    for (index, track) in project.tracks.iter().enumerate() {
+        commands.extend([
+            playlist_command(index, track, media),
+            gain_command(index, track),
+            pan_command(index, track),
+            mute_command(index, track),
+            solo_command(index, track),
+            effects_command(Strip::Track(index), track.effects),
+            output_command(index, track),
+        ]);
+        commands.extend((0..project.buses.len()).map(|bus| send_command(index, track, bus)));
+    }
+    for (index, bus) in project.buses.iter().enumerate() {
+        commands.extend([
+            bus_command(index, bus),
+            effects_command(Strip::Bus(index), bus.effects),
+        ]);
+    }
+    commands
 }
 
 fn playlist_command(index: usize, track: &Track, media: &Media) -> Command {
@@ -149,12 +186,40 @@ fn solo_command(track: usize, settings: &Track) -> Command {
     }
 }
 
+fn effects_command(strip: Strip, effects: EffectSettings) -> Command {
+    Command::SetEffects { strip, effects }
+}
+
+fn output_command(track: usize, settings: &Track) -> Command {
+    Command::SetTrackOutput {
+        track,
+        bus: settings.output,
+    }
+}
+
+fn send_command(track: usize, settings: &Track, bus: usize) -> Command {
+    Command::SetTrackSend {
+        track,
+        bus,
+        gain: fader_gain(settings.send_db(bus)),
+    }
+}
+
+fn bus_command(bus: usize, settings: &Bus) -> Command {
+    Command::SetBus {
+        bus,
+        gain: fader_gain(settings.gain_db),
+        pan: settings.pan,
+        muted: settings.muted,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media::LoadedAudio;
-    use crate::project::LoopRange;
     use crate::project::tests::{clip, project};
+    use crate::project::{GAIN_FLOOR_DB, LoopRange};
     use daw_core::{AudioClip, render_offline};
     use std::path::Path;
 
@@ -227,6 +292,37 @@ mod tests {
         // Piste supprimée : son emplacement redevient neutre.
         project.tracks.clear();
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+    }
+
+    #[test]
+    fn buses_and_effects_reach_the_engine_and_the_export() {
+        let mut media = Media::default();
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 48_000]), 48_000);
+        media.insert(Path::new("clip.wav"), audio);
+        let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.add_bus();
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
+        project.tracks[0].output = Some(0);
+        project.tracks[0].set_send(0, 0.0);
+        project.tracks[0].effects.eq.enabled = true;
+        project.buses[0].gain_db = GAIN_FLOOR_DB;
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 4);
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
+        let mut peak = 0.0_f32;
+        render_offline(48_000, full_setup(&project, &media), 1.0, |left, _| {
+            peak = left.iter().fold(peak, |peak, s| peak.max(s.abs()));
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(peak, 0.0, "le bus est coupé");
+
+        project.remove_bus(0);
+        // Sortie, départ et volume du bus reviennent à l'état neutre.
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 3);
     }
 
     #[test]

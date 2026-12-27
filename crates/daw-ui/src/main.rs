@@ -4,6 +4,7 @@ mod app;
 mod detail;
 mod document;
 mod media;
+mod mixer;
 mod peak_meter;
 mod project;
 mod settings;

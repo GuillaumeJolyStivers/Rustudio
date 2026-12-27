@@ -1,5 +1,7 @@
 //! Tranche de mixage d'une piste, affichée à gauche de son couloir.
 
+use daw_core::Strip;
+use daw_core::effects::EffectSettings;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{Button, Color32, Key, Label, RichText, Sense, Slider, TextEdit, Ui};
 
@@ -7,11 +9,19 @@ use crate::peak_meter::PeakMeter;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, Track};
 
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
+const EFFECTS_COLOR: Color32 = Color32::from_rgb(110, 175, 230);
 const ARM_COLOR: Color32 = Color32::from_rgb(230, 70, 70);
 const SOLO_COLOR: Color32 = Color32::from_rgb(225, 180, 60);
 
 /// Dessine la tranche et renvoie vrai si la suppression de la piste est demandée.
-pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter, armed: &mut bool) -> bool {
+pub fn show(
+    ui: &mut Ui,
+    track: &mut Track,
+    meter: &PeakMeter,
+    armed: &mut bool,
+    strip: Strip,
+    editing: &mut Option<Strip>,
+) -> bool {
     let mut remove = false;
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal(|ui| {
@@ -21,7 +31,7 @@ pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter, armed: &mut bool)
             name(ui, &mut track.name);
         });
         toggle(ui, armed, "R", "Armer pour l'enregistrement", ARM_COLOR);
-        toggle(ui, &mut track.muted, "M", "Muet", MUTE_COLOR);
+        mute_button(ui, &mut track.muted);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         remove = ui
             .small_button("×")
@@ -32,19 +42,51 @@ pub fn show(ui: &mut Ui, track: &mut Track, meter: &PeakMeter, armed: &mut bool)
     ui.spacing_mut().slider_width = 118.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
-        gain_slider(ui, &mut track.gain_db);
+        volume(ui, &mut track.gain_db);
     });
     ui.horizontal(|ui| {
         ui.weak("Pan");
-        let slider = Slider::new(&mut track.pan, -1.0..=1.0)
-            .custom_formatter(|pan, _| format_pan(pan))
-            .custom_parser(parse_pan);
-        if ui.add(slider).double_clicked() {
-            track.pan = 0.0;
-        }
+        // La place d'un bouton à droite.
+        ui.spacing_mut().slider_width = 92.0;
+        pan_slider(ui, &mut track.pan);
+        effects_button(ui, &track.effects, strip, editing);
     });
     meter.show_compact(ui);
     remove
+}
+
+pub fn pan_slider(ui: &mut Ui, pan: &mut f32) {
+    let slider = Slider::new(pan, -1.0..=1.0)
+        .custom_formatter(|pan, _| format_pan(pan))
+        .custom_parser(parse_pan);
+    if ui.add(slider).double_clicked() {
+        *pan = 0.0;
+    }
+}
+
+pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
+    toggle(ui, muted, "M", "Muet", MUTE_COLOR);
+}
+
+/// Ouvre ou ferme les réglages d'une tranche. Coloré si un effet est actif.
+pub fn effects_button(
+    ui: &mut Ui,
+    effects: &EffectSettings,
+    strip: Strip,
+    editing: &mut Option<Strip>,
+) {
+    let mut button = Button::selectable(*editing == Some(strip), "FX");
+    if effects.eq.enabled || effects.compressor.enabled {
+        button =
+            Button::new(RichText::new("FX").color(Color32::BLACK).strong()).fill(EFFECTS_COLOR);
+    }
+    if ui
+        .add(button)
+        .on_hover_text("Égaliseur, compresseur, sortie et départs")
+        .clicked()
+    {
+        *editing = (*editing != Some(strip)).then_some(strip);
+    }
 }
 
 /// Saisie d'un nouveau nom.
@@ -56,7 +98,7 @@ struct Renaming {
 
 /// Nom de la piste ; double-clic pour le modifier. Entrée ou clic ailleurs
 /// valide, Échap abandonne.
-fn name(ui: &mut Ui, name: &mut String) {
+pub fn name(ui: &mut Ui, name: &mut String) {
     let id = ui.scope_id().with("rename");
     let Some(mut renaming) = ui.data(|data| data.get_temp::<Renaming>(id)) else {
         let label = Label::new(RichText::new(name.as_str()).strong())
@@ -97,8 +139,15 @@ fn name(ui: &mut Ui, name: &mut String) {
     ui.data_mut(|data| data.insert_temp(id, renaming));
 }
 
-/// Curseur de volume en dB ; double-clic pour revenir à 0.
-pub fn gain_slider(ui: &mut Ui, db: &mut f32) {
+/// Curseur de volume ; double-clic pour revenir à 0 dB.
+pub fn volume(ui: &mut Ui, db: &mut f32) {
+    if gain_slider(ui, db) {
+        *db = 0.0;
+    }
+}
+
+/// Curseur en dB. Vrai s'il a reçu un double-clic.
+pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
     let slider = Slider::new(db, GAIN_FLOOR_DB..=GAIN_CEILING_DB).custom_formatter(|db, _| {
         if db <= f64::from(GAIN_FLOOR_DB) {
             "-∞ dB".to_owned()
@@ -106,9 +155,7 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) {
             format!("{db:+.1} dB")
         }
     });
-    if ui.add(slider).double_clicked() {
-        *db = 0.0;
-    }
+    ui.add(slider).double_clicked()
 }
 
 fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) {

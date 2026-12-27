@@ -1,6 +1,7 @@
 //! Timeline multipiste : règle, couloirs, clips, tête de lecture. Modifie
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
+use daw_core::Strip;
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
     PointerButton, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2,
@@ -287,6 +288,7 @@ impl Timeline {
         project: &mut Project,
         media: &Media,
         meters: &[PeakMeter],
+        editing: &mut Option<Strip>,
         playback: Playback,
     ) -> Option<f64> {
         let mut seek = None;
@@ -336,7 +338,14 @@ impl Timeline {
                     let mut armed = self.armed == Some(index);
                     let was_armed = armed;
                     let strip_ui = &mut ui.new_child(builder);
-                    if strip::show(strip_ui, track, &meters[index], &mut armed) {
+                    if strip::show(
+                        strip_ui,
+                        track,
+                        &meters[index],
+                        &mut armed,
+                        Strip::Track(index),
+                        editing,
+                    ) {
                         removed = Some(index);
                     }
                     if armed != was_armed {
@@ -373,6 +382,7 @@ impl Timeline {
         self.paint_loop_region(ui, rows, project.loop_range);
         if let Some(index) = removed {
             project.tracks.remove(index);
+            *editing = None;
             self.armed = match self.armed {
                 Some(armed) if armed == index => None,
                 Some(armed) if armed > index => Some(armed - 1),
@@ -1021,9 +1031,14 @@ mod tests {
             let output = self.ctx.run_ui(input, |ui| {
                 self.lanes = ui.available_rect_before_wrap();
                 self.lanes.min += vec2(STRIP_WIDTH, RULER_HEIGHT);
-                let shown =
-                    self.timeline
-                        .show(ui, &mut self.project, &self.media, &self.meters, STOPPED);
+                let shown = self.timeline.show(
+                    ui,
+                    &mut self.project,
+                    &self.media,
+                    &self.meters,
+                    &mut None,
+                    STOPPED,
+                );
                 seek = shown.or(seek);
             });
             output.drop_without_applying_deltas();

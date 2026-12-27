@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use daw_core::{Command, EngineHandle, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition};
+use daw_core::{
+    Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition, Strip,
+};
 use daw_io::{AudioInput, AudioOutput, RecordedTake, Take, export_wav, measure_latency};
 use eframe::egui::{
     self, Button, CentralPanel, Color32, Context, DragValue, Event, Id, Key, Modal, Modifiers,
@@ -11,10 +13,11 @@ use eframe::egui::{
 
 use crate::document::Document;
 use crate::media::{Media, file_name};
+use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
 use crate::settings::Settings;
-use crate::strip::gain_slider;
+use crate::strip::volume;
 use crate::sync::{EngineSync, full_setup};
 use crate::timeline::{Playback, Timeline};
 
@@ -22,9 +25,9 @@ use crate::timeline::{Playback, Timeline};
 const IDLE_REFRESH: Duration = Duration::from_millis(200);
 const ZOOM_STEP: f64 = 1.5;
 const PROJECT_EXTENSION: &str = "rustudio";
-/// Dossier des prises, à côté du projet.
 /// Au-delà, le micro ne livrera rien.
 const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
 const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 
@@ -145,6 +148,12 @@ pub struct App {
     metronome: bool,
     fit_when_loaded: bool,
     track_meters: Vec<PeakMeter>,
+    bus_meters: Vec<PeakMeter>,
+    /// Réduction des compresseurs, pistes puis bus, en dB.
+    track_reductions: [f32; MAX_TRACKS],
+    bus_reductions: [f32; MAX_BUSES],
+    /// Tranche dont les effets sont affichés.
+    editing: Option<Strip>,
     master_meter: PeakMeter,
     export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
     /// Question « enregistrer avant de… ? » affichée.
@@ -171,6 +180,10 @@ impl App {
             metronome: false,
             fit_when_loaded: false,
             track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
+            bus_meters: (0..MAX_BUSES).map(|_| PeakMeter::new(now)).collect(),
+            track_reductions: [0.0; MAX_TRACKS],
+            bus_reductions: [0.0; MAX_BUSES],
+            editing: None,
             master_meter: PeakMeter::new(now),
             export: None,
             confirm: None,
@@ -906,10 +919,17 @@ impl App {
     }
 
     fn master(&mut self, ui: &mut Ui) {
+        let project = &mut self.document.project;
+        // Comme les pistes : rien ne doit changer pendant une prise.
+        let editable = self.recording.is_none();
+        ui.add_enabled_ui(editable, |ui| {
+            mixer::show_buses(ui, project, &self.bus_meters, &mut self.editing);
+        });
         ui.horizontal(|ui| {
+            ui.add_enabled_ui(editable, |ui| mixer::add_bus_button(ui, project));
             ui.label("Volume général");
             ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 400.0);
-            gain_slider(ui, &mut self.document.project.master_db);
+            volume(ui, &mut project.master_db);
         });
         self.master_meter.show(ui);
     }
@@ -1044,6 +1064,21 @@ impl App {
         self.master_meter.update(peaks.master, now);
         for (meter, peak) in self.track_meters.iter_mut().zip(peaks.tracks) {
             meter.update(peak, now);
+        }
+        for (meter, peak) in self.bus_meters.iter_mut().zip(peaks.buses) {
+            meter.update(peak, now);
+        }
+        // Une image sans relevé garde presque la valeur précédente.
+        let shown = self
+            .track_reductions
+            .iter_mut()
+            .chain(&mut self.bus_reductions);
+        let measured = peaks
+            .track_reductions
+            .into_iter()
+            .chain(peaks.bus_reductions);
+        for (shown, measured) in shown.zip(measured) {
+            *shown = measured.max(*shown * 0.9);
         }
         // Une piste armée montre ce que capte le micro.
         if let (Some(input), Some(track)) = (&self.input, self.timeline.armed)
@@ -1218,6 +1253,7 @@ impl eframe::App for App {
                     &mut self.document.project,
                     &self.media,
                     &self.track_meters,
+                    &mut self.editing,
                     playback,
                 )
             })
@@ -1229,13 +1265,33 @@ impl eframe::App for App {
         if let Some(action) = shortcut.or(clicked) {
             self.run(&ctx, action, status.playhead);
         }
+        let (tracks, buses) = (self.track_reductions, self.bus_reductions);
+        let sample_rate = self
+            .session
+            .as_ref()
+            .map_or(48_000, |session| session.engine.sample_rate());
+        mixer::show_window(
+            &ctx,
+            &mut self.document.project,
+            &mut self.editing,
+            |strip| match strip {
+                Strip::Track(index) => tracks[index],
+                Strip::Bus(index) => buses[index],
+            },
+            sample_rate,
+            self.recording.is_none(),
+        );
         self.confirm_dialog(&ctx);
 
         self.settle(&ctx);
         self.update_title(&ctx);
 
-        let meters_moving =
-            self.master_meter.is_moving() || self.track_meters.iter().any(PeakMeter::is_moving);
+        let meters_moving = self.master_meter.is_moving()
+            || self
+                .track_meters
+                .iter()
+                .chain(&self.bus_meters)
+                .any(PeakMeter::is_moving);
         if status.playing || meters_moving || self.input.is_some() {
             // Cadencé par la synchronisation verticale.
             ctx.request_repaint();

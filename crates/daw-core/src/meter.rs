@@ -1,6 +1,7 @@
 use rtrb::Producer;
 
-use crate::engine::MAX_TRACKS;
+use crate::channel::Activity;
+use crate::engine::{MAX_BUSES, MAX_TRACKS, Strip};
 
 /// Crêtes gauche/droite.
 pub type StereoPeak = [f32; 2];
@@ -19,13 +20,30 @@ pub struct MeterFrame {
     /// Chaque piste après ses réglages (gain, panoramique, mute, solo), avant le
     /// volume général.
     pub tracks: [StereoPeak; MAX_TRACKS],
+    /// De même pour les bus.
+    pub buses: [StereoPeak; MAX_BUSES],
+    /// Réduction maximale des compresseurs, en dB.
+    pub track_reductions: [f32; MAX_TRACKS],
+    pub bus_reductions: [f32; MAX_BUSES],
 }
 
 impl MeterFrame {
     pub fn merge(&mut self, other: MeterFrame) {
         merge_peak(&mut self.master, other.master);
-        for (peak, other) in self.tracks.iter_mut().zip(other.tracks) {
+        let peaks = self.tracks.iter_mut().chain(&mut self.buses);
+        for (peak, other) in peaks.zip(other.tracks.into_iter().chain(other.buses)) {
             merge_peak(peak, other);
+        }
+        let reductions = self
+            .track_reductions
+            .iter_mut()
+            .chain(&mut self.bus_reductions);
+        let others = other
+            .track_reductions
+            .into_iter()
+            .chain(other.bus_reductions);
+        for (reduction, other) in reductions.zip(others) {
+            *reduction = reduction.max(other);
         }
     }
 }
@@ -49,9 +67,21 @@ impl MeterTap {
         }
     }
 
-    pub fn observe_track(&mut self, track: usize, peak: StereoPeak) {
-        if let Some(pending) = self.pending.tracks.get_mut(track) {
-            merge_peak(pending, peak);
+    pub fn observe(&mut self, strip: Strip, activity: Activity) {
+        let pending = &mut self.pending;
+        let (peak, reduction) = match strip {
+            Strip::Track(index) => (
+                pending.tracks.get_mut(index),
+                pending.track_reductions.get_mut(index),
+            ),
+            Strip::Bus(index) => (
+                pending.buses.get_mut(index),
+                pending.bus_reductions.get_mut(index),
+            ),
+        };
+        if let (Some(peak), Some(reduction)) = (peak, reduction) {
+            merge_peak(peak, activity.peak);
+            *reduction = reduction.max(activity.reduction);
         }
     }
 

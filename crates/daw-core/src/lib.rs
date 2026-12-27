@@ -8,9 +8,11 @@
 //! Un clip peut rester sur le disque ([`SampleSource`]) : un thread à part charge
 //! d'avance ce que la lecture va demander.
 
+mod channel;
 mod clip;
 mod disk;
 pub mod dsp;
+pub mod effects;
 mod engine;
 mod meter;
 mod metronome;
@@ -23,8 +25,8 @@ mod transport;
 pub use clip::AudioClip;
 pub use disk::SampleSource;
 pub use engine::{
-    AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_TRACKS, MIN_LOOP_FRAMES,
-    TransportSnapshot, create_engine,
+    AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
+    MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine,
 };
 pub use meter::{MeterFrame, StereoPeak};
 pub use offline::render_offline;

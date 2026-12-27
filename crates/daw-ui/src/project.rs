@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use daw_core::{DEFAULT_TEMPO, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve};
+use daw_core::effects::EffectSettings;
+use daw_core::{
+    DEFAULT_TEMPO, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::media::LoadedAudio;
@@ -20,8 +23,8 @@ pub const MIN_LOOP_SECONDS: f64 = 0.05;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
 const MAX_START_SECONDS: f64 = 86_400.0;
 
-/// 2 : fondus des clips.
-const FILE_VERSION: u32 = 2;
+/// 2 : fondus des clips. 3 : effets et bus.
+const FILE_VERSION: u32 = 3;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -97,7 +100,47 @@ pub struct Track {
     pub pan: f32,
     pub muted: bool,
     pub soloed: bool,
+    #[serde(default)]
+    pub effects: EffectSettings,
+    /// Rang du bus qui reçoit la piste ; sinon, le mixage général.
+    #[serde(default)]
+    pub output: Option<usize>,
+    /// Niveau de départ vers chaque bus, en dB. Absent : aucun départ.
+    #[serde(default)]
+    pub sends: Vec<f32>,
     pub clips: Vec<Clip>,
+}
+
+impl Track {
+    pub fn send_db(&self, bus: usize) -> f32 {
+        self.sends.get(bus).copied().unwrap_or(GAIN_FLOOR_DB)
+    }
+
+    pub fn set_send(&mut self, bus: usize, db: f32) {
+        if self.sends.len() <= bus {
+            self.sends.resize(bus + 1, GAIN_FLOOR_DB);
+        }
+        self.sends[bus] = db;
+        self.trim_sends();
+    }
+
+    /// Une seule écriture pour « aucun départ » : comparer deux projets reste juste.
+    fn trim_sends(&mut self) {
+        while self.sends.last().is_some_and(|db| *db <= GAIN_FLOOR_DB) {
+            self.sends.pop();
+        }
+    }
+}
+
+/// Bus : reçoit des pistes ou leurs départs, et va au mixage général.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Bus {
+    pub name: String,
+    pub gain_db: f32,
+    pub pan: f32,
+    pub muted: bool,
+    #[serde(default)]
+    pub effects: EffectSettings,
 }
 
 /// Région répétée. Garde sa place quand elle est désactivée.
@@ -138,6 +181,8 @@ pub struct Project {
     pub loop_range: LoopRange,
     pub master_db: f32,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub buses: Vec<Bus>,
 }
 
 impl Default for Project {
@@ -147,6 +192,7 @@ impl Default for Project {
             loop_range: LoopRange::default(),
             master_db: 0.0,
             tracks: Vec::new(),
+            buses: Vec::new(),
         }
     }
 }
@@ -308,6 +354,33 @@ impl Project {
         }
     }
 
+    /// Ajoute un bus, dans la limite permise.
+    pub fn add_bus(&mut self) {
+        if self.buses.len() < MAX_BUSES {
+            self.buses.push(Bus {
+                name: format!("Bus {}", self.buses.len() + 1),
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Supprime un bus. Ses pistes reviennent au mixage général, et les bus suivants
+    /// gardent les leurs.
+    pub fn remove_bus(&mut self, index: usize) {
+        self.buses.remove(index);
+        for track in &mut self.tracks {
+            track.output = match track.output {
+                Some(output) if output == index => None,
+                Some(output) if output > index => Some(output - 1),
+                output => output,
+            };
+            if index < track.sends.len() {
+                track.sends.remove(index);
+                track.trim_sends();
+            }
+        }
+    }
+
     /// Scinde les clips choisis qui passent sous `time` ; s'il n'y en a aucun,
     /// tous les clips qui y passent. La partie gauche garde l'identifiant.
     pub fn split_at(&mut self, time: f64, selection: &Selection) {
@@ -392,6 +465,13 @@ impl Project {
         self.tempo = self.tempo.clamp(MIN_TEMPO, MAX_TEMPO);
         self.master_db = self.master_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
         self.tracks.truncate(MAX_TRACKS);
+        self.buses.truncate(MAX_BUSES);
+        for bus in &mut self.buses {
+            bus.gain_db = bus.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
+            bus.pan = bus.pan.clamp(-1.0, 1.0);
+            bus.effects = bus.effects.sanitized();
+        }
+        let bus_count = self.buses.len();
         let range = &mut self.loop_range;
         range.start = range.start.clamp(0.0, MAX_START_SECONDS);
         range.end = range.end.clamp(0.0, MAX_START_SECONDS);
@@ -402,6 +482,13 @@ impl Project {
         for track in &mut self.tracks {
             track.gain_db = track.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
             track.pan = track.pan.clamp(-1.0, 1.0);
+            track.effects = track.effects.sanitized();
+            track.output = track.output.filter(|bus| *bus < bus_count);
+            track.sends.truncate(bus_count);
+            for db in &mut track.sends {
+                *db = db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
+            }
+            track.trim_sends();
             for clip in &mut track.clips {
                 id += 1;
                 clip.id = id;
@@ -543,6 +630,50 @@ pub mod tests {
         let file: ProjectFile = serde_json::from_str(json).unwrap();
         assert_eq!(file.project.clips().next().unwrap().fade_in, 0.0);
         assert!(!file.project.loop_range.is_set());
+    }
+
+    #[test]
+    fn removing_a_bus_keeps_the_others_connected() {
+        let mut project = project(vec![vec![], vec![], vec![]]);
+        for _ in 0..3 {
+            project.add_bus();
+        }
+        project.tracks[0].output = Some(1);
+        project.tracks[1].output = Some(2);
+        project.tracks[2].set_send(1, -6.0);
+        project.tracks[2].set_send(2, -12.0);
+        project.remove_bus(1);
+        let outputs: Vec<_> = project.tracks.iter().map(|track| track.output).collect();
+        assert_eq!(outputs, [None, Some(1), None]);
+        assert_eq!(project.tracks[2].send_db(1), -12.0);
+        assert_eq!(project.tracks[2].send_db(0), GAIN_FLOOR_DB);
+
+        // Couper un départ équivaut à ne jamais l'avoir ouvert.
+        project.tracks[2].set_send(1, GAIN_FLOOR_DB);
+        assert!(project.tracks[2].sends.is_empty());
+    }
+
+    #[test]
+    fn effects_and_buses_survive_a_save_and_bad_links_are_dropped() {
+        let path = std::env::temp_dir().join(format!("rustudio-bus-{}", std::process::id()));
+        let mut saved = project(vec![vec![], vec![]]);
+        saved.add_bus();
+        saved.buses[0].effects.compressor.lookahead = true;
+        saved.tracks[0].output = Some(0);
+        saved.tracks[0].effects.eq.mid_db = -4.0;
+        saved.tracks[1].set_send(0, -10.0);
+        saved.save(&path).unwrap();
+        let loaded = Project::load(&path);
+        assert_eq!(loaded.unwrap(), saved);
+
+        saved.tracks[0].output = Some(7);
+        saved.tracks[0].effects.compressor.ratio = 900.0;
+        saved.save(&path).unwrap();
+        let loaded = Project::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.tracks[0].output, None);
+        assert_eq!(loaded.tracks[0].effects.compressor.ratio, 20.0);
     }
 
     #[test]

@@ -6,16 +6,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
+use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS};
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
+use crate::effects::{Delay, EffectSettings, lookahead_frames};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::playlist::Playlist;
 use crate::streaming::Streamer;
-use crate::track::{GAIN_SMOOTHING_SECONDS, Track};
-use crate::transport::{DEFAULT_TEMPO, LoopSeam, Transport};
+use crate::track::{Mix, Source, Track};
+use crate::transport::{DEFAULT_TEMPO, Transport};
 
 /// Nombre de pistes du moteur, toutes pré-allouées.
 pub const MAX_TRACKS: usize = 16;
+/// Nombre de bus, pré-alloués aussi.
+pub const MAX_BUSES: usize = 4;
 
 /// Granularité interne : les commandes sont prises en compte à chaque sous-bloc,
 /// même si le pilote demande de grands tampons.
@@ -30,6 +34,13 @@ const FADE_SECONDS: f32 = 0.005;
 /// Avance exigée du disque avant un départ, en fraction de seconde : sans elle, la
 /// lecture pourrait démarrer puis s'interrompre aussitôt.
 const HEAD_START_DIVISOR: usize = 4;
+
+/// Tranche de mixage visée par un réglage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Strip {
+    Track(usize),
+    Bus(usize),
+}
 
 /// Ordres discrets, transmis dans l'ordre par la file SPSC.
 #[derive(Debug)]
@@ -65,6 +76,27 @@ pub enum Command {
     SetTrackSolo {
         track: usize,
         soloed: bool,
+    },
+    /// Envoie la piste vers un bus plutôt que vers le mixage général.
+    SetTrackOutput {
+        track: usize,
+        bus: Option<usize>,
+    },
+    /// Copie de la piste envoyée à un bus, après ses réglages. 0 : aucune.
+    SetTrackSend {
+        track: usize,
+        bus: usize,
+        gain: f32,
+    },
+    SetBus {
+        bus: usize,
+        gain: f32,
+        pan: f32,
+        muted: bool,
+    },
+    SetEffects {
+        strip: Strip,
+        effects: EffectSettings,
     },
 }
 
@@ -154,6 +186,12 @@ pub(crate) fn build(
         shared,
         transport: Transport::new(fade_frames),
         tracks: std::array::from_fn(|_| Track::new(rate)),
+        buses: std::array::from_fn(|_| Channel::new(rate)),
+        lookahead: lookahead_frames(rate),
+        direct_delay: Delay::new(lookahead_frames(rate)),
+        click_delay: Delay::new(2 * lookahead_frames(rate)),
+        // Rien n'a encore joué.
+        quiet_frames: usize::MAX,
         content_end: 0,
         head_start,
         lacking: false,
@@ -244,6 +282,15 @@ pub struct AudioProcessor {
     shared: Arc<Shared>,
     transport: Transport,
     tracks: [Track; MAX_TRACKS],
+    buses: [Channel; MAX_BUSES],
+    /// Retard d'un compresseur en mode anticipation.
+    lookahead: usize,
+    /// Aligne sur les bus ce qui va directement au mixage général.
+    direct_delay: Delay,
+    /// Aligne le métronome sur tout le reste. Sa longueur est le retard total.
+    click_delay: Delay,
+    /// Échantillons écoulés depuis que la timeline s'est tue.
+    quiet_frames: usize,
     content_end: u64,
     /// Échantillons à avoir en mémoire pour démarrer.
     head_start: usize,
@@ -270,10 +317,16 @@ impl AudioProcessor {
         Ok(())
     }
 
-    /// Position atteinte à la fin du dernier bloc rendu, si la lecture avance.
+    /// Retard de la sortie sur la tête de lecture.
+    pub(crate) fn latency(&self) -> usize {
+        self.click_delay.length()
+    }
+
+    /// Position entendue à la fin du dernier bloc rendu, si la lecture avance.
     pub fn playing_position(&self) -> Option<u64> {
         (self.transport.is_playing() && !self.transport.is_starved())
-            .then(|| self.transport.playhead())
+            .then(|| self.transport.playhead().checked_sub(self.latency() as u64))
+            .flatten()
     }
 
     fn end(&self) -> u64 {
@@ -321,13 +374,15 @@ impl AudioProcessor {
             self.shared.master_gain.load(Ordering::Relaxed),
         ));
         if self.transport.is_silent() {
-            // Rien n'est audible : les réglages s'appliquent sans transition.
-            self.master_gain.snap();
-            self.tracks.iter_mut().for_each(Track::snap_gains);
+            // Rien n'entre dans le mixeur : les réglages s'appliquent sans
+            // transition, sauf là où un effet s'éteint encore.
             self.metronome.silence();
+            self.tracks.iter_mut().for_each(Track::settle);
+            self.buses.iter_mut().for_each(Channel::settle);
+            if !self.is_ringing() {
+                self.master_gain.snap();
+            }
         }
-        left.fill(0.0);
-        right.fill(0.0);
 
         // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut rest = (&mut left[..], &mut right[..]);
@@ -336,32 +391,116 @@ impl AudioProcessor {
             let (frames, seam) = self.transport.next_segment(audible);
             let (left, next_left) = rest.0.split_at_mut(frames);
             let (right, next_right) = rest.1.split_at_mut(frames);
-            self.render_segment(seam, left, right);
+            let mut fades = [0.0; INTERNAL_BLOCK];
+            let fades = &mut fades[..frames];
+            fades.fill_with(|| self.transport.next_fade_gain());
+            let source = Source {
+                position: self.transport.playhead(),
+                seam,
+                fades,
+            };
+            self.render_segment(Some(source), left, right);
+            self.quiet_frames = 0;
             self.transport.advance(frames, self.content_end);
             rest = (next_left, next_right);
             // Vaut 0 si la fin du projet vient d'être atteinte.
             audible = self.transport.audible_frames(audible - frames);
         }
+        if !rest.0.is_empty() {
+            let frames = rest.0.len();
+            self.render_segment(None, rest.0, rest.1);
+            self.quiet_frames = self.quiet_frames.saturating_add(frames);
+        }
 
         self.meter.observe_master(left, right);
     }
 
-    /// Rend un morceau d'un seul tenant à la position courante.
-    fn render_segment(&mut self, seam: Option<LoopSeam>, left: &mut [f32], right: &mut [f32]) {
-        let position = self.transport.playhead();
+    fn is_ringing(&self) -> bool {
+        self.quiet_frames < self.latency()
+            || self.tracks.iter().any(|track| track.channel.is_ringing())
+            || self.buses.iter().any(Channel::is_ringing)
+    }
+
+    /// Rend un morceau d'un seul tenant. Sans `source`, la timeline est muette et
+    /// seule la fin des effets s'entend.
+    fn render_segment(&mut self, source: Option<Source>, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len();
+        if source.is_none() && !self.is_ringing() {
+            left.fill(0.0);
+            right.fill(0.0);
+            return;
+        }
+        let mut master = Mix::SILENCE;
+        let mut buses = [Mix::SILENCE; MAX_BUSES];
         for (index, track) in self.tracks.iter_mut().enumerate() {
-            let peak = track.mix_into(position, seam, left, right);
-            self.meter.observe_track(index, peak);
+            let activity = track.mix_into(source, frames, &mut master, &mut buses);
+            self.meter.observe(Strip::Track(index), activity);
         }
-        let clicking = self.shared.metronome.load(Ordering::Relaxed);
-        self.metronome.locate(position, self.transport.tempo());
-        for (position, (left, right)) in (position..).zip(left.iter_mut().zip(right.iter_mut())) {
-            let fade = self.transport.next_fade_gain();
-            let gain = self.master_gain.next_value() * fade;
-            let click = self.metronome.next_sample(position, clicking) * fade;
-            *left = sanitize(*left * gain) + click;
-            *right = sanitize(*right * gain) + click;
+        let (mix_left, mix_right) = (&mut master.left[..frames], &mut master.right[..frames]);
+        self.direct_delay.process(mix_left, mix_right);
+        for (index, (channel, bus)) in self.buses.iter_mut().zip(&mut buses).enumerate() {
+            let (bus_left, bus_right) = (&mut bus.left[..frames], &mut bus.right[..frames]);
+            let Some(activity) = channel.process(bus.fed, bus_left, bus_right) else {
+                continue;
+            };
+            self.meter.observe(Strip::Bus(index), activity);
+            let added = bus_left.iter().zip(bus_right.iter());
+            for ((left, right), (bus_left, bus_right)) in
+                mix_left.iter_mut().zip(mix_right.iter_mut()).zip(added)
+            {
+                *left += bus_left;
+                *right += bus_right;
+            }
         }
+
+        let (mut click_left, mut click_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+        let (click_left, click_right) = (&mut click_left[..frames], &mut click_right[..frames]);
+        if let Some(source) = source {
+            let clicking = self.shared.metronome.load(Ordering::Relaxed);
+            self.metronome
+                .locate(source.position, self.transport.tempo());
+            for ((click, position), fade) in click_left
+                .iter_mut()
+                .zip(source.position..)
+                .zip(source.fades)
+            {
+                *click = self.metronome.next_sample(position, clicking) * fade;
+            }
+        }
+        self.click_delay.process(click_left, click_right);
+
+        let output = left.iter_mut().zip(right);
+        let mixed = mix_left.iter().zip(mix_right.iter());
+        for (((left, right), (mix_left, mix_right)), click) in
+            output.zip(mixed).zip(click_left.iter())
+        {
+            let gain = self.master_gain.next_value();
+            *left = sanitize(mix_left * gain) + click;
+            *right = sanitize(mix_right * gain) + click;
+        }
+    }
+
+    /// Retards des deux étages, pistes puis bus, si `change` s'appliquait.
+    fn stage_latencies(&self, change: Option<(Strip, &EffectSettings)>) -> [usize; 2] {
+        let ahead = |strip: Strip, channel: &Channel| match change {
+            Some((changed, effects)) if changed == strip => effects.uses_lookahead(),
+            _ => channel.effects().uses_lookahead(),
+        };
+        let mut tracks = self.tracks.iter().enumerate();
+        let mut buses = self.buses.iter().enumerate();
+        [
+            tracks.any(|(index, track)| ahead(Strip::Track(index), &track.channel)),
+            buses.any(|(index, channel)| ahead(Strip::Bus(index), channel)),
+        ]
+        .map(|any| if any { self.lookahead } else { 0 })
+    }
+
+    /// Vrai si la commande déplace le son dans le temps : à faire dans le silence.
+    fn changes_latency(&self, command: &Command) -> bool {
+        let Command::SetEffects { strip, effects } = command else {
+            return false;
+        };
+        self.stage_latencies(Some((*strip, effects))) != self.stage_latencies(None)
     }
 
     /// Exécute les commandes en attente, dans l'ordre. Travail borné par la
@@ -374,6 +513,13 @@ impl AudioProcessor {
             if next.breaks_continuity() && !self.transport.is_silent() {
                 // La commande reste en tête de file ; on la reprendra au premier
                 // sous-bloc qui suit la fin du fondu.
+                self.transport.set_ducked(true);
+                return;
+            }
+            if self.changes_latency(next)
+                && !(self.transport.is_silent() && self.quiet_frames >= self.latency())
+            {
+                // Attend aussi que les retards se soient vidés.
                 self.transport.set_ducked(true);
                 return;
             }
@@ -427,12 +573,12 @@ impl AudioProcessor {
             }
             Command::SetTrackGain { track, gain } => {
                 if let Some(track) = self.tracks.get_mut(track) {
-                    track.set_gain(gain);
+                    track.channel.set_gain(gain);
                 }
             }
             Command::SetTrackPan { track, pan } => {
                 if let Some(track) = self.tracks.get_mut(track) {
-                    track.set_pan(pan);
+                    track.channel.set_pan(pan);
                 }
             }
             Command::SetTrackMute { track, muted } => {
@@ -449,7 +595,54 @@ impl AudioProcessor {
                     track.apply_solo(any_solo);
                 }
             }
+            Command::SetTrackOutput { track, bus } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.set_output(bus);
+                }
+            }
+            Command::SetTrackSend { track, bus, gain } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.set_send(bus, gain);
+                }
+            }
+            Command::SetBus {
+                bus,
+                gain,
+                pan,
+                muted,
+            } => {
+                if let Some(bus) = self.buses.get_mut(bus) {
+                    bus.set_gain(gain);
+                    bus.set_pan(pan);
+                    bus.set_muted(muted);
+                }
+            }
+            Command::SetEffects { strip, effects } => self.set_effects(strip, effects),
         }
+    }
+
+    fn set_effects(&mut self, strip: Strip, effects: EffectSettings) {
+        let before = self.stage_latencies(None);
+        let channel = match strip {
+            Strip::Track(index) => self.tracks.get_mut(index).map(|track| &mut track.channel),
+            Strip::Bus(index) => self.buses.get_mut(index),
+        };
+        if let Some(channel) = channel {
+            channel.set_effects(effects);
+        }
+        let after = self.stage_latencies(None);
+        if before == after {
+            return;
+        }
+        let [tracks, buses] = after;
+        for track in &mut self.tracks {
+            track.channel.set_latency(tracks);
+        }
+        for channel in &mut self.buses {
+            channel.set_latency(buses);
+        }
+        self.direct_delay.set_length(buses);
+        self.click_delay.set_length(tracks + buses);
     }
 
     /// Renvoie un contenu à l'UI pour destruction.

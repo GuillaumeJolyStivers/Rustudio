@@ -1,40 +1,80 @@
 use std::sync::Arc;
 
-use crate::dsp::{Smoother, pan_gains};
-use crate::engine::INTERNAL_BLOCK;
-use crate::meter::StereoPeak;
+use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
+use crate::dsp::Smoother;
+use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
 use crate::transport::LoopSeam;
 
-/// Constante de temps du lissage des gains.
-pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
+/// Partie de la timeline à lire, d'un seul tenant.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub position: u64,
+    /// Raccord de boucle traversé par tout le bloc.
+    pub seam: Option<LoopSeam>,
+    /// Fondu du transport, un gain par échantillon.
+    pub fades: &'a [f32],
+}
 
-/// Piste audio : un contenu, un gain, un panoramique, un
-/// mute et un solo.
+/// Tampon stéréo d'un sous-bloc.
+#[derive(Clone, Copy)]
+pub(crate) struct Mix {
+    pub left: [f32; INTERNAL_BLOCK],
+    pub right: [f32; INTERNAL_BLOCK],
+    /// Un son y a été ajouté.
+    pub fed: bool,
+}
+
+impl Mix {
+    pub const SILENCE: Self = Self {
+        left: [0.0; INTERNAL_BLOCK],
+        right: [0.0; INTERNAL_BLOCK],
+        fed: false,
+    };
+
+    fn add(&mut self, left: &[f32], right: &[f32], level: &mut Smoother) {
+        if level.is_at(0.0) {
+            return;
+        }
+        self.fed = true;
+        let output = self.left.iter_mut().zip(&mut self.right);
+        for ((out_left, out_right), (left, right)) in output.zip(left.iter().zip(right)) {
+            let level = level.next_value();
+            *out_left += left * level;
+            *out_right += right * level;
+        }
+    }
+}
+
+/// Piste audio : un contenu, une tranche, une sortie et des départs.
 pub(crate) struct Track {
     playlist: Option<Arc<Playlist>>,
-    gain: f32,
-    pan: f32,
+    pub channel: Channel,
     muted: bool,
     soloed: bool,
     /// Une autre piste est en solo et pas celle-ci.
     silenced_by_solo: bool,
-    left_gain: Smoother,
-    right_gain: Smoother,
+    /// Bus qui reçoit la piste à la place du mixage général.
+    output: Option<usize>,
+    /// Niveau de départ vers chaque bus, en plus de la sortie.
+    sends: [f32; MAX_BUSES],
+    to_master: Smoother,
+    to_buses: [Smoother; MAX_BUSES],
 }
 
 impl Track {
     pub fn new(sample_rate: f32) -> Self {
-        let unity = Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, sample_rate);
+        let level = |value| Smoother::new(value, GAIN_SMOOTHING_SECONDS, sample_rate);
         Self {
             playlist: None,
-            gain: 1.0,
-            pan: 0.0,
+            channel: Channel::new(sample_rate),
             muted: false,
             soloed: false,
             silenced_by_solo: false,
-            left_gain: unity.clone(),
-            right_gain: unity,
+            output: None,
+            sends: [0.0; MAX_BUSES],
+            to_master: level(1.0),
+            to_buses: std::array::from_fn(|_| level(0.0)),
         }
     }
 
@@ -45,23 +85,9 @@ impl Track {
         std::mem::replace(&mut self.playlist, playlist)
     }
 
-    pub fn set_gain(&mut self, gain: f32) {
-        if gain.is_finite() {
-            self.gain = gain.max(0.0);
-            self.update_targets();
-        }
-    }
-
-    pub fn set_pan(&mut self, pan: f32) {
-        if pan.is_finite() {
-            self.pan = pan;
-            self.update_targets();
-        }
-    }
-
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        self.update_targets();
+        self.update_mute();
     }
 
     pub fn set_soloed(&mut self, soloed: bool) {
@@ -75,23 +101,43 @@ impl Track {
     /// À appeler sur toutes les pistes quand un solo change.
     pub fn apply_solo(&mut self, any_solo: bool) {
         self.silenced_by_solo = any_solo && !self.soloed;
-        self.update_targets();
+        self.update_mute();
     }
 
-    fn update_targets(&mut self) {
-        let gain = if self.muted || self.silenced_by_solo {
-            0.0
-        } else {
-            self.gain
-        };
-        let (left, right) = pan_gains(self.pan);
-        self.left_gain.set_target(gain * left);
-        self.right_gain.set_target(gain * right);
+    fn update_mute(&mut self) {
+        self.channel.set_muted(self.muted || self.silenced_by_solo);
     }
 
-    pub fn snap_gains(&mut self) {
-        self.left_gain.snap();
-        self.right_gain.snap();
+    /// Un bus inconnu équivaut au mixage général.
+    pub fn set_output(&mut self, bus: Option<usize>) {
+        self.output = bus.filter(|bus| *bus < MAX_BUSES);
+        self.update_routes();
+    }
+
+    pub fn set_send(&mut self, bus: usize, level: f32) {
+        if let Some(send) = self.sends.get_mut(bus)
+            && level.is_finite()
+        {
+            *send = level.max(0.0);
+            self.update_routes();
+        }
+    }
+
+    fn update_routes(&mut self) {
+        let main = |on: bool| if on { 1.0 } else { 0.0 };
+        self.to_master.set_target(main(self.output.is_none()));
+        for (bus, (level, send)) in self.to_buses.iter_mut().zip(self.sends).enumerate() {
+            level.set_target(main(self.output == Some(bus)) + send);
+        }
+    }
+
+    /// Prend les réglages sans transition si rien n'est audible ici.
+    pub fn settle(&mut self) {
+        self.channel.settle();
+        if !self.channel.is_ringing() {
+            self.to_master.snap();
+            self.to_buses.iter_mut().for_each(Smoother::snap);
+        }
     }
 
     pub fn playlist(&self) -> Option<&Playlist> {
@@ -103,44 +149,47 @@ impl Track {
         self.playlist.as_ref().map_or(0, |playlist| playlist.end())
     }
 
-    /// Ajoute au bus le bloc commençant à `position` (au plus `INTERNAL_BLOCK`
-    /// échantillons) et renvoie les crêtes de ce que la piste a apporté.
-    /// `seam` : raccord de boucle traversé par tout le bloc.
+    /// Ajoute `frames` échantillons (au plus `INTERNAL_BLOCK`) au mixage général et
+    /// aux bus. Sans `source`, seule la fin des effets s'entend.
     pub fn mix_into(
         &mut self,
-        position: u64,
-        seam: Option<LoopSeam>,
-        left: &mut [f32],
-        right: &mut [f32],
-    ) -> StereoPeak {
-        let frames = left.len();
-        let (mut own_left, mut own_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
-        let (own_left, own_right) = (&mut own_left[..frames], &mut own_right[..frames]);
-        let audible = self.playlist.as_ref().is_some_and(|playlist| {
-            let found = playlist.render(position, own_left, own_right);
-            match seam {
-                Some(seam) => found | render_seam(playlist, seam, own_left, own_right),
-                None => found,
-            }
-        });
-        if !audible {
-            self.snap_gains();
-            return [0.0; 2];
+        source: Option<Source>,
+        frames: usize,
+        master: &mut Mix,
+        buses: &mut [Mix; MAX_BUSES],
+    ) -> Activity {
+        let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+        let (left, right) = (&mut left[..frames], &mut right[..frames]);
+        let fed = match (source, &self.playlist) {
+            (Some(source), Some(playlist)) => read(playlist, source, left, right),
+            _ => false,
+        };
+        let Some(activity) = self.channel.process(fed, left, right) else {
+            self.settle();
+            return Activity::default();
+        };
+        master.add(left, right, &mut self.to_master);
+        for (bus, level) in buses.iter_mut().zip(&mut self.to_buses) {
+            bus.add(left, right, level);
         }
-
-        let mut peak = [0.0_f32; 2];
-        let own = own_left.iter().zip(own_right.iter());
-        for ((out_left, out_right), (own_left, own_right)) in
-            left.iter_mut().zip(right.iter_mut()).zip(own)
-        {
-            let left = own_left * self.left_gain.next_value();
-            let right = own_right * self.right_gain.next_value();
-            *out_left += left;
-            *out_right += right;
-            peak = [peak[0].max(left.abs()), peak[1].max(right.abs())];
-        }
-        peak
+        activity
     }
+}
+
+/// Lit le contenu, raccord de boucle et fondu du transport compris. Renvoie faux
+/// s'il n'y a rien à cet endroit. Temps réel.
+fn read(playlist: &Playlist, source: Source, left: &mut [f32], right: &mut [f32]) -> bool {
+    let mut found = playlist.render(source.position, left, right);
+    if let Some(seam) = source.seam {
+        found |= render_seam(playlist, seam, left, right);
+    }
+    if found {
+        for ((left, right), fade) in left.iter_mut().zip(right).zip(source.fades) {
+            *left *= fade;
+            *right *= fade;
+        }
+    }
+    found
 }
 
 /// Remplace progressivement le bloc par ce qui précède le début de la boucle.

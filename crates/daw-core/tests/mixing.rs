@@ -1,0 +1,304 @@
+//! Effets, bus et compensation de latence, vus de l'extérieur du moteur.
+
+use std::sync::Arc;
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use daw_core::effects::EffectSettings;
+use daw_core::{
+    AudioClip, AudioProcessor, Command, MeterFrame, Playlist, Strip, create_engine, render_offline,
+};
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+const RATE: u32 = 48_000;
+const LOOKAHEAD: usize = 240;
+
+fn render(processor: &mut AudioProcessor, frames: usize) -> Vec<f32> {
+    let (mut left, mut right) = (vec![9.0; frames], vec![9.0; frames]);
+    assert_no_alloc(|| processor.process(&mut left, &mut right));
+    assert_eq!(left, right);
+    left
+}
+
+fn playlist(track: usize, samples: Vec<f32>) -> Command {
+    let clip = Arc::new(AudioClip::mono(samples));
+    Command::SetPlaylist {
+        track,
+        playlist: Some(Arc::new(Playlist::single(clip, 0))),
+    }
+}
+
+/// Compresseur en mode anticipation qui ne réduit rien : seul son retard compte.
+fn lookahead_only() -> EffectSettings {
+    let mut effects = EffectSettings::default();
+    effects.compressor.enabled = true;
+    effects.compressor.lookahead = true;
+    effects.compressor.ratio = 1.0;
+    effects
+}
+
+fn lookahead(strip: Strip) -> Command {
+    Command::SetEffects {
+        strip,
+        effects: lookahead_only(),
+    }
+}
+
+fn export(setup: Vec<Command>) -> Vec<f32> {
+    let mut output = Vec::new();
+    render_offline::<std::io::Error>(RATE, setup, 1.0, |left, _| {
+        output.extend_from_slice(left);
+        Ok(())
+    })
+    .unwrap();
+    output
+}
+
+fn largest_step(samples: &[f32]) -> f32 {
+    samples
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+/// Une impulsion à l'échantillon 1 000.
+fn impulse() -> Vec<f32> {
+    let mut samples = vec![0.0; 4_000];
+    samples[1_000] = 0.25;
+    samples
+}
+
+#[test]
+fn outputs_sends_and_buses_add_up() {
+    let level = |setup: Vec<Command>| {
+        let mut all = vec![playlist(0, vec![0.1; 9_600])];
+        all.extend(setup);
+        *export(all).last().unwrap()
+    };
+    let output = |bus| Command::SetTrackOutput { track: 0, bus };
+    let send = |bus, gain| Command::SetTrackSend {
+        track: 0,
+        bus,
+        gain,
+    };
+    let bus = |gain, muted| Command::SetBus {
+        bus: 1,
+        gain,
+        pan: 0.0,
+        muted,
+    };
+    for (setup, expected) in [
+        (vec![], 0.1),
+        (vec![output(Some(1))], 0.1),
+        (vec![output(Some(1)), bus(0.5, false)], 0.05),
+        (vec![output(Some(1)), bus(1.0, true)], 0.0),
+        (vec![send(1, 0.5)], 0.15),
+        (vec![send(1, 0.5), send(2, 1.0)], 0.25),
+        (vec![send(1, 1.0), bus(1.0, true)], 0.1),
+        // Un départ suit le volume de la piste.
+        (
+            vec![
+                send(1, 1.0),
+                Command::SetTrackGain {
+                    track: 0,
+                    gain: 0.5,
+                },
+            ],
+            0.1,
+        ),
+        // Indices inconnus : sans effet.
+        (vec![output(Some(99)), send(99, 1.0)], 0.1),
+    ] {
+        let description = format!("{setup:?}");
+        let found = level(setup);
+        assert!((found - expected).abs() < 1.0e-6, "{found} : {description}");
+    }
+}
+
+#[test]
+fn every_path_stays_aligned_whatever_the_lookahead() {
+    let routes = || {
+        vec![
+            playlist(0, impulse()),
+            playlist(1, impulse()),
+            playlist(2, impulse()),
+            Command::SetTrackOutput {
+                track: 1,
+                bus: Some(0),
+            },
+            Command::SetTrackSend {
+                track: 2,
+                bus: 1,
+                gain: 1.0,
+            },
+        ]
+    };
+    let mut expected = vec![0.0; 4_000];
+    expected[1_000] = 1.0;
+    assert_eq!(export(routes()), expected);
+    for strips in [
+        vec![Strip::Track(0)],
+        vec![Strip::Bus(1)],
+        vec![Strip::Track(2), Strip::Bus(0)],
+    ] {
+        let mut setup = routes();
+        setup.extend(strips.iter().copied().map(lookahead));
+        let output = export(setup);
+        assert_eq!(output.len(), 4_000);
+        assert!(output == expected, "décalage avec {strips:?}");
+    }
+}
+
+#[test]
+fn live_playback_reports_the_heard_position_and_delays_the_metronome() {
+    let onset = |latency: bool| {
+        let (mut handle, mut processor) = create_engine(RATE);
+        handle.send(playlist(0, vec![0.0; 96_000])).unwrap();
+        if latency {
+            handle.send(lookahead(Strip::Track(0))).unwrap();
+            handle.send(lookahead(Strip::Bus(0))).unwrap();
+        }
+        handle.set_metronome(true);
+        handle.send(Command::Play).unwrap();
+        let output = render(&mut processor, 48_000);
+        let position = processor.playing_position().unwrap();
+        assert_eq!(position, 48_000 - if latency { 480 } else { 0 });
+        // Deuxième temps, à 120 BPM : loin du fondu de départ.
+        24_000 - 10 + output[23_990..].iter().position(|s| *s != 0.0).unwrap()
+    };
+    assert_eq!(onset(true), onset(false) + 2 * LOOKAHEAD);
+}
+
+#[test]
+fn changing_the_latency_while_playing_does_not_click() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(playlist(0, vec![0.5; 96_000])).unwrap();
+    handle.send(Command::Play).unwrap();
+    let mut output = render(&mut processor, 9_600);
+    for effects in [lookahead_only(), EffectSettings::default()] {
+        for strip in [Strip::Track(0), Strip::Bus(3)] {
+            handle.send(Command::SetEffects { strip, effects }).unwrap();
+            output.extend(render(&mut processor, 9_600));
+            assert!((output.last().unwrap() - 0.5).abs() < 1.0e-4);
+        }
+    }
+    let step = largest_step(&output);
+    assert!(step < 0.01, "saut de {step}");
+    assert!(handle.transport().playing);
+}
+
+#[test]
+fn rerouting_while_playing_does_not_click() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(playlist(0, vec![0.5; 96_000])).unwrap();
+    handle.send(Command::Play).unwrap();
+    let mut output = render(&mut processor, 9_600);
+    for bus in [Some(2), Some(0), None] {
+        handle
+            .send(Command::SetTrackOutput { track: 0, bus })
+            .unwrap();
+        output.extend(render(&mut processor, 9_600));
+        assert!((output.last().unwrap() - 0.5).abs() < 1.0e-4);
+    }
+    assert!(largest_step(&output) < 0.01);
+}
+
+#[test]
+fn effects_ring_out_after_a_pause_then_fall_silent() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    let sine: Vec<f32> = (0..96_000)
+        .map(|i| (std::f32::consts::TAU * 100.0 * i as f32 / RATE as f32).sin() * 0.2)
+        .collect();
+    handle.send(playlist(0, sine)).unwrap();
+    let mut effects = EffectSettings::default();
+    effects.eq.enabled = true;
+    effects.eq.mid_hz = 100.0;
+    effects.eq.mid_db = 12.0;
+    effects.eq.mid_q = 10.0;
+    handle
+        .send(Command::SetEffects {
+            strip: Strip::Track(0),
+            effects,
+        })
+        .unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 24_000);
+    handle.send(Command::Pause).unwrap();
+    let after = render(&mut processor, 96_000);
+    let peak = |s: &[f32]| s.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    assert!(peak(&after[480..960]) > 0.05, "la résonance s'entend");
+    assert_eq!(peak(&after[60_000..]), 0.0);
+    assert!(largest_step(&after) < 0.02);
+}
+
+#[test]
+fn meters_show_buses_and_gain_reduction() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(playlist(0, vec![0.5; 96_000])).unwrap();
+    handle
+        .send(Command::SetTrackOutput {
+            track: 0,
+            bus: Some(1),
+        })
+        .unwrap();
+    let mut effects = EffectSettings::default();
+    effects.compressor.enabled = true;
+    handle
+        .send(Command::SetEffects {
+            strip: Strip::Bus(1),
+            effects,
+        })
+        .unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 24_000);
+    let frame: MeterFrame = handle.drain_meters();
+    assert!((frame.tracks[0][0] - 0.5).abs() < 1.0e-3);
+    assert!(frame.buses[1][0] > 0.1 && frame.buses[0] == [0.0; 2]);
+    // -6 dB, seuil -18, rapport 3 : 8 dB de réduction.
+    assert!((frame.bus_reductions[1] - 8.0).abs() < 0.1);
+    assert_eq!(frame.track_reductions, [0.0; 16]);
+}
+
+/// Le pire cas doit tenir largement dans le temps réel.
+#[test]
+fn a_full_mixer_runs_much_faster_than_real_time() {
+    let mut effects = lookahead_only();
+    effects.eq.enabled = true;
+    effects.eq.mid_db = 3.0;
+    effects.compressor.ratio = 4.0;
+    let mut setup = Vec::new();
+    for track in 0..daw_core::MAX_TRACKS {
+        setup.push(playlist(track, vec![0.1; RATE as usize * 4]));
+        setup.push(Command::SetEffects {
+            strip: Strip::Track(track),
+            effects,
+        });
+        for bus in 0..daw_core::MAX_BUSES {
+            setup.push(Command::SetTrackSend {
+                track,
+                bus,
+                gain: 0.2,
+            });
+        }
+    }
+    for bus in 0..daw_core::MAX_BUSES {
+        setup.push(Command::SetEffects {
+            strip: Strip::Bus(bus),
+            effects,
+        });
+    }
+    let start = std::time::Instant::now();
+    let frames = export(setup).len();
+    let elapsed = start.elapsed().as_secs_f64();
+    let load = elapsed / (frames as f64 / f64::from(RATE));
+    println!("charge : {:.1} %", load * 100.0);
+    assert!(load < 0.5, "{load}");
+}
+
+#[test]
+fn an_empty_project_exports_nothing() {
+    let setup = vec![lookahead(Strip::Track(0))];
+    let result = render_offline::<std::io::Error>(RATE, setup, 1.0, |_, _| panic!("vide"));
+    assert!(result.is_ok());
+}

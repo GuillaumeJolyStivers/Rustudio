@@ -59,6 +59,11 @@ impl Smoother {
         self.current = self.target;
     }
 
+    /// Vrai si la valeur est arrêtée à `value`.
+    pub fn is_at(&self, value: f32) -> bool {
+        self.current == value && self.target == value
+    }
+
     #[inline]
     pub fn next_value(&mut self) -> f32 {
         let difference = self.target - self.current;

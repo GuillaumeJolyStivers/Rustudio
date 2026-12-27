@@ -34,13 +34,22 @@ pub fn render_offline<E: From<io::Error>>(
     processor.execute(Command::Play);
 
     let (mut left, mut right) = ([0.0; BLOCK_FRAMES], [0.0; BLOCK_FRAMES]);
+    // Le retard des effets est rendu en plus, puis retiré du début.
+    let mut skip = processor.latency();
     let mut remaining = processor.content_end();
+    if remaining > 0 {
+        remaining += skip as u64;
+    }
     while remaining > 0 {
         let frames = remaining.min(BLOCK_FRAMES as u64) as usize;
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
         processor.load(frames)?;
         processor.process(left, right);
-        sink(left, right)?;
+        let late = skip.min(frames);
+        skip -= late;
+        if late < frames {
+            sink(&left[late..], &right[late..])?;
+        }
         remaining -= frames as u64;
     }
     Ok(())
