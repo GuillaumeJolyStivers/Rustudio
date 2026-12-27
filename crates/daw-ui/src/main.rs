@@ -9,6 +9,7 @@ mod peak_meter;
 mod piano;
 mod plugins;
 mod project;
+mod recovery;
 mod settings;
 mod strip;
 mod sync;

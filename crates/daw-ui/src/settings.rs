@@ -63,6 +63,11 @@ pub fn plugin_cache() -> Option<PathBuf> {
     Some(folder()?.join("plugins.json"))
 }
 
+/// Copies de secours des projets ouverts.
+pub fn recovery_folder() -> Option<PathBuf> {
+    Some(folder()?.join("Secours"))
+}
+
 fn folder() -> Option<PathBuf> {
     let variable = |name| std::env::var_os(name).map(PathBuf::from);
     let folder = if cfg!(windows) {

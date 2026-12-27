@@ -21,7 +21,8 @@ use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Note, Track, fader_gain};
-use crate::settings::Settings;
+use crate::recovery::{self, Orphan, Recovery};
+use crate::settings::{Settings, recovery_folder};
 use crate::strip::volume;
 use crate::sync::{EngineSync, full_setup};
 use crate::timeline::{Playback, Timeline};
@@ -80,6 +81,13 @@ enum Leave {
     /// `None` : demander quel projet ouvrir.
     Open(Option<PathBuf>),
     Quit,
+}
+
+/// Réponse à la récupération d'un projet.
+enum Answer {
+    Recover,
+    Later,
+    Discard,
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +186,12 @@ pub struct App {
     export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
     /// Question « enregistrer avant de… ? » affichée.
     confirm: Option<Leave>,
+    /// `None` : aucun dossier où écrire.
+    recovery: Option<Recovery>,
+    /// Projets de sessions interrompues, proposés un par un.
+    orphans: Vec<Orphan>,
+    /// Fichiers passés en argument, qui attendent la réponse.
+    waiting: Vec<PathBuf>,
     quitting: bool,
     title: String,
     notice: Option<Notice>,
@@ -209,14 +223,111 @@ impl App {
             master_meter: PeakMeter::new(now),
             export: None,
             confirm: None,
+            recovery: None,
+            orphans: Vec::new(),
+            waiting: Vec::new(),
             quitting: false,
             title: String::new(),
             notice: None,
         };
         app.open_session(ctx);
         app.plugins.start(ctx, &app.settings);
-        app.receive_files(ctx, initial_files);
+        if let Some(folder) = recovery_folder() {
+            app.orphans = recovery::find(&folder);
+            match Recovery::start(&folder) {
+                Ok(recovery) => app.recovery = Some(recovery),
+                Err(error) => app.fail(format!("Pas de sauvegarde automatique : {error}.")),
+            }
+        }
+        if app.orphans.is_empty() {
+            app.receive_files(ctx, initial_files);
+        } else {
+            app.waiting = initial_files;
+        }
         app
+    }
+
+    /// Tient à jour la copie de secours.
+    fn protect(&mut self) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let document = &self.document;
+        recovery.update(document.path(), &document.project, document.is_dirty());
+        if let Some(error) = recovery.take_error() {
+            self.fail(format!("Sauvegarde automatique impossible : {error}."));
+        }
+    }
+
+    /// Propose le projet d'une session interrompue.
+    fn recovery_dialog(&mut self, ctx: &Context) {
+        let Some(orphan) = self.orphans.first().filter(|_| self.confirm.is_none()) else {
+            return;
+        };
+        let name = orphan
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or("Sans titre".into(), |name| name.to_string_lossy())
+            .into_owned();
+        let (age, outdated) = (recovery::age(orphan.modified), orphan.is_outdated());
+        let mut answer = None;
+        Modal::new(Id::unique("recovery")).show(ctx, |ui| {
+            ui.heading("Récupérer votre travail ?");
+            ui.label(format!(
+                "Rustudio s'est arrêté avant l'enregistrement de « {name} », modifié {age}."
+            ));
+            if outdated {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Ce projet a été enregistré depuis : la copie est plus ancienne que le fichier.",
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Récupérer").clicked() {
+                    answer = Some(Answer::Recover);
+                }
+                if ui.button("Plus tard").clicked() {
+                    answer = Some(Answer::Later);
+                }
+                if ui
+                    .button("Supprimer la copie")
+                    .on_hover_text("Définitif")
+                    .clicked()
+                {
+                    answer = Some(Answer::Discard);
+                }
+            });
+        });
+        let Some(answer) = answer else {
+            return;
+        };
+        match (answer, &mut self.recovery) {
+            (Answer::Recover, Some(recovery)) => {
+                let (path, project) = recovery.adopt(self.orphans.remove(0));
+                self.replace_document(Document::recover(path, project));
+                self.notice = Some(Notice::Info(
+                    "Projet récupéré. Enregistrez-le pour le garder.".to_owned(),
+                ));
+                // Les autres seront proposés au prochain lancement.
+                self.orphans.clear();
+            }
+            (Answer::Recover, None) => {
+                // Sans copie de cette session, l'ancienne reste la seule : on la garde.
+                let orphan = self.orphans.remove(0);
+                self.replace_document(Document::recover(orphan.path, orphan.project));
+                self.orphans.clear();
+            }
+            (Answer::Later, _) => {
+                self.orphans.remove(0);
+            }
+            (Answer::Discard, _) => self.orphans.remove(0).discard(),
+        }
+        if self.orphans.is_empty() {
+            let waiting = std::mem::take(&mut self.waiting);
+            self.receive_files(ctx, waiting);
+        }
     }
 
     fn fail(&mut self, error: impl Into<String>) {
@@ -1357,7 +1468,8 @@ impl App {
     /// Raccourcis clavier, relevés avant les widgets : sinon Espace activerait
     /// aussi le bouton qui a le focus.
     fn shortcuts(&mut self, ctx: &Context, status: Status) -> Option<Action> {
-        if self.confirm.is_some() || ctx.text_edit_focused() {
+        let asking = self.confirm.is_some() || !self.orphans.is_empty();
+        if asking || ctx.text_edit_focused() {
             return None;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
@@ -1442,6 +1554,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_recording();
         self.poll_calibration();
+        self.protect();
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             if self.recording.is_some() {
                 // Garde la prise ; la fermeture suivante demandera d'enregistrer.
@@ -1461,6 +1574,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Tant que la fenêtre principale, leur propriétaire, existe encore.
         self.plugins.close_windows();
+        if let Some(recovery) = self.recovery.take() {
+            // Ni enregistré ni abandonné : la fenêtre s'est fermée d'elle-même.
+            recovery.finish(self.document.is_dirty() && !self.quitting);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1590,6 +1707,7 @@ impl eframe::App for App {
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
         self.confirm_dialog(&ctx);
+        self.recovery_dialog(&ctx);
 
         self.settle(&ctx);
         self.update_title(&ctx);

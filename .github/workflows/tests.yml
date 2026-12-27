@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    # La documentation ne change rien au programme.
+    paths-ignore: ["**.md", "LICENSE", ".gitignore"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un nouvel envoi rend le précédent inutile : économise le quota de minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # Un blocage ne doit pas épuiser le quota.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Bibliothèques système
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: Swatinem/rust-cache@v2
+      - name: Mise en forme
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace --no-fail-fast

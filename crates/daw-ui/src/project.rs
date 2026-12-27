@@ -2,6 +2,8 @@
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
 use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -329,6 +331,26 @@ impl Clipboard {
 struct ProjectFile {
     version: u32,
     project: Project,
+}
+
+/// Écrit à côté puis renomme : un échec ou une coupure de courant laisse l'ancien
+/// fichier intact.
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partiel");
+    let partial = Path::new(&partial);
+    let write = || {
+        let mut file = File::create(partial)?;
+        file.write_all(content)?;
+        // Le renommage pourrait sinon atteindre le disque avant le contenu.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(partial, path)
+    };
+    write().map_err(|error: std::io::Error| {
+        let _ = std::fs::remove_file(partial);
+        error.to_string()
+    })
 }
 
 impl Project {
@@ -781,26 +803,34 @@ impl Project {
         };
         let json = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string())?;
 
-        // Écrit à côté puis renomme : un échec laisse l'ancien projet intact.
-        let mut partial = path.as_os_str().to_owned();
-        partial.push(".partiel");
-        let partial = Path::new(&partial);
-        std::fs::write(partial, json)
-            .and_then(|()| std::fs::rename(partial, path))
-            .map_err(|error| {
-                let _ = std::fs::remove_file(partial);
-                error.to_string()
-            })
+        write_atomic(path, &json)
+    }
+
+    /// Contenu complet, avec les chemins tels quels.
+    pub fn to_json(&self) -> Result<serde_json::Value, String> {
+        let file = ProjectFile {
+            version: FILE_VERSION,
+            project: self.clone(),
+        };
+        serde_json::to_value(file).map_err(|error| error.to_string())
+    }
+
+    pub fn from_json(json: serde_json::Value) -> Result<Self, String> {
+        let file = serde_json::from_value(json).map_err(|error| error.to_string());
+        Self::from_file(file?, Path::new(""))
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let json = std::fs::read(path).map_err(|error| error.to_string())?;
         let file: ProjectFile = serde_json::from_slice(&json)
             .map_err(|error| format!("ce n'est pas un projet valide ({error})"))?;
+        Self::from_file(file, path.parent().unwrap_or(Path::new("")))
+    }
+
+    fn from_file(file: ProjectFile, folder: &Path) -> Result<Self, String> {
         if file.version > FILE_VERSION {
             return Err("projet créé par une version plus récente de Rustudio".to_owned());
         }
-        let folder = path.parent().unwrap_or(Path::new(""));
         let mut project = file.project;
         project.normalize(folder);
         Ok(project)

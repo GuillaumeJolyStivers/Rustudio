@@ -30,6 +30,18 @@ impl Document {
         })
     }
 
+    /// Projet retrouvé après un arrêt brutal, donc différent de son fichier.
+    pub fn recover(path: Option<PathBuf>, project: Project) -> Self {
+        let saved = path.as_deref().and_then(|path| Project::load(path).ok());
+        Self {
+            path,
+            saved: saved.unwrap_or_default(),
+            committed: project.clone(),
+            project,
+            ..Default::default()
+        }
+    }
+
     pub fn save(&mut self, path: PathBuf) -> Result<(), String> {
         self.project.save(&path)?;
         self.saved = self.project.clone();
