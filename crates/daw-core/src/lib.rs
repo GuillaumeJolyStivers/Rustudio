@@ -4,18 +4,24 @@
 //! - [`EngineHandle`], côté contrôle (UI) : envoie des commandes, lit les vumètres ;
 //! - [`AudioProcessor`], côté audio : déplacé dans le callback, il n'alloue jamais,
 //!   ne prend aucun verrou et ne libère aucune mémoire.
+//!
+//! Un clip peut rester sur le disque ([`SampleSource`]) : un thread à part charge
+//! d'avance ce que la lecture va demander.
 
 mod clip;
+mod disk;
 pub mod dsp;
 mod engine;
 mod meter;
 mod metronome;
 mod offline;
 mod playlist;
+mod streaming;
 mod track;
 mod transport;
 
 pub use clip::AudioClip;
+pub use disk::SampleSource;
 pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_TRACKS, MIN_LOOP_FRAMES,
     TransportSnapshot, create_engine,

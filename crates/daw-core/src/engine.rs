@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -9,6 +10,7 @@ use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::playlist::Playlist;
+use crate::streaming::Streamer;
 use crate::track::{GAIN_SMOOTHING_SECONDS, Track};
 use crate::transport::{DEFAULT_TEMPO, LoopSeam, Transport};
 
@@ -25,6 +27,9 @@ const GARBAGE_CAPACITY: usize = 64;
 const METER_CAPACITY: usize = 64;
 const METER_RATE_HZ: usize = 120;
 const FADE_SECONDS: f32 = 0.005;
+/// Avance exigée du disque avant un départ, en fraction de seconde : sans elle, la
+/// lecture pourrait démarrer puis s'interrompre aussitôt.
+const HEAD_START_DIVISOR: usize = 4;
 
 /// Ordres discrets, transmis dans l'ordre par la file SPSC.
 #[derive(Debug)]
@@ -74,15 +79,16 @@ impl Command {
 ///
 /// `Relaxed` suffit : chaque atomique est indépendant et ne protège aucune autre
 /// donnée. Les objets partagés passent par les files, qui synchronisent.
-struct Shared {
+pub(crate) struct Shared {
     // UI -> audio
     master_gain: AtomicU32,
     metronome: AtomicBool,
     // audio -> UI
-    playing: AtomicBool,
-    playhead: AtomicU64,
+    pub(crate) playing: AtomicBool,
+    pub(crate) playhead: AtomicU64,
     end: AtomicU64,
     tempo: AtomicU32,
+    disk_waits: AtomicU32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,10 +113,19 @@ impl fmt::Display for CommandQueueFull {
 impl std::error::Error for CommandQueueFull {}
 
 pub fn create_engine(sample_rate: u32) -> (EngineHandle, AudioProcessor) {
-    build(sample_rate, (sample_rate as f32 * FADE_SECONDS) as usize)
+    let fade_frames = (sample_rate as f32 * FADE_SECONDS) as usize;
+    build(
+        sample_rate,
+        fade_frames,
+        sample_rate as usize / HEAD_START_DIVISOR,
+    )
 }
 
-pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, AudioProcessor) {
+pub(crate) fn build(
+    sample_rate: u32,
+    fade_frames: usize,
+    head_start: usize,
+) -> (EngineHandle, AudioProcessor) {
     let (command_tx, command_rx) = RingBuffer::new(COMMAND_CAPACITY);
     let (garbage_tx, garbage_rx) = RingBuffer::new(GARBAGE_CAPACITY);
     let (meter_tx, meter_rx) = RingBuffer::new(METER_CAPACITY);
@@ -121,6 +136,7 @@ pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, Audi
         playhead: AtomicU64::new(0),
         end: AtomicU64::new(0),
         tempo: AtomicU32::new(DEFAULT_TEMPO.to_bits()),
+        disk_waits: AtomicU32::new(0),
     });
     let rate = sample_rate as f32;
 
@@ -130,6 +146,7 @@ pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, Audi
         garbage: garbage_rx,
         meters: meter_rx,
         shared: Arc::clone(&shared),
+        streamer: Streamer::new(),
     };
     let processor = AudioProcessor {
         commands: command_rx,
@@ -138,6 +155,8 @@ pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, Audi
         transport: Transport::new(fade_frames),
         tracks: std::array::from_fn(|_| Track::new(rate)),
         content_end: 0,
+        head_start,
+        lacking: false,
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
@@ -152,6 +171,7 @@ pub struct EngineHandle {
     garbage: Consumer<Arc<Playlist>>,
     meters: Consumer<MeterFrame>,
     shared: Arc<Shared>,
+    streamer: Streamer,
 }
 
 impl EngineHandle {
@@ -161,6 +181,8 @@ impl EngineHandle {
 
     pub fn send(&mut self, command: Command) -> Result<(), CommandQueueFull> {
         self.collect_garbage();
+        self.streamer
+            .observe(&command, &self.shared, self.sample_rate);
         self.commands.push(command).map_err(|_| CommandQueueFull)
     }
 
@@ -185,6 +207,16 @@ impl EngineHandle {
             end: self.shared.end.load(Ordering::Relaxed),
             tempo: f32::from_bits(self.shared.tempo.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Nombre de fois où le disque n'a pas suivi la lecture.
+    pub fn disk_waits(&self) -> u32 {
+        self.shared.disk_waits.load(Ordering::Relaxed)
+    }
+
+    /// Dernière erreur de lecture d'un clip sur disque, remplacé par du silence.
+    pub fn take_disk_error(&self) -> Option<String> {
+        self.streamer.take_error()
     }
 
     /// Vide la file des vumètres et renvoie la crête maximale reçue.
@@ -213,6 +245,10 @@ pub struct AudioProcessor {
     transport: Transport,
     tracks: [Track; MAX_TRACKS],
     content_end: u64,
+    /// Échantillons à avoir en mémoire pour démarrer.
+    head_start: usize,
+    /// Des données manquaient au dernier bloc.
+    lacking: bool,
     master_gain: Smoother,
     metronome: Metronome,
     meter: MeterTap,
@@ -223,10 +259,20 @@ impl AudioProcessor {
         self.content_end
     }
 
-    /// Position atteinte à la fin du dernier bloc rendu, si la lecture tourne.
+    /// Charge ce que les `frames` prochains échantillons demandent. Bloquant : pour
+    /// le rendu hors ligne seulement.
+    pub(crate) fn load(&self, frames: usize) -> io::Result<()> {
+        for range in self.transport.needed(frames + INTERNAL_BLOCK) {
+            for playlist in self.tracks.iter().filter_map(Track::playlist) {
+                playlist.load(&range)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Position atteinte à la fin du dernier bloc rendu, si la lecture avance.
     pub fn playing_position(&self) -> Option<u64> {
-        self.transport
-            .is_playing()
+        (self.transport.is_playing() && !self.transport.is_starved())
             .then(|| self.transport.playhead())
     }
 
@@ -248,8 +294,29 @@ impl AudioProcessor {
         self.publish_transport();
     }
 
+    /// Suspend la lecture si le disque n'a pas encore livré la suite.
+    fn check_disk(&mut self) {
+        let silent = self.transport.is_silent();
+        let ahead = INTERNAL_BLOCK + if silent { self.head_start } else { 0 };
+        let lacking = self.transport.is_playing()
+            && self.transport.needed(ahead).iter().any(|range| {
+                self.tracks
+                    .iter()
+                    .filter_map(Track::playlist)
+                    .any(|playlist| !playlist.is_ready(range))
+            });
+        if lacking && !self.lacking && !silent {
+            self.shared.disk_waits.fetch_add(1, Ordering::Relaxed);
+        }
+        self.lacking = lacking;
+        // Une prise en cours ne s'arrête pas : le passage manquant est muet.
+        self.transport
+            .set_starved(lacking && (silent || !self.transport.is_recording()));
+    }
+
     fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.run_commands();
+        self.check_disk();
         self.master_gain.set_target(f32::from_bits(
             self.shared.master_gain.load(Ordering::Relaxed),
         ));

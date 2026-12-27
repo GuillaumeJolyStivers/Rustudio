@@ -94,6 +94,10 @@ impl Track {
         self.right_gain.snap();
     }
 
+    pub fn playlist(&self) -> Option<&Playlist> {
+        self.playlist.as_deref()
+    }
+
     /// Première position après le contenu, 0 si la piste est vide.
     pub fn end(&self) -> u64 {
         self.playlist.as_ref().map_or(0, |playlist| playlist.end())

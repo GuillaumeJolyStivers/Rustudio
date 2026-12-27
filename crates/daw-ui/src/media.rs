@@ -1,32 +1,56 @@
 //! Fichiers audio décodés, partagés par tous les clips qui les utilisent.
 
 use std::collections::HashMap;
+use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use daw_core::AudioClip;
 use daw_io::load_clip;
 use eframe::egui::Context;
 
-use crate::waveform::Waveform;
+use crate::detail::{Detail, Window};
+use crate::waveform::{BASE_BIN, Extent, Waveform, WaveformBuilder};
 
-/// Décodages simultanés : au-delà, la mémoire et le disque saturent.
+/// Décodages simultanés : au-delà, le disque sature.
 const MAX_WORKERS: usize = 4;
 
-/// Clip décodé au taux du moteur, avec sa forme d'onde.
+/// Clip au taux du moteur, avec sa forme d'onde.
 pub struct LoadedAudio {
     pub clip: Arc<AudioClip>,
-    pub waveform: Waveform,
+    waveform: Waveform,
+    detail: Detail,
     pub sample_rate: u32,
 }
 
 impl LoadedAudio {
-    pub fn new(clip: AudioClip, sample_rate: u32) -> Self {
+    fn new(clip: AudioClip, waveform: Waveform, sample_rate: u32) -> Self {
         Self {
-            waveform: Waveform::new(&clip),
             clip: Arc::new(clip),
+            waveform,
+            detail: Detail::default(),
             sample_rate,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn in_memory(clip: AudioClip, sample_rate: u32) -> Self {
+        let mut waveform = WaveformBuilder::new();
+        let (left, right) = clip.samples().unwrap();
+        waveform.push(left, right);
+        Self::new(clip, waveform.finish(), sample_rate)
+    }
+
+    /// Prépare le dessin de `frames` à raison de `step` échantillons par colonne.
+    pub fn view(&self, frames: Range<usize>, step: f64, ctx: &Context) -> WaveformView<'_> {
+        let close = step < BASE_BIN as f64 && self.clip.samples().is_none();
+        WaveformView {
+            audio: self,
+            window: close
+                .then(|| self.detail.window(&self.clip, frames, ctx))
+                .flatten(),
         }
     }
 
@@ -35,9 +59,44 @@ impl LoadedAudio {
     }
 }
 
+/// Forme d'onde au meilleur niveau de détail disponible.
+pub struct WaveformView<'a> {
+    audio: &'a LoadedAudio,
+    window: Option<Arc<Window>>,
+}
+
+impl WaveformView<'_> {
+    /// Extrêmes sur `frames`, `None` hors du clip.
+    pub fn extent(&self, frames: Range<usize>) -> Option<Extent> {
+        if frames.len() < BASE_BIN {
+            if let Some((left, right)) = self.audio.clip.samples() {
+                let range = frames.start..frames.end.min(left.len());
+                return (!range.is_empty())
+                    .then(|| Extent::of_samples(&left[range.clone()], &right[range]));
+            }
+            if let Some(extent) = self.window.as_ref().and_then(|w| w.extent(frames.clone())) {
+                return Some(extent);
+            }
+        }
+        self.audio.waveform.extent(frames)
+    }
+}
+
+/// Décodage en cours. Le détruire l'abandonne.
+struct Loading {
+    result: Receiver<Result<LoadedAudio, String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Loading {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
 enum Source {
     Queued,
-    Loading(Receiver<Result<LoadedAudio, String>>),
+    Loading(Loading),
     Ready(LoadedAudio),
     Failed,
 }
@@ -100,10 +159,10 @@ impl Media {
         let mut errors = Vec::new();
         let mut workers = 0;
         for (path, source) in &mut self.sources {
-            let Source::Loading(receiver) = source else {
+            let Source::Loading(loading) = source else {
                 continue;
             };
-            let result = match receiver.try_recv() {
+            let result = match loading.result.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => {
                     workers += 1;
@@ -138,22 +197,29 @@ impl Media {
 }
 
 /// Décode et calcule la forme d'onde sur un thread de travail.
-fn spawn_decoder(
-    path: &Path,
-    sample_rate: u32,
-    ctx: &Context,
-) -> Receiver<Result<LoadedAudio, String>> {
-    let (sender, receiver) = channel();
+fn spawn_decoder(path: &Path, sample_rate: u32, ctx: &Context) -> Loading {
+    let (sender, result) = channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
     let (path, ctx) = (path.to_owned(), ctx.clone());
     std::thread::spawn(move || {
-        let loaded = load_clip(&path, sample_rate)
-            .map(|clip| LoadedAudio::new(clip, sample_rate))
+        let mut waveform = WaveformBuilder::new();
+        let loaded = load_clip(&path, sample_rate, &mut |left, right| {
+            waveform.push(left, right);
+            if stop.load(Ordering::Relaxed) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        let loaded = loaded
+            .map(|clip| LoadedAudio::new(clip, waveform.finish(), sample_rate))
             .map_err(|error| error.to_string());
         // Le récepteur a disparu si le projet a été fermé entre-temps.
         let _ = sender.send(loaded);
         ctx.request_repaint();
     });
-    receiver
+    Loading { result, cancelled }
 }
 
 pub fn file_name(path: &Path) -> String {

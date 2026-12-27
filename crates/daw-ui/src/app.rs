@@ -929,6 +929,14 @@ impl App {
                     info.format,
                     session.output.xruns()
                 ));
+                let waits = session.engine.disk_waits();
+                if waits > 0 {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Attentes du disque : {waits}"),
+                    )
+                    .on_hover_text("Le disque n'a pas suivi : la lecture a attendu, ou une prise a continué sans ce son.");
+                }
                 if let Some(fault) = session.output.fault() {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Audio : {fault}."));
                     restart = ui.button("Relancer l'audio").clicked();
@@ -1044,11 +1052,16 @@ impl App {
             meter.update(input.take_peak(), now);
         }
         let transport = session.engine.transport();
-        Status {
+        let disk_error = session.engine.take_disk_error();
+        let status = Status {
             playing: transport.playing,
             has_content: transport.end > 0,
             playhead: transport.playhead as f64 / f64::from(session.engine.sample_rate()),
+        };
+        if let Some(error) = disk_error {
+            self.fail(format!("Lecture d'un fichier interrompue : {error}."));
         }
+        status
     }
 
     /// Raccourcis clavier, relevés avant les widgets : sinon Espace activerait

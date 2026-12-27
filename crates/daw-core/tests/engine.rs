@@ -332,7 +332,7 @@ fn offline_render_is_exact_and_complete() {
     render_offline(SAMPLE_RATE, setup, 2.0, |left, right| {
         assert_eq!(left, right);
         output.extend_from_slice(left);
-        Ok::<(), ()>(())
+        Ok::<(), std::io::Error>(())
     })
     .unwrap();
     // Ni fondu de départ, ni lissage : les gains 0,5 et 2 se compensent.

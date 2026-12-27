@@ -191,7 +191,7 @@ mod tests {
         assert!(changes(&mut sync, &project, &media, true).is_empty());
 
         // L'audio arrive après coup.
-        let audio = LoadedAudio::new(AudioClip::mono(vec![0.5; 48_000]), 48_000);
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 48_000]), 48_000);
         media.insert(Path::new("clip.wav"), audio);
         assert!(matches!(
             changes(&mut sync, &project, &media, true)[..],
@@ -244,14 +244,14 @@ mod tests {
         let ramp = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
         media.insert(
             Path::new("clip.wav"),
-            LoadedAudio::new(AudioClip::mono(ramp), 48_000),
+            LoadedAudio::in_memory(AudioClip::mono(ramp), 48_000),
         );
         let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
         let render = |project: &Project| {
             let mut output = Vec::new();
             render_offline(48_000, full_setup(project, &media), 1.0, |left, _| {
                 output.extend_from_slice(left);
-                Ok::<(), ()>(())
+                Ok::<(), std::io::Error>(())
             })
             .unwrap();
             output

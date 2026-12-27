@@ -35,6 +35,29 @@ pub(crate) struct LoopSeam {
     pub target: u64,
 }
 
+/// Ce que la lecture parcourra dans les `frames` prochains échantillons, avec le
+/// délai avant chaque partie. La seconde, vide sans boucle proche, est le début de
+/// la boucle et ce qui le précède, entendu pendant le raccord.
+pub(crate) fn upcoming(
+    playhead: u64,
+    loop_range: Option<&Range<u64>>,
+    frames: u64,
+    seam: u64,
+) -> [(Range<u64>, u64); 2] {
+    let reach = playhead.saturating_add(frames);
+    let Some(range) = loop_range.filter(|range| playhead < range.end) else {
+        return [(playhead..reach, 0), (0..0, 0)];
+    };
+    let first = playhead..reach.min(range.end);
+    if reach <= range.end.saturating_sub(seam) {
+        return [(first, 0), (0..0, 0)];
+    }
+    let wrapped = reach.saturating_sub(range.end);
+    let second = range.start.saturating_sub(seam)..(range.start + wrapped).min(range.end);
+    let delay = (range.end - playhead).saturating_sub(seam);
+    [(first, 0), (second, delay)]
+}
+
 /// État du transport, possédé par le thread audio.
 ///
 /// Un fondu court accompagne chaque départ, arrêt et saut pour éviter les clics.
@@ -43,6 +66,8 @@ pub(crate) struct LoopSeam {
 pub(crate) struct Transport {
     playing: bool,
     ducked: bool,
+    /// Les données à venir ne sont pas encore arrivées du disque.
+    starved: bool,
     playhead: u64,
     tempo: f32,
     loop_range: Option<Range<u64>>,
@@ -57,6 +82,7 @@ impl Transport {
         Self {
             playing: false,
             ducked: false,
+            starved: false,
             playhead: 0,
             tempo: DEFAULT_TEMPO,
             loop_range: None,
@@ -152,12 +178,29 @@ impl Transport {
         self.ducked = ducked;
     }
 
+    /// S'éteint en fondu puis attend sur place, sans quitter l'état « lecture ».
+    pub fn set_starved(&mut self, starved: bool) {
+        self.starved = starved;
+    }
+
+    pub fn is_starved(&self) -> bool {
+        self.starved
+    }
+
+    /// Ce que le prochain bloc de `frames`, fondu d'arrêt compris, pourra lire.
+    pub fn needed(&self, frames: usize) -> [Range<u64>; 2] {
+        let loop_range = self.upcoming_loop();
+        let seam = loop_range.map_or(0, |range| self.seam_length(range));
+        let frames = (frames + self.fade_length) as u64;
+        upcoming(self.playhead, loop_range, frames, seam).map(|(range, _)| range)
+    }
+
     pub fn is_silent(&self) -> bool {
         self.fade_position == 0
     }
 
     fn is_fading_in(&self) -> bool {
-        self.playing && !self.ducked
+        self.playing && !self.ducked && !self.starved
     }
 
     /// Nombre d'échantillons audibles dans un bloc de `frames` : le bloc entier
@@ -204,6 +247,17 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upcoming_follows_the_loop() {
+        let ranges = |playhead, frames| upcoming(playhead, Some(&(100..500)), frames, 10);
+        assert_eq!(upcoming(5, None, 50, 10), [(5..55, 0), (0..0, 0)]);
+        assert_eq!(ranges(200, 290), [(200..490, 0), (0..0, 0)]);
+        assert_eq!(ranges(200, 295), [(200..495, 0), (90..100, 290)]);
+        assert_eq!(ranges(450, 100), [(450..500, 0), (90..150, 40)]);
+        assert_eq!(ranges(450, 9_000), [(450..500, 0), (90..500, 40)]);
+        assert_eq!(ranges(600, 50), [(600..650, 0), (0..0, 0)]);
+    }
 
     #[test]
     fn musical_position_counts_from_one() {

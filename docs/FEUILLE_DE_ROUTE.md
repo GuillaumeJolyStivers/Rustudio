@@ -13,12 +13,12 @@
 | 7. Confort d'édition | Sélection multiple (Ctrl+clic, rectangle), copier-coller, renommage des pistes, fondus réglables à puissance constante |
 | 8. Boucle et métronome | Région de boucle exacte à l'échantillon près, raccord sans clic, métronome calé sur le tempo |
 | 9. Enregistrement | Micro par défaut, armement de piste, WAV 24 bits à côté du projet, latence mesurée puis compensée. Reste à valider : une vraie prise d'une heure |
+| 10. Longs fichiers | Au-delà de 30 s, lecture depuis le disque : WAV au taux du moteur lu sur place, autres formats décodés dans un fichier temporaire supprimé par le système |
 
 ## À venir
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 10. Longs fichiers | Lecture depuis le disque au lieu de tout garder en mémoire | Dix fichiers d'une heure s'ouvrent sans saturer la mémoire |
 | 11. Effets et bus | Égaliseur, compresseur, départs, groupes, compensation de latence | Volontairement reporté : hors du périmètre demandé pour l'instant |
 | 12. MIDI et plugins | Pistes MIDI, puis hébergement CLAP | Un instrument CLAP joue une piste MIDI |
 
@@ -29,4 +29,7 @@
 - L'interface modifie seulement `Project`. L'historique (`document.rs`) et le moteur
   (`sync.rs`) suivent en comparant les états : une nouvelle fonction d'édition n'a
   donc ni commande moteur ni code d'annulation à écrire.
+- Un clip sur disque n'est jamais attendu par le callback : si une page manque, la
+  lecture s'éteint en fondu et reprend sur place. Pendant une prise, elle continue et
+  le passage est muet.
 - L'export et la lecture partagent le même moteur.

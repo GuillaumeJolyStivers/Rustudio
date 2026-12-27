@@ -1,7 +1,12 @@
 use std::f32::consts::FRAC_PI_2;
+use std::io;
+use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::clip::AudioClip;
+use crate::disk::{DiskClip, Fetch};
+use crate::engine::INTERNAL_BLOCK;
 
 /// Fondu appliqué aux bords créés par une coupe ou un rognage.
 const EDGE_FADE_FRAMES: usize = 128;
@@ -44,7 +49,7 @@ impl Region {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PlacedRegion {
     region: Region,
     /// Fondu très court contre les clics, à défaut de fondu choisi.
@@ -105,6 +110,82 @@ impl Playlist {
         }])
     }
 
+    pub(crate) fn reads_disk(&self) -> bool {
+        self.regions
+            .iter()
+            .any(|placed| placed.region.clip.as_disk().is_some())
+    }
+
+    /// Clips sur disque recouvrant `range`, et la partie qui en sera lue.
+    fn disk_parts(
+        &self,
+        range: &Range<u64>,
+    ) -> impl Iterator<Item = (&Region, &DiskClip, Range<usize>)> {
+        let range = range.clone();
+        self.regions.iter().filter_map(move |placed| {
+            let region = &placed.region;
+            let clip = region.clip.as_disk()?;
+            let from = range.start.max(region.start);
+            let to = range.end.min(region.end());
+            let frame = |position: u64| region.offset + (position - region.start) as usize;
+            (from < to).then(|| (region, clip, frame(from)..frame(to)))
+        })
+    }
+
+    /// Vrai si tout ce que `range` demande est en mémoire. Temps réel.
+    pub(crate) fn is_ready(&self, range: &Range<u64>) -> bool {
+        self.disk_parts(range)
+            .all(|(_, clip, frames)| clip.is_ready(frames))
+    }
+
+    /// Énumère les pages utiles à `range`, avec leur distance depuis son début.
+    pub(crate) fn disk_pages<'a>(
+        &'a self,
+        range: &Range<u64>,
+        mut visit: impl FnMut(&'a DiskClip, usize, u64),
+    ) {
+        for (region, clip, frames) in self.disk_parts(range) {
+            for page in DiskClip::pages(frames) {
+                let first = DiskClip::page_start(page).saturating_sub(region.offset);
+                let position = region.start + first as u64;
+                visit(clip, page, position.saturating_sub(range.start));
+            }
+        }
+    }
+
+    /// Charge tout ce que `range` demande. Bloquant.
+    pub(crate) fn load(&self, range: &Range<u64>) -> io::Result<()> {
+        let now = Instant::now();
+        for (_, clip, frames) in self.disk_parts(range) {
+            for page in DiskClip::pages(frames) {
+                if clip.fetch(page, now, Duration::ZERO)? == Fetch::Full {
+                    return Err(io::Error::other("trop de clips superposés"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copie dont les clips sur disque ont leurs propres pages.
+    pub(crate) fn detached(&self) -> Self {
+        let mut copies: Vec<(*const AudioClip, Arc<AudioClip>)> = Vec::new();
+        let mut regions = self.regions.clone();
+        for placed in &mut regions {
+            let clip = &mut placed.region.clip;
+            let original = Arc::as_ptr(clip);
+            if let Some((_, copy)) = copies.iter().find(|(from, _)| *from == original) {
+                *clip = Arc::clone(copy);
+            } else if let Some(copy) = clip.detached() {
+                *clip = Arc::new(copy);
+                copies.push((original, Arc::clone(clip)));
+            }
+        }
+        Self {
+            regions,
+            end: self.end,
+        }
+    }
+
     /// Première position après la dernière région.
     pub fn end(&self) -> u64 {
         self.end
@@ -127,19 +208,27 @@ impl Playlist {
             let first = (from - region.start) as usize;
             let count = (to - from) as usize;
             let target = (from - position) as usize;
+            let left = &mut left[target..target + count];
+            let right = &mut right[target..target + count];
             let source = region.offset + first;
-            let output = left[target..target + count]
-                .iter_mut()
-                .zip(&mut right[target..target + count]);
-            let input = region.clip.left()[source..source + count]
-                .iter()
-                .zip(&region.clip.right()[source..source + count]);
-            for (index, ((out_left, out_right), (in_left, in_right))) in
-                output.zip(input).enumerate()
-            {
-                let gain = placed.edge_gain(first + index);
-                *out_left += in_left * gain;
-                *out_right += in_right * gain;
+            if let Some((in_left, in_right)) = region.clip.samples() {
+                let input = (
+                    &in_left[source..source + count],
+                    &in_right[source..source + count],
+                );
+                placed.mix(first, input, left, right);
+            } else if let Some(clip) = region.clip.as_disk() {
+                let blocks = left
+                    .chunks_mut(INTERNAL_BLOCK)
+                    .zip(right.chunks_mut(INTERNAL_BLOCK));
+                for (index, (left, right)) in blocks.enumerate() {
+                    let done = index * INTERNAL_BLOCK;
+                    let (mut in_left, mut in_right) =
+                        ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+                    let input = (&mut in_left[..left.len()], &mut in_right[..left.len()]);
+                    clip.read(source + done, input.0, input.1);
+                    placed.mix(first + done, (input.0, input.1), left, right);
+                }
             }
         }
         found
@@ -147,6 +236,18 @@ impl Playlist {
 }
 
 impl PlacedRegion {
+    /// Ajoute `input`, qui commence à l'échantillon `first` de la région.
+    fn mix(&self, first: usize, input: (&[f32], &[f32]), left: &mut [f32], right: &mut [f32]) {
+        let output = left.iter_mut().zip(right);
+        for (index, ((out_left, out_right), (in_left, in_right))) in
+            output.zip(input.0.iter().zip(input.1)).enumerate()
+        {
+            let gain = self.edge_gain(first + index);
+            *out_left += in_left * gain;
+            *out_right += in_right * gain;
+        }
+    }
+
     #[inline]
     fn edge_gain(&self, frame: usize) -> f32 {
         let edge = |distance: usize, fade: usize, soft: bool| {

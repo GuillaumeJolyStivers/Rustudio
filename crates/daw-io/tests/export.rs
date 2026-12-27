@@ -1,3 +1,4 @@
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,11 +35,11 @@ fn exported_file_reads_back_identically() {
     let path = dir.0.join("mix.wav");
     let peak = export_wav(&path, 48_000, setup(0.5), 1.0).unwrap();
     assert_eq!(peak, 0.5);
-    let clip = load_clip(&path, 48_000).unwrap();
+    let clip = load_clip(&path, 48_000, &mut |_, _| ControlFlow::Continue(())).unwrap();
     assert_eq!(clip.frames(), 4_000);
-    assert_eq!(clip.left()[999], 0.0);
-    assert!((clip.left()[1_000] - 0.5).abs() < 1.0e-6);
-    assert!((clip.right()[3_999] + 0.25).abs() < 1.0e-6);
+    assert_eq!(clip.samples().unwrap().0[999], 0.0);
+    assert!((clip.samples().unwrap().0[1_000] - 0.5).abs() < 1.0e-6);
+    assert!((clip.samples().unwrap().1[3_999] + 0.25).abs() < 1.0e-6);
 }
 
 #[test]
@@ -46,8 +47,8 @@ fn clipping_is_reported_and_limited() {
     let dir = TempDir::new("sature");
     let path = dir.0.join("mix.wav");
     assert_eq!(export_wav(&path, 48_000, setup(0.9), 2.0).unwrap(), 1.8);
-    let clip = load_clip(&path, 48_000).unwrap();
-    assert!((clip.left()[2_000] - 1.0).abs() < 1.0e-6);
+    let clip = load_clip(&path, 48_000, &mut |_, _| ControlFlow::Continue(())).unwrap();
+    assert!((clip.samples().unwrap().0[2_000] - 1.0).abs() < 1.0e-6);
 }
 
 #[test]

@@ -26,7 +26,8 @@ const BEATS_PER_BAR: f64 = 4.0;
 const MIN_BEAT_SPACING: f64 = 14.0;
 const MIN_LABEL_SPACING: f64 = 56.0;
 
-const MIN_SCALE: f64 = 1.0;
+/// Un projet de dix heures tient dans la fenêtre.
+const MIN_SCALE: f64 = 0.02;
 const MAX_SCALE: f64 = 20_000.0;
 const MIN_FIT_SECONDS: f64 = 8.0;
 
@@ -866,12 +867,14 @@ impl Timeline {
         let frame_at = |x: f32| ((time_at(x) + clip.offset) * rate) as usize;
         let y = |sample: f32| body.center().y - sample.clamp(-1.0, 1.0) * body.height() / 2.0;
 
+        let shown = frame_at(visible.left().floor())..frame_at(visible.right().ceil() + 1.0) + 1;
+        let view = audio.view(shown, rate / self.scale, painter.ctx());
         let mut mesh = Mesh::default();
         for column in visible.left().floor() as i32..visible.right().ceil() as i32 {
             let x = column as f32;
             let from = frame_at(x);
             let to = frame_at(x + 1.0).max(from + 1);
-            if let Some(extent) = audio.waveform.extent(&audio.clip, from..to) {
+            if let Some(extent) = view.extent(from..to) {
                 let gain = clip.fade_gain(time_at(x + 0.5));
                 let (top, bottom) = (y(extent.max * gain), y(extent.min * gain));
                 let bar = Rect::from_x_y_ranges(x..=x + 1.0, top..=bottom.max(top + 1.0));
@@ -985,7 +988,7 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let mut media = Media::default();
-            let audio = LoadedAudio::new(AudioClip::mono(vec![0.5; 96_000]), 48_000);
+            let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 96_000]), 48_000);
             media.insert(Path::new("clip.wav"), audio);
             let mut harness = Self {
                 ctx: Context::default(),
