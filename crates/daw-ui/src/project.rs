@@ -2,6 +2,7 @@
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use daw_core::{DEFAULT_TEMPO, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, dsp, fade_curve};
@@ -14,6 +15,8 @@ pub const GAIN_FLOOR_DB: f32 = -60.0;
 pub const GAIN_CEILING_DB: f32 = 6.0;
 /// Durée minimale d'un clip après rognage ou découpe.
 pub const MIN_CLIP_SECONDS: f64 = 0.01;
+/// Durée minimale d'une boucle, au-dessus de ce qu'exige le moteur.
+pub const MIN_LOOP_SECONDS: f64 = 0.05;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
 const MAX_START_SECONDS: f64 = 86_400.0;
 
@@ -97,9 +100,42 @@ pub struct Track {
     pub clips: Vec<Clip>,
 }
 
+/// Région répétée. Garde sa place quand elle est désactivée.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct LoopRange {
+    pub enabled: bool,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl LoopRange {
+    /// Active une boucle entre deux instants, dans un ordre quelconque. Rien si
+    /// elle serait trop courte.
+    pub fn between(a: f64, b: f64) -> Option<Self> {
+        let range = Self {
+            enabled: true,
+            start: a.min(b).max(0.0),
+            end: a.max(b),
+        };
+        range.is_set().then_some(range)
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.end - self.start >= MIN_LOOP_SECONDS
+    }
+
+    /// En échantillons, si elle est active.
+    pub fn frames(&self, sample_rate: u32) -> Option<Range<u64>> {
+        let frame = |seconds: f64| (seconds * f64::from(sample_rate)).round() as u64;
+        (self.enabled && self.is_set()).then(|| frame(self.start)..frame(self.end))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub tempo: f32,
+    #[serde(default)]
+    pub loop_range: LoopRange,
     pub master_db: f32,
     pub tracks: Vec<Track>,
 }
@@ -108,6 +144,7 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             tempo: DEFAULT_TEMPO,
+            loop_range: LoopRange::default(),
             master_db: 0.0,
             tracks: Vec::new(),
         }
@@ -146,6 +183,33 @@ impl Project {
 
     pub fn end(&self) -> f64 {
         self.clips().map(Clip::end).fold(0.0, f64::max)
+    }
+
+    /// Boucle sur les clips choisis. Rien si la sélection est vide.
+    pub fn loop_selection(&mut self, selection: &Selection) {
+        let clips = || self.clips().filter(|clip| selection.contains(&clip.id));
+        let start = clips().map(|clip| clip.start).fold(f64::INFINITY, f64::min);
+        let end = clips().map(Clip::end).fold(0.0, f64::max);
+        if let Some(range) = LoopRange::between(start, end).filter(|_| start.is_finite()) {
+            self.loop_range = range;
+        }
+    }
+
+    /// Active ou coupe la boucle ; sans région définie, prend la sélection, sinon
+    /// les quatre premières mesures.
+    pub fn toggle_loop(&mut self, selection: &Selection) {
+        if self.loop_range.is_set() {
+            self.loop_range.enabled = !self.loop_range.enabled;
+            return;
+        }
+        self.loop_selection(selection);
+        if !self.loop_range.is_set() {
+            self.loop_range = LoopRange {
+                enabled: true,
+                start: 0.0,
+                end: 16.0 * 60.0 / f64::from(self.tempo),
+            };
+        }
     }
 
     pub fn next_id(&self) -> u64 {
@@ -328,6 +392,12 @@ impl Project {
         self.tempo = self.tempo.clamp(MIN_TEMPO, MAX_TEMPO);
         self.master_db = self.master_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
         self.tracks.truncate(MAX_TRACKS);
+        let range = &mut self.loop_range;
+        range.start = range.start.clamp(0.0, MAX_START_SECONDS);
+        range.end = range.end.clamp(0.0, MAX_START_SECONDS);
+        if !range.is_set() {
+            *range = LoopRange::default();
+        }
         let mut id = 0;
         for track in &mut self.tracks {
             track.gain_db = track.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
@@ -449,12 +519,30 @@ pub mod tests {
     }
 
     #[test]
+    fn toggling_the_loop_finds_a_region() {
+        let mut project = project(vec![vec![clip(1, 1.0, 2.0), clip(2, 5.0, 1.0)]]);
+        project.toggle_loop(&Selection::new());
+        // Quatre mesures à 120 BPM.
+        assert_eq!(project.loop_range.frames(1_000), Some(0..8_000));
+        project.toggle_loop(&Selection::new());
+        assert_eq!(project.loop_range.frames(1_000), None);
+        assert!(project.loop_range.is_set(), "la région est gardée");
+
+        project.loop_selection(&Selection::new());
+        assert!(!project.loop_range.enabled);
+        project.loop_selection(&Selection::from([1, 2]));
+        assert_eq!(project.loop_range.frames(1_000), Some(1_000..6_000));
+        assert_eq!(LoopRange::between(2.0, 2.01), None);
+    }
+
+    #[test]
     fn projects_without_fades_still_open() {
         let json = r#"{"version":1,"project":{"tempo":120,"master_db":0,"tracks":[{"name":"A",
             "gain_db":0,"pan":0,"muted":false,"soloed":false,
             "clips":[{"source":"a.wav","start":0,"offset":0,"length":2}]}]}}"#;
         let file: ProjectFile = serde_json::from_str(json).unwrap();
         assert_eq!(file.project.clips().next().unwrap().fade_in, 0.0);
+        assert!(!file.project.loop_range.is_set());
     }
 
     #[test]
@@ -488,10 +576,13 @@ pub mod tests {
     fn hand_edited_files_are_made_safe() {
         let mut broken = project(vec![vec![clip(1, -5.0, -1.0), clip(1, 0.0, 1.0)]; 40]);
         broken.tempo = 0.0;
+        broken.loop_range.enabled = true;
+        broken.loop_range.start = -3.0;
         broken.tracks[0].gain_db = 500.0;
         broken.normalize(Path::new("dossier"));
         assert_eq!(broken.tracks.len(), MAX_TRACKS);
         assert_eq!(broken.tempo, MIN_TEMPO);
+        assert_eq!(broken.loop_range, LoopRange::default());
         assert_eq!(broken.tracks[0].gain_db, GAIN_CEILING_DB);
         let first = &broken.tracks[0].clips[0];
         assert_eq!((first.start, first.length), (0.0, MIN_CLIP_SECONDS));

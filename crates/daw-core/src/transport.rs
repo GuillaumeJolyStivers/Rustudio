@@ -1,8 +1,10 @@
+use std::ops::Range;
+
 pub const DEFAULT_TEMPO: f32 = 120.0;
 pub const MIN_TEMPO: f32 = 20.0;
 pub const MAX_TEMPO: f32 = 400.0;
 
-const BEATS_PER_BAR: u64 = 4;
+pub(crate) const BEATS_PER_BAR: u64 = 4;
 
 /// Position musicale en 4/4, numérotée à partir de 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,18 @@ impl MusicalPosition {
     }
 }
 
+/// Raccord d'une boucle : pendant les derniers échantillons avant la fin, ce qui
+/// précède le début de la boucle entre en fondu à la place de la fin. Le premier
+/// temps garde ainsi son attaque et la durée de la boucle est exacte.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LoopSeam {
+    /// Échantillons déjà écoulés dans le raccord.
+    pub elapsed: usize,
+    pub length: usize,
+    /// Début de la boucle, qui suit exactement la fin du raccord.
+    pub target: u64,
+}
+
 /// État du transport, possédé par le thread audio.
 ///
 /// Un fondu court accompagne chaque départ, arrêt et saut pour éviter les clics.
@@ -31,6 +45,7 @@ pub(crate) struct Transport {
     ducked: bool,
     playhead: u64,
     tempo: f32,
+    loop_range: Option<Range<u64>>,
     fade_position: usize,
     fade_length: usize,
 }
@@ -42,6 +57,7 @@ impl Transport {
             ducked: false,
             playhead: 0,
             tempo: DEFAULT_TEMPO,
+            loop_range: None,
             fade_position: 0,
             fade_length: fade_length.max(1),
         }
@@ -77,6 +93,50 @@ impl Transport {
         self.playhead = frame;
     }
 
+    pub fn set_loop(&mut self, range: Option<Range<u64>>) {
+        self.loop_range = range;
+    }
+
+    /// Fin de la boucle, 0 sans boucle.
+    pub fn loop_end(&self) -> u64 {
+        self.loop_range.as_ref().map_or(0, |range| range.end)
+    }
+
+    /// Boucle devant ou sous la tête de lecture ; au-delà, la lecture continue.
+    fn upcoming_loop(&self) -> Option<&Range<u64>> {
+        self.loop_range
+            .as_ref()
+            .filter(|range| self.playhead < range.end)
+    }
+
+    fn seam_length(&self, range: &Range<u64>) -> u64 {
+        (self.fade_length as u64).min(range.end - range.start)
+    }
+
+    /// Découpe un bloc de `frames` : longueur du premier morceau d'un seul
+    /// tenant, et raccord éventuel qu'il traverse.
+    pub fn next_segment(&self, frames: usize) -> (usize, Option<LoopSeam>) {
+        let Some(range) = self.upcoming_loop() else {
+            return (frames, None);
+        };
+        let length = self.seam_length(range);
+        let seam_start = range.end - length;
+        let limit = |distance: u64| distance.min(frames as u64) as usize;
+        if self.playhead < seam_start {
+            return (limit(seam_start - self.playhead), None);
+        }
+        let seam = LoopSeam {
+            elapsed: (self.playhead - seam_start) as usize,
+            length: length as usize,
+            target: range.start,
+        };
+        (limit(range.end - self.playhead), Some(seam))
+    }
+
+    pub fn is_in_seam(&self) -> bool {
+        self.next_segment(1).1.is_some()
+    }
+
     pub fn set_ducked(&mut self, ducked: bool) {
         self.ducked = ducked;
     }
@@ -109,11 +169,21 @@ impl Transport {
         self.fade_position as f32 / self.fade_length as f32
     }
 
-    /// Avance la tête de lecture et s'arrête à la fin du contenu.
+    /// Avance d'un morceau donné par `next_segment`. Revient au début de la
+    /// boucle, ou s'arrête à la fin du contenu.
     pub fn advance(&mut self, frames: usize, content_end: u64) {
-        self.playhead = self.playhead.saturating_add(frames as u64);
-        if self.playing && self.playhead >= content_end {
-            self.playhead = content_end;
+        let position = self.playhead.saturating_add(frames as u64);
+        if let Some(range) = self.upcoming_loop() {
+            self.playhead = if position >= range.end {
+                range.start
+            } else {
+                position
+            };
+            return;
+        }
+        self.playhead = position;
+        if self.playing && position >= content_end {
+            self.playhead = content_end.max(self.loop_end());
             self.playing = false;
             self.fade_position = 0;
         }

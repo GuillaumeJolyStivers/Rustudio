@@ -9,11 +9,13 @@ use eframe::egui::{
 
 use crate::media::{LoadedAudio, Media, file_name};
 use crate::peak_meter::PeakMeter;
-use crate::project::{Clip, MIN_CLIP_SECONDS, Project, Selection};
+use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
 use crate::strip;
 
 const STRIP_WIDTH: f32 = 230.0;
-const RULER_HEIGHT: f32 = 24.0;
+/// Bande de la boucle, au-dessus des graduations.
+const LOOP_HEIGHT: f32 = 14.0;
+const RULER_HEIGHT: f32 = LOOP_HEIGHT + 24.0;
 const LANE_HEIGHT: f32 = 96.0;
 const CLIP_HEADER: f32 = 16.0;
 /// Largeur de la zone de rognage à chaque bord d'un clip.
@@ -28,6 +30,7 @@ const MIN_SCALE: f64 = 1.0;
 const MAX_SCALE: f64 = 20_000.0;
 const MIN_FIT_SECONDS: f64 = 8.0;
 
+const LOOP: Color32 = Color32::from_rgb(90, 160, 90);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
 const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(70, 130, 180),
@@ -135,6 +138,49 @@ impl ClipDrag {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum LoopDragKind {
+    Create,
+    Move,
+    Start,
+    End,
+}
+
+struct LoopDrag {
+    kind: LoopDragKind,
+    original: LoopRange,
+    grabbed: f64,
+}
+
+impl LoopDrag {
+    fn apply(&self, time: f64, place: impl Fn(f64) -> f64) -> LoopRange {
+        let LoopRange { start, end, .. } = self.original;
+        let moved = time - self.grabbed;
+        match self.kind {
+            LoopDragKind::Create => {
+                // Un geste plus court qu'un temps garde l'ancienne boucle.
+                LoopRange::between(place(self.grabbed), place(time)).unwrap_or(self.original)
+            }
+            LoopDragKind::Move => {
+                let shift = (place(start + moved) - start).max(-start);
+                LoopRange {
+                    start: start + shift,
+                    end: end + shift,
+                    ..self.original
+                }
+            }
+            LoopDragKind::Start => LoopRange {
+                start: place(start + moved).min(end - MIN_LOOP_SECONDS).max(0.0),
+                ..self.original
+            },
+            LoopDragKind::End => LoopRange {
+                end: place(end + moved).max(start + MIN_LOOP_SECONDS),
+                ..self.original
+            },
+        }
+    }
+}
+
 /// Rectangle de sélection en cours, ancré au contenu et non à l'écran.
 struct Marquee {
     time: f64,
@@ -153,8 +199,10 @@ pub struct Timeline {
     /// Largeur des couloirs à l'image précédente.
     width: f64,
     playhead_was_visible: bool,
+    last_playhead: f64,
     drag: Option<ClipDrag>,
     marquee: Option<Marquee>,
+    loop_drag: Option<LoopDrag>,
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
     pub selected: Selection,
@@ -167,8 +215,10 @@ impl Timeline {
             origin: 0.0,
             width: 600.0,
             playhead_was_visible: true,
+            last_playhead: 0.0,
             drag: None,
             marquee: None,
+            loop_drag: None,
             rows_top: 0.0,
             selected: Selection::new(),
         }
@@ -210,11 +260,13 @@ impl Timeline {
         self.raw_time(lane, x).max(0.0)
     }
 
-    /// Tourne la page quand la tête de lecture sort à droite, mais laisse
-    /// l'utilisateur regarder ailleurs s'il a défilé.
+    /// Tourne la page quand la tête de lecture sort à droite ou revient au début
+    /// d'une boucle, mais laisse l'utilisateur regarder ailleurs s'il a défilé.
     fn follow(&mut self, playback: Playback) {
         let position = (playback.playhead - self.origin) * self.scale;
-        if playback.playing && self.playhead_was_visible && position > self.width {
+        let jumped_back = playback.playhead < self.last_playhead && position < 0.0;
+        self.last_playhead = playback.playhead;
+        if playback.playing && self.playhead_was_visible && (position > self.width || jumped_back) {
             self.origin = (playback.playhead - self.width * 0.05 / self.scale).max(0.0);
         }
         let position = (playback.playhead - self.origin) * self.scale;
@@ -243,7 +295,9 @@ impl Timeline {
         self.selected.retain(|id| project.find(*id).is_some());
 
         let (row, _) = ui.allocate_exact_size(vec2(area.width(), RULER_HEIGHT), Sense::hover());
-        let ruler = row.with_min_x(lanes.left());
+        let header = row.with_min_x(lanes.left());
+        let (loop_bar, ruler) = header.split_top_bottom_at_y(header.top() + LOOP_HEIGHT);
+        self.edit_loop(ui, loop_bar, project);
         let ruler_response =
             ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
         // Au clic ou au relâchement : un seul saut par geste.
@@ -254,6 +308,7 @@ impl Timeline {
         }
         let beats = self.visible_beats(project.tempo);
         self.paint_ruler(ui, ruler, &beats);
+        self.paint_loop_bar(ui, loop_bar, project.loop_range);
 
         let mut removed = None;
         ScrollArea::vertical()
@@ -289,6 +344,7 @@ impl Timeline {
             });
         let rows = lanes.with_min_y(ruler.bottom());
         self.apply_marquee(ui, rows, project);
+        self.paint_loop_region(ui, rows, project.loop_range);
         if let Some(index) = removed {
             project.tracks.remove(index);
         }
@@ -345,6 +401,102 @@ impl Timeline {
         }
         if !down {
             self.drag = None;
+        }
+    }
+
+    /// Bande de la boucle : glisser dans le vide la trace, glisser la région la
+    /// déplace ou l'étire, cliquer dessus l'active ou la coupe.
+    fn edit_loop(&mut self, ui: &Ui, bar: Rect, project: &mut Project) {
+        let response = ui.interact(bar, ui.scope_id().with("loop"), Sense::click_and_drag());
+        let range = project.loop_range;
+        let (left, right) = (self.x(bar, range.start), self.x(bar, range.end));
+        let kind_at = |x: f32| {
+            let on_edge = |edge: f32| (x - edge).abs() <= EDGE_WIDTH;
+            if !range.is_set() {
+                LoopDragKind::Create
+            } else if right - left >= 3.0 * EDGE_WIDTH && on_edge(left) {
+                LoopDragKind::Start
+            } else if right - left >= 3.0 * EDGE_WIDTH && on_edge(right) {
+                LoopDragKind::End
+            } else if (left..=right).contains(&x) {
+                LoopDragKind::Move
+            } else {
+                LoopDragKind::Create
+            }
+        };
+        let (origin, pointer, free, down) = ui.input(|input| {
+            (
+                input.pointer.press_origin(),
+                input.pointer.latest_pos(),
+                input.modifiers.alt,
+                input.pointer.primary_down(),
+            )
+        });
+        if response.drag_started_by(PointerButton::Primary)
+            && let Some(origin) = origin
+        {
+            self.loop_drag = Some(LoopDrag {
+                kind: kind_at(origin.x),
+                original: range,
+                grabbed: self.raw_time(bar, origin.x),
+            });
+        }
+        if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+            && kind_at(pointer.x) != LoopDragKind::Create
+        {
+            project.loop_range.enabled = !range.enabled;
+        }
+        if let Some(pointer) = response.hover_pos() {
+            let hint = "Glisser pour définir la boucle, cliquer dessus pour l'activer";
+            let cursor = match kind_at(pointer.x) {
+                LoopDragKind::Create => CursorIcon::Crosshair,
+                LoopDragKind::Move => CursorIcon::Grab,
+                LoopDragKind::Start | LoopDragKind::End => CursorIcon::ResizeHorizontal,
+            };
+            response.on_hover_cursor(cursor).on_hover_text(hint);
+        }
+        if let (Some(drag), Some(pointer)) = (&self.loop_drag, pointer) {
+            let tempo = project.tempo;
+            project.loop_range = drag.apply(self.raw_time(bar, pointer.x), |time| {
+                if free {
+                    time
+                } else {
+                    snap_to_beat(time, tempo)
+                }
+            });
+        }
+        if !down {
+            self.loop_drag = None;
+        }
+    }
+
+    fn paint_loop_bar(&self, ui: &Ui, bar: Rect, range: LoopRange) {
+        let painter = ui.painter_at(bar);
+        painter.rect_filled(bar, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+        if range.is_set() {
+            let region = bar
+                .with_min_x(self.x(bar, range.start))
+                .with_max_x(self.x(bar, range.end));
+            painter.rect_filled(region.shrink2(vec2(0.0, 2.0)), 3, loop_color(range));
+        }
+    }
+
+    /// Assombrit ce qui est hors de la boucle active.
+    fn paint_loop_region(&self, ui: &Ui, rows: Rect, range: LoopRange) {
+        if !range.enabled || !range.is_set() {
+            return;
+        }
+        let painter = ui.painter_at(rows);
+        let (left, right) = (self.x(rows, range.start), self.x(rows, range.end));
+        let shade = Color32::from_black_alpha(28);
+        for outside in [rows.with_max_x(left), rows.with_min_x(right)] {
+            if outside.is_positive() {
+                painter.rect_filled(outside, CornerRadius::ZERO, shade);
+            }
+        }
+        for x in [left, right] {
+            painter.vline(x, rows.y_range(), Stroke::new(1.0, LOOP));
         }
     }
 
@@ -754,6 +906,14 @@ struct Beat {
     bar: u64,
 }
 
+fn loop_color(range: LoopRange) -> Color32 {
+    if range.enabled {
+        LOOP
+    } else {
+        Color32::from_gray(150)
+    }
+}
+
 /// Ctrl ou Maj : ajoute à la sélection au lieu de la remplacer.
 fn extends_selection(input: &InputState) -> bool {
     input.modifiers.command || input.modifiers.shift
@@ -1009,6 +1169,34 @@ mod tests {
     }
 
     #[test]
+    fn the_loop_bar_creates_moves_resizes_and_toggles() {
+        let mut harness = Harness::new();
+        let y = LOOP_HEIGHT / 2.0 - RULER_HEIGHT;
+        let mut drag = |from: f32, to: f32| {
+            let seeks = harness.gesture((from, y), (to, y), Modifiers::NONE);
+            assert!(seeks.is_empty());
+            harness.project.loop_range
+        };
+        let check = |range: LoopRange, enabled: bool, start: f64, end: f64| {
+            assert_eq!(range.enabled, enabled);
+            close(range.start, start);
+            close(range.end, end);
+        };
+        check(drag(3.1, 1.1), true, 1.0, 3.0);
+        check(drag(2.0, 3.1), true, 2.0, 4.0);
+        check(drag(2.0, 0.6), true, 0.5, 4.0);
+        check(drag(4.0, 2.6), true, 0.5, 2.5);
+        check(drag(2.5, 0.0), true, 0.5, 0.5 + MIN_LOOP_SECONDS);
+        // Un nouveau tracé remplace l'ancien ; trop court, il ne fait rien.
+        check(drag(4.0, 6.0), true, 4.0, 6.0);
+        check(drag(1.0, 1.1), true, 4.0, 6.0);
+        check(drag(5.0, 5.0), false, 4.0, 6.0);
+        check(drag(5.0, 1.0), false, 0.0, 2.0);
+        check(drag(1.0, 1.0), true, 0.0, 2.0);
+        check(drag(3.0, 3.0), true, 0.0, 2.0);
+    }
+
+    #[test]
     fn zoom_keeps_the_anchor_in_place() {
         let mut timeline = Timeline::new();
         timeline.origin = 10.0;
@@ -1028,6 +1216,13 @@ mod tests {
         timeline.follow(at(9.9));
         timeline.follow(at(10.1));
         assert!(timeline.origin > 9.0, "la vue avance");
+
+        // Retour au début d'une boucle, puis simple défilement vers la droite.
+        timeline.follow(at(1.0));
+        assert!(timeline.origin <= 1.0, "la vue revient");
+        timeline.origin = 3.0;
+        timeline.follow(at(1.1));
+        assert_eq!(timeline.origin, 3.0);
 
         timeline.origin = 100.0;
         timeline.follow(at(10.2));

@@ -4,6 +4,7 @@ use crate::dsp::{Smoother, pan_gains};
 use crate::engine::INTERNAL_BLOCK;
 use crate::meter::StereoPeak;
 use crate::playlist::Playlist;
+use crate::transport::LoopSeam;
 
 /// Constante de temps du lissage des gains.
 pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
@@ -100,14 +101,24 @@ impl Track {
 
     /// Ajoute au bus le bloc commençant à `position` (au plus `INTERNAL_BLOCK`
     /// échantillons) et renvoie les crêtes de ce que la piste a apporté.
-    pub fn mix_into(&mut self, position: u64, left: &mut [f32], right: &mut [f32]) -> StereoPeak {
+    /// `seam` : raccord de boucle traversé par tout le bloc.
+    pub fn mix_into(
+        &mut self,
+        position: u64,
+        seam: Option<LoopSeam>,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> StereoPeak {
         let frames = left.len();
         let (mut own_left, mut own_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
         let (own_left, own_right) = (&mut own_left[..frames], &mut own_right[..frames]);
-        let audible = self
-            .playlist
-            .as_ref()
-            .is_some_and(|playlist| playlist.render(position, own_left, own_right));
+        let audible = self.playlist.as_ref().is_some_and(|playlist| {
+            let found = playlist.render(position, own_left, own_right);
+            match seam {
+                Some(seam) => found | render_seam(playlist, seam, own_left, own_right),
+                None => found,
+            }
+        });
         if !audible {
             self.snap_gains();
             return [0.0; 2];
@@ -126,4 +137,29 @@ impl Track {
         }
         peak
     }
+}
+
+/// Remplace progressivement le bloc par ce qui précède le début de la boucle.
+/// Renvoie vrai si un son s'y trouve. Temps réel.
+fn render_seam(playlist: &Playlist, seam: LoopSeam, left: &mut [f32], right: &mut [f32]) -> bool {
+    let frames = left.len();
+    let (mut in_left, mut in_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+    let (in_left, in_right) = (&mut in_left[..frames], &mut in_right[..frames]);
+    // Avant le début du projet, il n'y a que du silence.
+    let distance = (seam.length - seam.elapsed) as u64;
+    let skipped = (distance.saturating_sub(seam.target) as usize).min(frames);
+    let found = playlist.render(
+        (seam.target + skipped as u64).saturating_sub(distance),
+        &mut in_left[skipped..],
+        &mut in_right[skipped..],
+    );
+    let outgoing = left.iter_mut().zip(right.iter_mut());
+    let incoming = in_left.iter().zip(in_right.iter());
+    for (index, ((out_left, out_right), (in_left, in_right))) in outgoing.zip(incoming).enumerate()
+    {
+        let weight = (seam.elapsed + index + 1) as f32 / seam.length as f32;
+        *out_left += (in_left - *out_left) * weight;
+        *out_right += (in_right - *out_right) * weight;
+    }
+    found
 }

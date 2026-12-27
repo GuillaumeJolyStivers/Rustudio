@@ -1,6 +1,7 @@
 //! Recopie le projet vers le moteur en n'envoyant que les différences. Annuler,
 //! rétablir ou ouvrir un projet n'a donc besoin d'aucun code particulier.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use daw_core::{Command, MAX_TRACKS, Playlist};
@@ -17,38 +18,48 @@ struct SentTrack {
 }
 
 pub struct EngineSync {
+    sample_rate: u32,
     tempo: Option<f32>,
+    loop_range: Option<Range<u64>>,
     tracks: [SentTrack; MAX_TRACKS],
 }
 
 impl EngineSync {
     /// Suppose un moteur neuf.
-    pub fn new() -> Self {
+    pub fn new(sample_rate: u32) -> Self {
         Self {
+            sample_rate,
             tempo: None,
+            loop_range: None,
             tracks: std::array::from_fn(|_| SentTrack::default()),
         }
     }
 
-    /// Envoie les différences. `include_clips` est faux pendant un geste, car
-    /// changer le contenu d'une piste interrompt brièvement le son. Si l'envoi
+    /// Envoie les différences. `settled` est faux pendant un geste :
+    /// les clips attendent, car changer le contenu d'une piste interrompt
+    /// brièvement le son, et la boucle aussi, car elle pourrait éjecter la lecture. Si l'envoi
     /// échoue, le reste sera retenté au prochain appel.
     pub fn update<E>(
         &mut self,
         project: &Project,
         media: &Media,
-        include_clips: bool,
+        settled: bool,
         mut send: impl FnMut(Command) -> Result<(), E>,
     ) -> Result<(), E> {
         if self.tempo != Some(project.tempo) {
             send(Command::SetTempo(project.tempo))?;
             self.tempo = Some(project.tempo);
         }
+        let loop_range = project.loop_range.frames(self.sample_rate);
+        if settled && self.loop_range != loop_range {
+            send(Command::SetLoop(loop_range.clone()))?;
+            self.loop_range = loop_range;
+        }
         let empty = Track::default();
         for (index, sent) in self.tracks.iter_mut().enumerate() {
             let track = project.tracks.get(index).unwrap_or(&empty);
             let is_ready = |clip: &Clip| media.get(&clip.source).is_some();
-            if include_clips
+            if settled
                 && (track.clips != sent.settings.clips
                     || !track
                         .clips
@@ -81,7 +92,8 @@ impl EngineSync {
     }
 }
 
-/// Toutes les commandes décrivant le projet, pour un rendu hors ligne.
+/// Toutes les commandes décrivant le projet, pour un rendu hors ligne. Sans la
+/// boucle : l'export lit le projet une seule fois, du début à la fin.
 pub fn full_setup(project: &Project, media: &Media) -> Vec<Command> {
     let tracks = project.tracks.iter().enumerate();
     tracks
@@ -141,6 +153,7 @@ fn solo_command(track: usize, settings: &Track) -> Command {
 mod tests {
     use super::*;
     use crate::media::LoadedAudio;
+    use crate::project::LoopRange;
     use crate::project::tests::{clip, project};
     use daw_core::{AudioClip, render_offline};
     use std::path::Path;
@@ -164,7 +177,7 @@ mod tests {
     fn only_differences_are_sent() {
         let mut media = Media::default();
         let mut project = project(vec![vec![clip(1, 0.0, 1.0)], vec![]]);
-        let mut sync = EngineSync::new();
+        let mut sync = EngineSync::new(48_000);
         assert!(matches!(
             changes(&mut sync, &project, &media, true)[..],
             [
@@ -197,6 +210,20 @@ mod tests {
         ));
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
 
+        // La boucle aussi attend la fin du geste.
+        project.loop_range = LoopRange::between(1.0, 2.0).unwrap();
+        assert!(changes(&mut sync, &project, &media, false).is_empty());
+        assert!(matches!(
+            &changes(&mut sync, &project, &media, true)[..],
+            [Command::SetLoop(Some(range))] if *range == (48_000..96_000)
+        ));
+        // Et l'export l'ignore.
+        assert!(
+            !full_setup(&project, &media)
+                .iter()
+                .any(|command| matches!(command, Command::SetLoop(_)))
+        );
+
         // Piste supprimée : son emplacement redevient neutre.
         project.tracks.clear();
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
@@ -205,7 +232,7 @@ mod tests {
     #[test]
     fn a_failed_send_is_retried() {
         let project = project(vec![vec![]]);
-        let mut sync = EngineSync::new();
+        let mut sync = EngineSync::new(48_000);
         let media = Media::default();
         assert!(sync.update(&project, &media, true, |_| Err(())).is_err());
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);

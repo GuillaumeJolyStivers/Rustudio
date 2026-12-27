@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -6,9 +7,10 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::meter::{MeterFrame, MeterTap};
+use crate::metronome::Metronome;
 use crate::playlist::Playlist;
 use crate::track::{GAIN_SMOOTHING_SECONDS, Track};
-use crate::transport::{DEFAULT_TEMPO, Transport};
+use crate::transport::{DEFAULT_TEMPO, LoopSeam, Transport};
 
 /// Nombre de pistes du moteur, toutes pré-allouées.
 pub const MAX_TRACKS: usize = 16;
@@ -16,6 +18,8 @@ pub const MAX_TRACKS: usize = 16;
 /// Granularité interne : les commandes sont prises en compte à chaque sous-bloc,
 /// même si le pilote demande de grands tampons.
 pub(crate) const INTERNAL_BLOCK: usize = 128;
+/// Plus courte boucle acceptée : au plus deux tours par sous-bloc.
+pub const MIN_LOOP_FRAMES: u64 = INTERNAL_BLOCK as u64;
 const COMMAND_CAPACITY: usize = 256;
 const GARBAGE_CAPACITY: usize = 64;
 const METER_CAPACITY: usize = 64;
@@ -29,6 +33,9 @@ pub enum Command {
     Pause,
     Seek(u64),
     SetTempo(f32),
+    /// Région répétée, en échantillons. Ignorée sous [`MIN_LOOP_FRAMES`]. La
+    /// lecture y entre par le début ou le milieu, jamais par la fin.
+    SetLoop(Option<Range<u64>>),
     /// Remplace tout le contenu d'une piste.
     SetPlaylist {
         track: usize,
@@ -67,10 +74,11 @@ impl Command {
 struct Shared {
     // UI -> audio
     master_gain: AtomicU32,
+    metronome: AtomicBool,
     // audio -> UI
     playing: AtomicBool,
     playhead: AtomicU64,
-    content_end: AtomicU64,
+    end: AtomicU64,
     tempo: AtomicU32,
 }
 
@@ -78,7 +86,8 @@ struct Shared {
 pub struct TransportSnapshot {
     pub playing: bool,
     pub playhead: u64,
-    pub content_end: u64,
+    /// Fin du contenu ou de la boucle ; 0 : rien à lire.
+    pub end: u64,
     pub tempo: f32,
 }
 
@@ -104,9 +113,10 @@ pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, Audi
     let (meter_tx, meter_rx) = RingBuffer::new(METER_CAPACITY);
     let shared = Arc::new(Shared {
         master_gain: AtomicU32::new(1.0_f32.to_bits()),
+        metronome: AtomicBool::new(false),
         playing: AtomicBool::new(false),
         playhead: AtomicU64::new(0),
-        content_end: AtomicU64::new(0),
+        end: AtomicU64::new(0),
         tempo: AtomicU32::new(DEFAULT_TEMPO.to_bits()),
     });
     let rate = sample_rate as f32;
@@ -126,6 +136,7 @@ pub(crate) fn build(sample_rate: u32, fade_frames: usize) -> (EngineHandle, Audi
         tracks: std::array::from_fn(|_| Track::new(rate)),
         content_end: 0,
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
+        metronome: Metronome::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
     };
     (handle, processor)
@@ -159,11 +170,16 @@ impl EngineHandle {
         }
     }
 
+    /// Clic sur chaque temps pendant la lecture, indépendant du volume général.
+    pub fn set_metronome(&self, enabled: bool) {
+        self.shared.metronome.store(enabled, Ordering::Relaxed);
+    }
+
     pub fn transport(&self) -> TransportSnapshot {
         TransportSnapshot {
             playing: self.shared.playing.load(Ordering::Relaxed),
             playhead: self.shared.playhead.load(Ordering::Relaxed),
-            content_end: self.shared.content_end.load(Ordering::Relaxed),
+            end: self.shared.end.load(Ordering::Relaxed),
             tempo: f32::from_bits(self.shared.tempo.load(Ordering::Relaxed)),
         }
     }
@@ -195,12 +211,17 @@ pub struct AudioProcessor {
     tracks: [Track; MAX_TRACKS],
     content_end: u64,
     master_gain: Smoother,
+    metronome: Metronome,
     meter: MeterTap,
 }
 
 impl AudioProcessor {
     pub(crate) fn content_end(&self) -> u64 {
         self.content_end
+    }
+
+    fn end(&self) -> u64 {
+        self.content_end.max(self.transport.loop_end())
     }
 
     /// Remplit les deux canaux. Temps réel : ni allocation, ni libération, ni
@@ -226,27 +247,44 @@ impl AudioProcessor {
             // Rien n'est audible : les réglages s'appliquent sans transition.
             self.master_gain.snap();
             self.tracks.iter_mut().for_each(Track::snap_gains);
+            self.metronome.silence();
         }
         left.fill(0.0);
         right.fill(0.0);
 
-        let audible = self.transport.audible_frames(left.len());
-        if audible > 0 {
-            let (left, right) = (&mut left[..audible], &mut right[..audible]);
-            let position = self.transport.playhead();
-            for (index, track) in self.tracks.iter_mut().enumerate() {
-                let peak = track.mix_into(position, left, right);
-                self.meter.observe_track(index, peak);
-            }
-            for (left, right) in left.iter_mut().zip(right.iter_mut()) {
-                let gain = self.master_gain.next_value() * self.transport.next_fade_gain();
-                *left = sanitize(*left * gain);
-                *right = sanitize(*right * gain);
-            }
-            self.transport.advance(audible, self.content_end);
+        // Une boucle peut couper le bloc en plusieurs morceaux.
+        let mut rest = (&mut left[..], &mut right[..]);
+        let mut audible = self.transport.audible_frames(rest.0.len());
+        while audible > 0 {
+            let (frames, seam) = self.transport.next_segment(audible);
+            let (left, next_left) = rest.0.split_at_mut(frames);
+            let (right, next_right) = rest.1.split_at_mut(frames);
+            self.render_segment(seam, left, right);
+            self.transport.advance(frames, self.content_end);
+            rest = (next_left, next_right);
+            // Vaut 0 si la fin du projet vient d'être atteinte.
+            audible = self.transport.audible_frames(audible - frames);
         }
 
         self.meter.observe_master(left, right);
+    }
+
+    /// Rend un morceau d'un seul tenant à la position courante.
+    fn render_segment(&mut self, seam: Option<LoopSeam>, left: &mut [f32], right: &mut [f32]) {
+        let position = self.transport.playhead();
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let peak = track.mix_into(position, seam, left, right);
+            self.meter.observe_track(index, peak);
+        }
+        let clicking = self.shared.metronome.load(Ordering::Relaxed);
+        self.metronome.locate(position, self.transport.tempo());
+        for (position, (left, right)) in (position..).zip(left.iter_mut().zip(right.iter_mut())) {
+            let fade = self.transport.next_fade_gain();
+            let gain = self.master_gain.next_value() * fade;
+            let click = self.metronome.next_sample(position, clicking) * fade;
+            *left = sanitize(*left * gain) + click;
+            *right = sanitize(*right * gain) + click;
+        }
     }
 
     /// Exécute les commandes en attente, dans l'ordre. Travail borné par la
@@ -260,6 +298,14 @@ impl AudioProcessor {
                 // La commande reste en tête de file ; on la reprendra au premier
                 // sous-bloc qui suit la fin du fondu.
                 self.transport.set_ducked(true);
+                return;
+            }
+            if matches!(next, Command::SetLoop(_))
+                && self.transport.is_in_seam()
+                && !self.transport.is_silent()
+            {
+                // Changer la boucle au milieu de son raccord ferait un clic : on
+                // attend qu'il soit passé, au plus 5 ms.
                 return;
             }
             if matches!(next, Command::SetPlaylist { .. }) && self.garbage.is_full() {
@@ -276,16 +322,19 @@ impl AudioProcessor {
     pub(crate) fn execute(&mut self, command: Command) {
         match command {
             Command::Play => {
-                if self.transport.is_silent() && self.transport.playhead() >= self.content_end {
+                if self.transport.is_silent() && self.transport.playhead() >= self.end() {
                     self.transport.seek(0);
                 }
-                if self.content_end > 0 {
+                if self.end() > 0 {
                     self.transport.play();
                 }
             }
             Command::Pause => self.transport.pause(),
-            Command::Seek(frame) => self.transport.seek(frame.min(self.content_end)),
+            Command::Seek(frame) => self.transport.seek(frame.min(self.end())),
             Command::SetTempo(tempo) => self.transport.set_tempo(tempo),
+            Command::SetLoop(range) => self.transport.set_loop(
+                range.filter(|range| range.end.saturating_sub(range.start) >= MIN_LOOP_FRAMES),
+            ),
             Command::SetPlaylist { track, playlist } => {
                 let retired = match self.tracks.get_mut(track) {
                     Some(track) => track.replace_playlist(playlist),
@@ -340,9 +389,7 @@ impl AudioProcessor {
         shared
             .playhead
             .store(self.transport.playhead(), Ordering::Relaxed);
-        shared
-            .content_end
-            .store(self.content_end, Ordering::Relaxed);
+        shared.end.store(self.end(), Ordering::Relaxed);
         shared
             .tempo
             .store(self.transport.tempo().to_bits(), Ordering::Relaxed);

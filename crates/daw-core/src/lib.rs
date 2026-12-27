@@ -9,6 +9,7 @@ mod clip;
 pub mod dsp;
 mod engine;
 mod meter;
+mod metronome;
 mod offline;
 mod playlist;
 mod track;
@@ -16,8 +17,8 @@ mod transport;
 
 pub use clip::AudioClip;
 pub use engine::{
-    AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_TRACKS, TransportSnapshot,
-    create_engine,
+    AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_TRACKS, MIN_LOOP_FRAMES,
+    TransportSnapshot, create_engine,
 };
 pub use meter::{MeterFrame, StereoPeak};
 pub use offline::render_offline;

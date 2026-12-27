@@ -299,10 +299,11 @@ fn control_and_audio_threads_run_concurrently() {
         step += 1;
         handle.set_master_gain((step % 10) as f32 / 10.0);
         // Une file momentanément pleine est normale ici : on martèle le moteur.
-        let _ = handle.send(match step % 4 {
+        let _ = handle.send(match step % 5 {
             0 => Command::Play,
             1 => Command::Seek(step % 5_000),
             2 => Command::Pause,
+            3 => Command::SetLoop(Some(step % 4_000..4_500)),
             _ => Command::SetPlaylist {
                 track: 0,
                 playlist: Some(Arc::new(Playlist::single(constant(0.5, 5_000), 0))),
@@ -336,4 +337,133 @@ fn offline_render_is_exact_and_complete() {
     .unwrap();
     // Ni fondu de départ, ni lissage : les gains 0,5 et 2 se compensent.
     assert_eq!(output, ramp);
+}
+
+#[test]
+fn a_loop_repeats_exactly_and_without_clicks() {
+    let (mut handle, mut processor) = engine();
+    // Sinus dont la phase ne retombe pas juste : une coupe nette s'entendrait.
+    let wave = |frame: usize| (frame as f32 * 0.02).sin() * 0.5;
+    let clip = Arc::new(AudioClip::mono((0..100_000).map(wave).collect()));
+    set_clip(&mut handle, 0, clip);
+    let (start, end) = (10_000, 17_777);
+    handle
+        .send(Command::SetLoop(Some(start as u64..end as u64)))
+        .unwrap();
+    handle.send(Command::Seek(start as u64)).unwrap();
+    handle.send(Command::Play).unwrap();
+
+    let length = end - start;
+    // Tailles de tampon quelconques : le raccord tombe partout dans les blocs.
+    let mut output = Vec::new();
+    while output.len() < length * 50 {
+        output.extend(render(&mut processor, 333).0);
+    }
+    let settled = &output[SETTLE..];
+    // Pente du sinus : 0,01 ; le raccord en ajoute au plus 1/240.
+    assert!(largest_step(settled) < 0.016, "{}", largest_step(settled));
+    for turn in 2..50 {
+        let begin = turn * length;
+        // Le début est intact, sans fondu, au dernier tour comme au premier.
+        for frame in 0..length - 240 {
+            assert!((output[begin + frame] - wave(start + frame)).abs() < 1.0e-4);
+        }
+    }
+    let expected = start + output.len() % length;
+    assert_eq!(handle.transport().playhead, expected as u64);
+}
+
+#[test]
+fn a_loop_can_start_at_zero_and_outlast_the_content() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 1_000));
+    handle.send(Command::SetLoop(Some(0..3_000))).unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 30_000);
+    assert_eq!((left[2_999], left[3_999], left[4_000]), (0.0, 0.5, 0.0));
+    assert_eq!(left[27_000], 0.5, "attaque intacte au dixième tour");
+    assert!(handle.transport().playing);
+
+    // Boucle retirée au-delà du contenu : la lecture s'arrête.
+    render(&mut processor, 2_000);
+    handle.send(Command::SetLoop(None)).unwrap();
+    render(&mut processor, 256);
+    let transport = handle.transport();
+    assert_eq!((transport.playing, transport.playhead), (false, 1_000));
+}
+
+#[test]
+fn playing_after_the_loop_goes_on_and_tiny_loops_are_ignored() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 50_000));
+    handle.send(Command::SetLoop(Some(100..1_000))).unwrap();
+    handle.send(Command::Seek(1_000)).unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 5_000);
+    assert_eq!(handle.transport().playhead, 6_000);
+
+    #[allow(clippy::reversed_empty_ranges)]
+    for range in [20_000..20_010, 30_000..20_000] {
+        handle.send(Command::SetLoop(Some(range))).unwrap();
+    }
+    render(&mut processor, 20_000);
+    assert_eq!(handle.transport().playhead, 26_000);
+}
+
+/// Positions où un son commence après au moins 1000 échantillons de silence.
+fn onsets(samples: &[f32]) -> Vec<usize> {
+    let mut silent = 1_000;
+    let mut found = Vec::new();
+    for (index, sample) in samples.iter().enumerate() {
+        if sample.abs() > 1.0e-6 {
+            if silent >= 1_000 {
+                found.push(index);
+            }
+            silent = 0;
+        } else {
+            silent += 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn the_metronome_never_drifts() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.0, 10_000_000));
+    handle.send(Command::SetTempo(133.7)).unwrap();
+    handle.set_metronome(true);
+    // Le volume général ne touche pas le clic.
+    handle.set_master_gain(0.0);
+    handle.send(Command::Play).unwrap();
+    let (left, right) = render(&mut processor, SAMPLE_RATE as usize * 60);
+    assert_eq!(left, right);
+    let beats = onsets(&left);
+    assert_eq!(beats.len(), 134);
+    for (beat, onset) in beats.iter().enumerate() {
+        let expected = (beat as f64 * 60.0 * 48_000.0 / f64::from(133.7_f32)).round() as usize;
+        // Le sinus part de zéro : premier échantillon non nul juste après.
+        assert_eq!(*onset, expected + 1, "temps {beat}");
+    }
+
+    handle.set_metronome(false);
+    render(&mut processor, SETTLE);
+    assert!(render(&mut processor, 48_000).0.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn the_metronome_follows_a_loop_even_without_tracks() {
+    let (mut handle, mut processor) = engine();
+    handle.set_metronome(true);
+    // Une mesure à 120 BPM : 4 temps de 24000 échantillons.
+    handle
+        .send(Command::SetLoop(Some(96_000..192_000)))
+        .unwrap();
+    handle.send(Command::Seek(96_000)).unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 96_000 * 3);
+    let expected: Vec<usize> = (0..12).map(|beat| beat * 24_000 + 1).collect();
+    assert_eq!(onsets(&left), expected);
+    // Premier temps plus aigu : il monte plus vite.
+    assert!(left[96_001] > left[120_001] * 1.4);
 }

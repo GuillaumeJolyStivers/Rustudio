@@ -11,12 +11,12 @@
 | 5. Édition | Plusieurs clips par piste : déplacer, changer de piste, rogner, couper, dupliquer, supprimer |
 | 6. Export | WAV stéréo 24 bits, rendu hors ligne par le moteur de lecture |
 | 7. Confort d'édition | Sélection multiple (Ctrl+clic, rectangle), copier-coller, renommage des pistes, fondus réglables à puissance constante |
+| 8. Boucle et métronome | Région de boucle exacte à l'échantillon près, raccord sans clic, métronome calé sur le tempo |
 
 ## À venir
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 8. Boucle et métronome | Région de boucle, clic calé sur le tempo | La boucle tourne sans clic ni décalage |
 | 9. Enregistrement | Entrée audio cpal, armement de piste, compensation de latence, écriture disque par file SPSC | Une prise d'une heure n'a aucune coupure et retombe en place |
 | 10. Longs fichiers | Lecture depuis le disque au lieu de tout garder en mémoire | Dix fichiers d'une heure s'ouvrent sans saturer la mémoire |
 | 11. Effets et bus | Égaliseur, compresseur, départs, groupes, compensation de latence | Volontairement reporté : hors du périmètre demandé pour l'instant |

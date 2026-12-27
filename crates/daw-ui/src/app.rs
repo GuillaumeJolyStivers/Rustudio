@@ -53,6 +53,9 @@ enum Action {
     Copy,
     Paste,
     SelectAll,
+    ToggleLoop,
+    LoopSelection,
+    ToggleMetronome,
     Duplicate,
     Delete,
     AddTrack,
@@ -60,7 +63,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 12] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 15] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -77,6 +80,9 @@ const SHORTCUTS: [(Modifiers, Key, Action); 12] = [
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
     (Modifiers::COMMAND, Key::A, Action::SelectAll),
+    (Modifiers::COMMAND, Key::L, Action::LoopSelection),
+    (Modifiers::NONE, Key::L, Action::ToggleLoop),
+    (Modifiers::NONE, Key::M, Action::ToggleMetronome),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::NONE, Key::S, Action::Split),
     (Modifiers::NONE, Key::Delete, Action::Delete),
@@ -104,6 +110,8 @@ pub struct App {
     imports: Vec<PathBuf>,
     timeline: Timeline,
     clipboard: Clipboard,
+    /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
+    metronome: bool,
     fit_when_loaded: bool,
     track_meters: Vec<PeakMeter>,
     master_meter: PeakMeter,
@@ -125,6 +133,7 @@ impl App {
             imports: Vec::new(),
             timeline: Timeline::new(),
             clipboard: Clipboard::default(),
+            metronome: false,
             fit_when_loaded: false,
             track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
             master_meter: PeakMeter::new(now),
@@ -150,11 +159,12 @@ impl App {
         self.notice = None;
         match AudioOutput::open_default() {
             Ok((output, engine)) => {
-                self.media.set_sample_rate(engine.sample_rate());
+                let sample_rate = engine.sample_rate();
+                self.media.set_sample_rate(sample_rate);
                 self.session = Some(Session {
                     output,
                     engine,
-                    sync: EngineSync::new(),
+                    sync: EngineSync::new(sample_rate),
                 });
             }
             Err(error) => self.fail(error.to_string()),
@@ -423,6 +433,9 @@ impl App {
                     }
                 }
             }
+            Action::ToggleLoop => project.toggle_loop(selected),
+            Action::LoopSelection => project.loop_selection(selected),
+            Action::ToggleMetronome => self.metronome = !self.metronome,
             Action::SelectAll => *selected = project.clips().map(|clip| clip.id).collect(),
             Action::Duplicate => {
                 if !selected.is_empty() {
@@ -504,6 +517,13 @@ impl App {
                 "Ctrl+A",
                 Action::SelectAll,
             );
+            item(
+                ui,
+                has_selection,
+                "Boucler sur la sélection",
+                "Ctrl+L",
+                Action::LoopSelection,
+            );
             ui.separator();
             item(
                 ui,
@@ -519,8 +539,8 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, status: Status) -> Option<Action> {
-        ui.horizontal(|ui| {
-            let action = self.menus(ui);
+        ui.horizontal_wrapped(|ui| {
+            let mut action = self.menus(ui);
             ui.separator();
 
             let size = vec2(76.0, 28.0);
@@ -554,6 +574,21 @@ impl App {
                     .max_decimals(1)
                     .suffix(" BPM"),
             );
+            let looping = self.document.project.loop_range.enabled;
+            if ui
+                .add(Button::selectable(looping, "Boucle"))
+                .on_hover_text("L - répète la région tracée au-dessus de la règle")
+                .clicked()
+            {
+                action = Some(Action::ToggleLoop);
+            }
+            if ui
+                .add(Button::selectable(self.metronome, "Métronome"))
+                .on_hover_text("M - clic sur chaque temps, absent de l'export")
+                .clicked()
+            {
+                action = Some(Action::ToggleMetronome);
+            }
 
             ui.separator();
             if ui
@@ -679,7 +714,7 @@ impl App {
         let transport = session.engine.transport();
         Status {
             playing: transport.playing,
-            has_content: transport.content_end > 0,
+            has_content: transport.end > 0,
             playhead: transport.playhead as f64 / f64::from(session.engine.sample_rate()),
         }
     }
@@ -723,6 +758,7 @@ impl App {
         session
             .engine
             .set_master_gain(fader_gain(project.master_db));
+        session.engine.set_metronome(self.metronome);
         let engine = &mut session.engine;
         let updated = session
             .sync
