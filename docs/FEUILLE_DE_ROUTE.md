@@ -19,9 +19,39 @@
 | 13. Plugins CLAP | Recherche dans un processus à part, instruments et effets (4 par tranche), fenêtre du plugin sous Windows, liste de réglages ailleurs, état enregistré, retard compensé. Reste à valider : des plugins du commerce |
 | 14. Entrées MIDI | Claviers branchés à chaud, joués en direct sur la piste armée ou ouverte dans l'éditeur, notes enregistrées à l'instant entendu, pédale de maintien, import de fichiers `.mid` (formats 0 et 1). Reste à valider : un vrai clavier |
 
+## À valider avec du vrai matériel
+
+À faire dès que possible, sans attendre une étape :
+
+- une phrase jouée et enregistrée avec un vrai clavier MIDI (étape 14) ;
+- quelques plugins CLAP du commerce, instruments et effets (étape 13) ;
+- une prise micro d'une heure (étape 9).
+
 ## À venir
 
-Rien de planifié.
+L'ordre suit l'utilité et les dépendances : d'abord ne rien perdre et pouvoir choisir son
+matériel, ensuite les outils musicaux, enfin la distribution.
+
+| Étape | Contenu | Terminé quand |
+|---|---|---|
+| 15. Fiabilité | Sauvegarde automatique et récupération après un arrêt brutal ; tests et Clippy lancés par GitHub à chaque envoi, sous Windows, Linux et macOS | Un projet non enregistré se retrouve après avoir tué le processus ; les trois systèmes passent |
+| 16. Périphériques audio | Choix de la sortie, de l'entrée, de ses canaux et de la taille du tampon ; écoute du micro à travers la piste | On change de carte son sans redémarrer, et une prise reste calée |
+| 17. MIDI expressif | Molette de hauteur, modulation et contrôleurs, enregistrés et modifiables ; quantification ; décompte avant la prise | Un geste de molette est rejoué à l'identique, y compris par un plugin CLAP |
+| 18. Automation | Courbes de volume, panoramique, départs, effets et réglages de plugins, dessinées sur la timeline | Une courbe donne le même son en lecture et à l'export, sans marche audible |
+| 19. Effets d'espace et limiteur | Réverbération et écho calés sur le tempo, limiteur sur le mixage général | L'export d'un mixage trop fort ne sature plus ; les queues d'effet sont entières |
+| 20. Mesures et tempo | Autres mesures que 4/4, changements de mesure et de tempo, repris des fichiers `.mid` | Un fichier `.mid` à plusieurs tempos reste calé sur la grille et le métronome |
+| 21. Échantillonneur | Instrument qui joue des fichiers audio, un par touche ou transposés ; choisi d'office pour les percussions importées | Un kit de batterie se construit par glisser-déposer et suit le projet |
+| 22. Grands projets | Plus de 16 pistes et 4 bus, réordonner les pistes, geler une piste | 64 pistes jouent sans coupure sur la machine de référence |
+| 23. Distribution | Installateur Windows, paquets Linux et macOS, icône, licences des dépendances | Rustudio s'installe et s'ouvre sur un PC sans Rust |
+
+Points délicats connus :
+
+- Le chiffre 4 de la mesure est écrit dans `transport.rs`, `piano.rs`, `timeline.rs` et
+  `processor.rs`, et `240.0 / tempo` ailleurs. L'étape 20 commence par réunir ces calculs.
+- L'automation doit rester exacte à l'échantillon près quand une boucle coupe un bloc ; les
+  contrôleurs MIDI de l'étape 17 peuvent servir de premier essai de courbe.
+- Les pistes sont des tableaux de taille fixe : en ajouter demande de les construire hors
+  du thread audio, comme les plugins.
 
 ## Règles à conserver
 
