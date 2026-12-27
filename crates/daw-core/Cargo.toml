@@ -1,0 +1,16 @@
+[package]
+name = "daw-core"
+description = "Moteur temps réel : transport, pistes, mixage, DSP. Aucune I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+rtrb.workspace = true
+
+[dev-dependencies]
+assert_no_alloc.workspace = true
+
+[lints]
+workspace = true

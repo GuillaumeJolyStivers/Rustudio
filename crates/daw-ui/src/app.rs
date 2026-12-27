@@ -1,0 +1,820 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use daw_core::{Command, EngineHandle, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition};
+use daw_io::{AudioOutput, export_wav};
+use eframe::egui::{
+    self, Button, CentralPanel, Context, DragValue, Id, Key, Modal, Modifiers, Panel, Ui,
+    ViewportCommand, vec2,
+};
+
+use crate::document::Document;
+use crate::media::{Media, file_name};
+use crate::peak_meter::PeakMeter;
+use crate::project::{Clip, Track, fader_gain};
+use crate::strip::gain_slider;
+use crate::sync::{EngineSync, full_setup};
+use crate::timeline::{Playback, Timeline};
+
+/// Cadence de surveillance quand rien ne bouge à l'écran.
+const IDLE_REFRESH: Duration = Duration::from_millis(200);
+const ZOOM_STEP: f64 = 1.5;
+const PROJECT_EXTENSION: &str = "rustudio";
+const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
+
+/// Flux audio ouvert et accès à son moteur.
+struct Session {
+    output: AudioOutput,
+    engine: EngineHandle,
+    sync: EngineSync,
+}
+
+/// Action qui abandonne le projet courant.
+#[derive(Clone)]
+enum Leave {
+    New,
+    /// `None` : demander quel projet ouvrir.
+    Open(Option<PathBuf>),
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Export,
+    Undo,
+    Redo,
+    Split,
+    Duplicate,
+    Delete,
+    AddTrack,
+}
+
+/// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
+const SHORTCUTS: [(Modifiers, Key, Action); 11] = [
+    (
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Key::S,
+        Action::SaveAs,
+    ),
+    (
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Key::Z,
+        Action::Redo,
+    ),
+    (Modifiers::COMMAND, Key::S, Action::Save),
+    (Modifiers::COMMAND, Key::O, Action::Open),
+    (Modifiers::COMMAND, Key::N, Action::New),
+    (Modifiers::COMMAND, Key::Z, Action::Undo),
+    (Modifiers::COMMAND, Key::Y, Action::Redo),
+    (Modifiers::COMMAND, Key::D, Action::Duplicate),
+    (Modifiers::NONE, Key::S, Action::Split),
+    (Modifiers::NONE, Key::Delete, Action::Delete),
+    (Modifiers::NONE, Key::Backspace, Action::Delete),
+];
+
+enum Notice {
+    Info(String),
+    Error(String),
+}
+
+/// État de la lecture à cette image.
+#[derive(Clone, Copy, Default)]
+struct Status {
+    playing: bool,
+    has_content: bool,
+    playhead: f64,
+}
+
+pub struct App {
+    session: Option<Session>,
+    document: Document,
+    media: Media,
+    /// Fichiers ajoutés, en attente de décodage pour connaître leur durée.
+    imports: Vec<PathBuf>,
+    timeline: Timeline,
+    fit_when_loaded: bool,
+    track_meters: Vec<PeakMeter>,
+    master_meter: PeakMeter,
+    export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
+    /// Question « enregistrer avant de… ? » affichée.
+    confirm: Option<Leave>,
+    quitting: bool,
+    title: String,
+    notice: Option<Notice>,
+}
+
+impl App {
+    pub fn new(ctx: &Context, initial_files: Vec<PathBuf>) -> Self {
+        let now = Instant::now();
+        let mut app = Self {
+            session: None,
+            document: Document::default(),
+            media: Media::default(),
+            imports: Vec::new(),
+            timeline: Timeline::new(),
+            fit_when_loaded: false,
+            track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
+            master_meter: PeakMeter::new(now),
+            export: None,
+            confirm: None,
+            quitting: false,
+            title: String::new(),
+            notice: None,
+        };
+        app.open_session();
+        app.receive_files(ctx, initial_files);
+        app
+    }
+
+    fn fail(&mut self, error: impl Into<String>) {
+        self.notice = Some(Notice::Error(error.into()));
+    }
+
+    /// Ouvre (ou rouvre) la sortie audio. La synchronisation y recopiera le projet.
+    fn open_session(&mut self) {
+        // Libère d'abord l'ancien périphérique.
+        self.session = None;
+        self.notice = None;
+        match AudioOutput::open_default() {
+            Ok((output, engine)) => {
+                self.media.set_sample_rate(engine.sample_rate());
+                self.session = Some(Session {
+                    output,
+                    engine,
+                    sync: EngineSync::new(),
+                });
+            }
+            Err(error) => self.fail(error.to_string()),
+        }
+    }
+
+    fn send(&mut self, commands: impl IntoIterator<Item = Command>) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let sent = commands
+            .into_iter()
+            .try_for_each(|command| session.engine.send(command));
+        if let Err(error) = sent {
+            self.fail(error.to_string());
+        }
+    }
+
+    /// Fichiers déposés ou passés en argument : un projet s'ouvre, le reste
+    /// s'ajoute.
+    fn receive_files(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+        let is_project = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION))
+        };
+        let (projects, audio): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .partition(is_project);
+        if let Some(path) = projects.into_iter().next() {
+            self.leave(ctx, Leave::Open(Some(path)));
+        } else {
+            for path in &audio {
+                self.media.request(path);
+            }
+            self.imports.extend(audio);
+        }
+    }
+
+    /// Crée les pistes quand tous les fichiers ajoutés sont décodés : une seule
+    /// étape d'annulation, dans l'ordre choisi.
+    fn finish_imports(&mut self) {
+        let waiting =
+            |path: &PathBuf| self.media.get(path).is_none() && !self.media.has_failed(path);
+        if self.imports.is_empty() || self.imports.iter().any(waiting) {
+            return;
+        }
+        let project = &mut self.document.project;
+        self.fit_when_loaded |= project.clips().next().is_none();
+        let mut full = false;
+        for path in std::mem::take(&mut self.imports) {
+            // Les échecs ont déjà été signalés.
+            let Some(audio) = self.media.get(&path) else {
+                continue;
+            };
+            if project.tracks.len() >= MAX_TRACKS {
+                full = true;
+                break;
+            }
+            let clip = Clip {
+                id: project.next_id(),
+                start: 0.0,
+                offset: 0.0,
+                length: audio.duration(),
+                source: path.clone(),
+            };
+            project.tracks.push(Track {
+                name: file_name(&path),
+                clips: vec![clip],
+                ..Default::default()
+            });
+        }
+        if full {
+            self.fail(format!("Le projet est limité à {MAX_TRACKS} pistes."));
+        }
+    }
+
+    /// Abandonne le projet courant, après confirmation s'il est modifié.
+    fn leave(&mut self, ctx: &Context, leave: Leave) {
+        if self.document.is_dirty() {
+            self.confirm = Some(leave);
+        } else {
+            self.leave_now(ctx, leave);
+        }
+    }
+
+    fn leave_now(&mut self, ctx: &Context, leave: Leave) {
+        match leave {
+            Leave::New => self.replace_document(Document::default()),
+            Leave::Open(path) => {
+                let picked = path.or_else(|| {
+                    rfd::FileDialog::new()
+                        .add_filter("Projet Rustudio", &[PROJECT_EXTENSION])
+                        .pick_file()
+                });
+                let Some(path) = picked else {
+                    return;
+                };
+                match Document::open(path.clone()) {
+                    Ok(document) => self.replace_document(document),
+                    Err(error) => self.fail(format!("{} : {error}", file_name(&path))),
+                }
+            }
+            Leave::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn replace_document(&mut self, document: Document) {
+        self.send([Command::Pause, Command::Seek(0)]);
+        self.document = document;
+        self.imports.clear();
+        self.media.clear();
+        for clip in self.document.project.clips() {
+            self.media.request(&clip.source);
+        }
+        self.timeline.selected = None;
+        self.fit_when_loaded = true;
+        self.notice = None;
+    }
+
+    /// Renvoie vrai si le projet est bien enregistré.
+    fn save(&mut self, ask_path: bool) -> bool {
+        let current = self.document.path().map(Path::to_owned);
+        let path = match current {
+            Some(path) if !ask_path => Some(path),
+            _ => rfd::FileDialog::new()
+                .add_filter("Projet Rustudio", &[PROJECT_EXTENSION])
+                .set_file_name(format!("{}.{PROJECT_EXTENSION}", self.project_name()))
+                .save_file(),
+        };
+        let Some(mut path) = path else {
+            return false;
+        };
+        if path.extension().is_none() {
+            path.set_extension(PROJECT_EXTENSION);
+        }
+        match self.document.save(path.clone()) {
+            Ok(()) => {
+                self.notice = Some(Notice::Info(format!("Enregistré : {}", path.display())));
+                true
+            }
+            Err(error) => {
+                self.fail(format!("Enregistrement impossible : {error}"));
+                false
+            }
+        }
+    }
+
+    fn project_name(&self) -> String {
+        self.document
+            .path()
+            .and_then(Path::file_stem)
+            .map_or("Sans titre".into(), |name| name.to_string_lossy())
+            .into_owned()
+    }
+
+    fn can_export(&self) -> bool {
+        self.session.is_some()
+            && self.export.is_none()
+            && self.media.pending() == 0
+            && self.document.project.end() > 0.0
+    }
+
+    fn start_export(&mut self, ctx: &Context) {
+        let project = &self.document.project;
+        // Un export où il manque des sons doit être refusé, pas incomplet.
+        let missing = project
+            .clips()
+            .find(|clip| self.media.has_failed(&clip.source))
+            .map(|clip| file_name(&clip.source));
+        if let Some(name) = missing {
+            self.fail(format!(
+                "Export refusé : {name} est illisible ou introuvable."
+            ));
+            return;
+        }
+        let Some(sample_rate) = self
+            .session
+            .as_ref()
+            .map(|session| session.engine.sample_rate())
+        else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("WAV", &["wav"])
+            .set_file_name(format!("{}.wav", self.project_name()))
+            .save_file()
+        else {
+            return;
+        };
+        if project.clips().any(|clip| clip.source == path) {
+            self.fail("Export refusé : ce fichier est utilisé par le projet.");
+            return;
+        }
+
+        let setup = full_setup(project, &self.media);
+        let gain = fader_gain(project.master_db);
+        let (sender, receiver) = channel();
+        let (target, ctx) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = export_wav(&target, sample_rate, setup, gain);
+            // Le récepteur a disparu si l'application se ferme.
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+        self.export = Some((path, receiver));
+    }
+
+    fn finish_export(&mut self) {
+        let Some((path, receiver)) = &self.export else {
+            return;
+        };
+        let notice = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(peak)) if peak > 1.0 => Notice::Error(format!(
+                "Exporté : {}, mais saturé de {:.1} dB. Baissez le volume général.",
+                path.display(),
+                daw_core::dsp::gain_to_db(peak)
+            )),
+            Ok(Ok(_)) => Notice::Info(format!("Exporté : {}", path.display())),
+            Ok(Err(error)) => Notice::Error(error),
+            Err(TryRecvError::Disconnected) => Notice::Error("L'export s'est arrêté.".to_owned()),
+        };
+        self.notice = Some(notice);
+        self.export = None;
+    }
+
+    fn run(&mut self, ctx: &Context, action: Action, playhead: f64) {
+        let project = &mut self.document.project;
+        let selected = self.timeline.selected;
+        match action {
+            Action::New => self.leave(ctx, Leave::New),
+            Action::Open => self.leave(ctx, Leave::Open(None)),
+            Action::Save => {
+                self.save(false);
+            }
+            Action::SaveAs => {
+                self.save(true);
+            }
+            Action::Export => self.start_export(ctx),
+            Action::Undo => self.document.undo(),
+            Action::Redo => self.document.redo(),
+            Action::Split => project.split_at(playhead, selected),
+            Action::Duplicate => {
+                if let Some(copy) = selected.and_then(|id| project.duplicate_clip(id)) {
+                    self.timeline.selected = Some(copy);
+                }
+            }
+            Action::Delete => {
+                if let Some(id) = self.timeline.selected.take() {
+                    project.remove_clip(id);
+                }
+            }
+            Action::AddTrack => {
+                if project.tracks.len() < MAX_TRACKS {
+                    let name = format!("Piste {}", project.tracks.len() + 1);
+                    project.tracks.push(Track {
+                        name,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+
+    fn toggle_playback(&mut self, playing: bool) {
+        self.send([if playing {
+            Command::Pause
+        } else {
+            Command::Play
+        }]);
+    }
+
+    fn menus(&mut self, ui: &mut Ui) -> Option<Action> {
+        let mut chosen = None;
+        let mut item = |ui: &mut Ui, enabled: bool, label: &str, keys: &str, action: Action| {
+            let button = Button::new(label).shortcut_text(keys);
+            if ui.add_enabled(enabled, button).clicked() {
+                chosen = Some(action);
+                ui.close();
+            }
+        };
+        let project = &self.document.project;
+        let has_clips = project.clips().next().is_some();
+        let has_selection = self.timeline.selected.is_some();
+        let has_room = project.tracks.len() < MAX_TRACKS;
+        ui.menu_button("Fichier", |ui| {
+            item(ui, true, "Nouveau", "Ctrl+N", Action::New);
+            item(ui, true, "Ouvrir…", "Ctrl+O", Action::Open);
+            item(ui, true, "Enregistrer", "Ctrl+S", Action::Save);
+            item(ui, true, "Enregistrer sous…", "Ctrl+Maj+S", Action::SaveAs);
+            ui.separator();
+            item(
+                ui,
+                self.can_export(),
+                "Exporter en WAV…",
+                "",
+                Action::Export,
+            );
+        });
+        ui.menu_button("Édition", |ui| {
+            item(
+                ui,
+                self.document.can_undo(),
+                "Annuler",
+                "Ctrl+Z",
+                Action::Undo,
+            );
+            item(
+                ui,
+                self.document.can_redo(),
+                "Rétablir",
+                "Ctrl+Y",
+                Action::Redo,
+            );
+            ui.separator();
+            item(ui, has_clips, "Couper à la lecture", "S", Action::Split);
+            item(
+                ui,
+                has_selection,
+                "Dupliquer le clip",
+                "Ctrl+D",
+                Action::Duplicate,
+            );
+            item(
+                ui,
+                has_selection,
+                "Supprimer le clip",
+                "Suppr",
+                Action::Delete,
+            );
+            ui.separator();
+            item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
+        });
+        chosen
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, status: Status) -> Option<Action> {
+        ui.horizontal(|ui| {
+            let action = self.menus(ui);
+            ui.separator();
+
+            let size = vec2(76.0, 28.0);
+            let label = if status.playing { "Pause" } else { "Lecture" };
+            if ui
+                .add_enabled(status.has_content, Button::new(label).min_size(size))
+                .on_hover_text("Espace")
+                .clicked()
+            {
+                self.toggle_playback(status.playing);
+            }
+            if ui
+                .add_enabled(status.has_content, Button::new("Stop").min_size(size))
+                .clicked()
+            {
+                self.send([Command::Pause, Command::Seek(0)]);
+            }
+
+            let tempo = &mut self.document.project.tempo;
+            let musical = MusicalPosition::from_seconds(status.playhead, *tempo);
+            ui.monospace(format!(
+                "{}  {:>4}.{}",
+                format_time(status.playhead),
+                musical.bar,
+                musical.beat
+            ));
+            ui.add(
+                DragValue::new(tempo)
+                    .range(MIN_TEMPO..=MAX_TEMPO)
+                    .speed(0.5)
+                    .max_decimals(1)
+                    .suffix(" BPM"),
+            );
+
+            ui.separator();
+            if ui
+                .add_enabled(self.session.is_some(), Button::new("Ajouter des pistes…"))
+                .clicked()
+                && let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("Audio", &AUDIO_EXTENSIONS)
+                    .pick_files()
+            {
+                self.receive_files(ui.ctx(), paths);
+            }
+
+            ui.separator();
+            ui.label("Zoom");
+            if ui.button("−").clicked() {
+                self.timeline.zoom(1.0 / ZOOM_STEP);
+            }
+            if ui.button("+").clicked() {
+                self.timeline.zoom(ZOOM_STEP);
+            }
+            if ui.button("Ajuster").clicked() {
+                self.timeline.fit(self.document.project.end());
+            }
+            action
+        })
+        .inner
+    }
+
+    fn master(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Volume général");
+            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 400.0);
+            gain_slider(ui, &mut self.document.project.master_db);
+        });
+        self.master_meter.show(ui);
+    }
+
+    fn status(&mut self, ui: &mut Ui) {
+        let mut restart = false;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(session) = &self.session {
+                let info = session.output.info();
+                ui.weak(format!(
+                    "{} · {} Hz · {} canaux · {} · coupures : {}",
+                    info.device,
+                    info.sample_rate,
+                    info.channels,
+                    info.format,
+                    session.output.xruns()
+                ));
+                if let Some(fault) = session.output.fault() {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("Audio : {fault}."));
+                    restart = ui.button("Relancer l'audio").clicked();
+                }
+            } else {
+                restart = ui.button("Relancer l'audio").clicked();
+            }
+            if self.session.is_some() && self.media.pending() > 0 {
+                ui.spinner();
+                ui.label(format!("Chargement : {} fichier(s)", self.media.pending()));
+            }
+            if self.export.is_some() {
+                ui.spinner();
+                ui.label("Export en cours");
+            }
+            match &self.notice {
+                Some(Notice::Info(text)) => {
+                    ui.label(text);
+                }
+                Some(Notice::Error(text)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
+                None => {}
+            }
+        });
+        if restart {
+            self.open_session();
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &Context) {
+        let Some(leave) = self.confirm.clone() else {
+            return;
+        };
+        let modal = Modal::new(Id::unique("confirm")).show(ctx, |ui| {
+            ui.heading("Enregistrer les modifications ?");
+            ui.label(format!(
+                "« {} » a été modifié. Sans enregistrement, ces changements seront perdus.",
+                self.project_name()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Enregistrer").clicked() && self.save(false) {
+                    self.confirm = None;
+                    self.leave_now(ctx, leave.clone());
+                }
+                if ui.button("Ne pas enregistrer").clicked() {
+                    self.confirm = None;
+                    self.leave_now(ctx, leave.clone());
+                }
+                if ui.button("Rester ici").clicked() {
+                    self.confirm = None;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.confirm = None;
+        }
+    }
+
+    /// Relève ce que le moteur a publié depuis la dernière image.
+    fn poll_engine(&mut self) -> Status {
+        let Some(session) = &mut self.session else {
+            return Status::default();
+        };
+        session.engine.collect_garbage();
+        let now = Instant::now();
+        let peaks = session.engine.drain_meters();
+        self.master_meter.update(peaks.master, now);
+        for (meter, peak) in self.track_meters.iter_mut().zip(peaks.tracks) {
+            meter.update(peak, now);
+        }
+        let transport = session.engine.transport();
+        Status {
+            playing: transport.playing,
+            has_content: transport.content_end > 0,
+            playhead: transport.playhead as f64 / f64::from(session.engine.sample_rate()),
+        }
+    }
+
+    /// Raccourcis clavier, relevés avant les widgets : sinon Espace activerait
+    /// aussi le bouton qui a le focus.
+    fn shortcuts(&mut self, ctx: &Context, status: Status) -> Option<Action> {
+        if self.confirm.is_some() || ctx.text_edit_focused() {
+            return None;
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
+            self.toggle_playback(status.playing);
+        }
+        ctx.input_mut(|input| {
+            SHORTCUTS
+                .iter()
+                .find(|(modifiers, key, _)| input.consume_key(*modifiers, *key))
+                .map(|(_, _, action)| *action)
+        })
+    }
+
+    /// Fige une étape d'annulation et recopie le projet vers le moteur.
+    fn settle(&mut self, ctx: &Context) {
+        let busy = ctx.input(|input| input.pointer.any_down()) || ctx.text_edit_focused();
+        if !busy {
+            self.document.commit();
+        }
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let project = &self.document.project;
+        session
+            .engine
+            .set_master_gain(fader_gain(project.master_db));
+        let engine = &mut session.engine;
+        let updated = session
+            .sync
+            .update(project, &self.media, !busy, |command| engine.send(command));
+        if let Err(error) = updated {
+            self.fail(error.to_string());
+        }
+    }
+
+    fn update_title(&mut self, ctx: &Context) {
+        let mark = if self.document.is_dirty() { "* " } else { "" };
+        let title = format!("{mark}{} - Rustudio", self.project_name());
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.session.is_some() {
+            let errors = self.media.poll(&ctx);
+            if !errors.is_empty() {
+                self.fail(errors.join(" · "));
+            }
+        }
+        self.finish_imports();
+        self.finish_export();
+        if self.fit_when_loaded && self.media.pending() == 0 {
+            self.fit_when_loaded = false;
+            self.timeline.fit(self.document.project.end());
+        }
+
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            let files = input.raw.dropped_files.iter();
+            files.map(|file| file.path().to_owned()).collect()
+        });
+        if !dropped.is_empty() {
+            self.receive_files(&ctx, dropped);
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.quitting
+            && self.document.is_dirty()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.confirm = Some(Leave::Quit);
+        }
+
+        let status = self.poll_engine();
+        let shortcut = self.shortcuts(&ctx, status);
+
+        let clicked = Panel::top("transport")
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let action = self.toolbar(ui, status);
+                ui.add_space(4.0);
+                action
+            })
+            .inner;
+        Panel::bottom("master").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.master(ui);
+            ui.separator();
+            self.status(ui);
+            ui.add_space(4.0);
+        });
+        let seek = CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+            .show(ui, |ui| {
+                if self.document.project.tracks.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.weak(
+                            "Ajoutez ou déposez des fichiers WAV, MP3 ou FLAC : une piste par fichier.",
+                        )
+                    });
+                    return None;
+                }
+                let playback = Playback {
+                    playing: status.playing,
+                    playhead: status.playhead,
+                };
+                self.timeline.show(
+                    ui,
+                    &mut self.document.project,
+                    &self.media,
+                    &self.track_meters,
+                    playback,
+                )
+            })
+            .inner;
+        if let (Some(time), Some(session)) = (seek, &self.session) {
+            let frame = time * f64::from(session.engine.sample_rate());
+            self.send([Command::Seek(frame as u64)]);
+        }
+        if let Some(action) = shortcut.or(clicked) {
+            self.run(&ctx, action, status.playhead);
+        }
+        self.confirm_dialog(&ctx);
+
+        self.settle(&ctx);
+        self.update_title(&ctx);
+
+        let meters_moving =
+            self.master_meter.is_moving() || self.track_meters.iter().any(PeakMeter::is_moving);
+        if status.playing || meters_moving {
+            // Cadencé par la synchronisation verticale.
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(IDLE_REFRESH);
+        }
+    }
+}
+
+fn format_time(seconds: f64) -> String {
+    let tenths = (seconds * 10.0) as u64;
+    format!(
+        "{:02}:{:02}.{}",
+        tenths / 600,
+        tenths / 10 % 60,
+        tenths % 10
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_formatted() {
+        assert_eq!(format_time(0.0), "00:00.0");
+        assert_eq!(format_time(83.45), "01:23.4");
+    }
+}

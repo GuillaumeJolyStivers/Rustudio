@@ -1,0 +1,196 @@
+use std::sync::Arc;
+
+use crate::clip::AudioClip;
+
+/// Fondu appliqué aux bords créés par une coupe ou un rognage.
+const EDGE_FADE_FRAMES: usize = 128;
+
+/// Portion d'un clip placée sur la timeline. Positions en échantillons.
+#[derive(Debug, Clone)]
+pub struct Region {
+    pub clip: Arc<AudioClip>,
+    /// Position sur la timeline.
+    pub start: u64,
+    /// Premier échantillon lu dans le clip.
+    pub offset: usize,
+    pub length: usize,
+}
+
+impl Region {
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.length as u64)
+    }
+
+    /// Vrai si `next` prolonge exactement cette région (clip coupé en deux).
+    /// Un échantillon d'écart est toléré : il vient des arrondis.
+    fn continues_into(&self, next: &Region) -> bool {
+        Arc::ptr_eq(&self.clip, &next.clip)
+            && next.start.abs_diff(self.end()) <= 1
+            && next.offset.abs_diff(self.offset + self.length) <= 1
+    }
+}
+
+#[derive(Debug)]
+struct PlacedRegion {
+    region: Region,
+    fade_in: bool,
+    fade_out: bool,
+}
+
+/// Contenu d'une piste, immuable : modifier une piste, c'est lui donner une
+/// nouvelle liste. Les régions qui se chevauchent sont additionnées.
+#[derive(Debug)]
+pub struct Playlist {
+    regions: Vec<PlacedRegion>,
+    end: u64,
+}
+
+impl Playlist {
+    /// Ramène chaque région aux limites de son clip et choisit les fondus de bord :
+    /// aucun aux extrémités naturelles d'un fichier ni entre deux moitiés
+    /// restées jointives, pour que couper un clip soit inaudible.
+    pub fn new(mut regions: Vec<Region>) -> Self {
+        for region in &mut regions {
+            region.offset = region.offset.min(region.clip.frames());
+            region.length = region.length.min(region.clip.frames() - region.offset);
+        }
+        regions.retain(|region| region.length > 0);
+        let placed = regions
+            .iter()
+            .map(|region| PlacedRegion {
+                fade_in: region.offset > 0
+                    && !regions.iter().any(|other| other.continues_into(region)),
+                fade_out: region.offset + region.length < region.clip.frames()
+                    && !regions.iter().any(|other| region.continues_into(other)),
+                region: region.clone(),
+            })
+            .collect();
+        Self {
+            regions: placed,
+            end: regions.iter().map(Region::end).max().unwrap_or(0),
+        }
+    }
+
+    /// Un clip entier, à partir de `start`.
+    pub fn single(clip: Arc<AudioClip>, start: u64) -> Self {
+        let length = clip.frames();
+        Self::new(vec![Region {
+            clip,
+            start,
+            offset: 0,
+            length,
+        }])
+    }
+
+    /// Première position après la dernière région.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Ajoute aux tampons ce qui recouvre le bloc commençant à `position`.
+    /// Renvoie faux si rien ne le recouvre. Temps réel.
+    pub(crate) fn render(&self, position: u64, left: &mut [f32], right: &mut [f32]) -> bool {
+        let block_end = position.saturating_add(left.len() as u64);
+        let mut found = false;
+        for placed in &self.regions {
+            let region = &placed.region;
+            let from = position.max(region.start);
+            let to = block_end.min(region.end());
+            if from >= to {
+                continue;
+            }
+            found = true;
+
+            let first = (from - region.start) as usize;
+            let count = (to - from) as usize;
+            let target = (from - position) as usize;
+            let source = region.offset + first;
+            let output = left[target..target + count]
+                .iter_mut()
+                .zip(&mut right[target..target + count]);
+            let input = region.clip.left()[source..source + count]
+                .iter()
+                .zip(&region.clip.right()[source..source + count]);
+            for (index, ((out_left, out_right), (in_left, in_right))) in
+                output.zip(input).enumerate()
+            {
+                let gain = placed.edge_gain(first + index);
+                *out_left += in_left * gain;
+                *out_right += in_right * gain;
+            }
+        }
+        found
+    }
+}
+
+impl PlacedRegion {
+    #[inline]
+    fn edge_gain(&self, frame: usize) -> f32 {
+        let ramp = |distance: usize| (distance as f32 / EDGE_FADE_FRAMES as f32).min(1.0);
+        let mut gain = 1.0;
+        if self.fade_in {
+            gain *= ramp(frame);
+        }
+        if self.fade_out {
+            gain *= ramp(self.region.length - 1 - frame);
+        }
+        gain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(clip: &Arc<AudioClip>, start: u64, offset: usize, length: usize) -> Region {
+        Region {
+            clip: Arc::clone(clip),
+            start,
+            offset,
+            length,
+        }
+    }
+
+    fn render(playlist: &Playlist, frames: usize) -> Vec<f32> {
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        playlist.render(0, &mut left, &mut right);
+        assert_eq!(left, right);
+        left
+    }
+
+    #[test]
+    fn splitting_a_clip_changes_nothing() {
+        let samples: Vec<f32> = (0..2_000).map(|i| (i as f32 * 0.05).sin()).collect();
+        let clip = Arc::new(AudioClip::mono(samples));
+        let whole = render(&Playlist::single(Arc::clone(&clip), 100), 2_500);
+        let halves = vec![region(&clip, 100, 0, 700), region(&clip, 800, 700, 1_300)];
+        assert_eq!(render(&Playlist::new(halves), 2_500), whole);
+    }
+
+    #[test]
+    fn trimmed_edges_are_faded() {
+        let clip = Arc::new(AudioClip::mono(vec![1.0; 2_000]));
+        let output = render(&Playlist::new(vec![region(&clip, 0, 500, 1_000)]), 1_100);
+        let step = output
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(step < 0.01, "saut de {step}");
+        assert_eq!(output[500], 1.0);
+        assert_eq!(output[1_000], 0.0);
+    }
+
+    #[test]
+    fn overlaps_add_up_and_bounds_are_clamped() {
+        let clip = Arc::new(AudioClip::mono(vec![0.25; 100]));
+        let playlist = Playlist::new(vec![
+            region(&clip, 0, 0, 5_000),
+            region(&clip, 50, 0, 100),
+            region(&clip, 0, 900, 10),
+        ]);
+        assert_eq!(playlist.end(), 150);
+        let output = render(&playlist, 200);
+        assert_eq!((output[49], output[50], output[100]), (0.25, 0.5, 0.25));
+        assert_eq!(output[150], 0.0);
+    }
+}

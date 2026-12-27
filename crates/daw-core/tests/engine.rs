@@ -1,0 +1,339 @@
+//! Comportement du moteur vu de l'extérieur. Chaque appel à `process` est exécuté
+//! sous `assert_no_alloc` : la moindre allocation ou libération avorte le test.
+
+use std::sync::Arc;
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use daw_core::{
+    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, create_engine, render_offline,
+};
+
+#[global_allocator]
+static ALLOCATOR: AllocDisabler = AllocDisabler;
+
+const SAMPLE_RATE: u32 = 48_000;
+/// Plus long que le fondu de 5 ms (240 échantillons) et que les lissages de 10 ms.
+const SETTLE: usize = 9_600;
+
+fn engine() -> (EngineHandle, AudioProcessor) {
+    create_engine(SAMPLE_RATE)
+}
+
+fn render(processor: &mut AudioProcessor, frames: usize) -> (Vec<f32>, Vec<f32>) {
+    let (mut left, mut right) = (vec![9.0; frames], vec![9.0; frames]);
+    assert_no_alloc(|| processor.process(&mut left, &mut right));
+    (left, right)
+}
+
+fn constant(value: f32, frames: usize) -> Arc<AudioClip> {
+    Arc::new(AudioClip::mono(vec![value; frames]))
+}
+
+fn set_clip(handle: &mut EngineHandle, track: usize, clip: Arc<AudioClip>) {
+    handle
+        .send(Command::SetPlaylist {
+            track,
+            playlist: Some(Arc::new(Playlist::single(clip, 0))),
+        })
+        .unwrap();
+}
+
+fn largest_step(samples: &[f32]) -> f32 {
+    samples
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn silent_until_play_then_reproduces_the_clip() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 100_000));
+    assert!(render(&mut processor, 512).0.iter().all(|s| *s == 0.0));
+
+    handle.send(Command::Play).unwrap();
+    let (left, right) = render(&mut processor, SETTLE);
+    assert!(largest_step(&left) < 0.01, "fondu d'entrée sans clic");
+    assert!((left[SETTLE - 1] - 0.5).abs() < 1.0e-4);
+    assert!((right[SETTLE - 1] - 0.5).abs() < 1.0e-4);
+    assert_eq!(handle.transport().playhead, SETTLE as u64);
+}
+
+#[test]
+fn pause_fades_out_and_holds_the_playhead() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 100_000));
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, SETTLE);
+
+    handle.send(Command::Pause).unwrap();
+    let (left, _) = render(&mut processor, 1_024);
+    assert!(largest_step(&left) < 0.01);
+    assert_eq!(left[1_023], 0.0);
+    let paused_at = handle.transport().playhead;
+    render(&mut processor, 1_024);
+    assert_eq!(handle.transport().playhead, paused_at);
+    assert!(!handle.transport().playing);
+}
+
+#[test]
+fn seek_while_playing_does_not_click() {
+    let (mut handle, mut processor) = engine();
+    let mut samples = vec![0.5; 50_000];
+    samples.resize(100_000, -0.5);
+    set_clip(&mut handle, 0, Arc::new(AudioClip::mono(samples)));
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, SETTLE);
+
+    handle.send(Command::Seek(60_000)).unwrap();
+    let (left, _) = render(&mut processor, 2_048);
+    assert!(largest_step(&left) < 0.01);
+    assert!((left[2_047] + 0.5).abs() < 1.0e-4);
+    let transport = handle.transport();
+    assert!(transport.playing && transport.playhead > 60_000);
+}
+
+#[test]
+fn stops_at_the_end_and_restarts_from_zero() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 1_000));
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 2_000);
+    assert!(left[1_000..].iter().all(|s| *s == 0.0));
+    let transport = handle.transport();
+    assert!(!transport.playing);
+    assert_eq!(transport.playhead, 1_000);
+
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 256);
+    assert_eq!(handle.transport().playhead, 256);
+}
+
+#[test]
+fn play_without_content_does_nothing() {
+    let (mut handle, mut processor) = engine();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 256);
+    assert!(!handle.transport().playing);
+}
+
+#[test]
+fn tracks_are_summed_with_gain_pan_and_mute() {
+    let (mut handle, mut processor) = engine();
+    for (track, value) in [(0, 0.4), (1, 0.2), (2, 0.9)] {
+        set_clip(&mut handle, track, constant(value, 100_000));
+    }
+    for command in [
+        Command::SetTrackGain {
+            track: 0,
+            gain: 0.5,
+        },
+        Command::SetTrackPan {
+            track: 1,
+            pan: -1.0,
+        },
+        Command::SetTrackMute {
+            track: 2,
+            muted: true,
+        },
+        Command::Play,
+    ] {
+        handle.send(command).unwrap();
+    }
+    let (left, right) = render(&mut processor, SETTLE);
+    assert!((left[SETTLE - 1] - 0.4).abs() < 1.0e-3);
+    assert!((right[SETTLE - 1] - 0.2).abs() < 1.0e-3);
+}
+
+#[test]
+fn solo_silences_other_tracks_but_not_mute() {
+    let (mut handle, mut processor) = engine();
+    for (track, value) in [(0, 0.1), (1, 0.2), (2, 0.4)] {
+        set_clip(&mut handle, track, constant(value, 1_000_000));
+    }
+    handle.send(Command::Play).unwrap();
+    let mut level_after = |command: Command| {
+        handle.send(command).unwrap();
+        render(&mut processor, SETTLE).0[SETTLE - 1]
+    };
+    let solo = |track, soloed| Command::SetTrackSolo { track, soloed };
+    let mute = |track, muted| Command::SetTrackMute { track, muted };
+    let close = |level: f32, expected: f32| assert!((level - expected).abs() < 1.0e-3, "{level}");
+    close(level_after(solo(0, true)), 0.1);
+    close(level_after(solo(1, true)), 0.3);
+    close(level_after(mute(1, true)), 0.1);
+    close(level_after(solo(0, false)), 0.0);
+    close(level_after(solo(1, false)), 0.5);
+}
+
+#[test]
+fn each_track_has_its_own_meter() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 100_000));
+    set_clip(&mut handle, 15, constant(0.25, 100_000));
+    handle
+        .send(Command::SetTrackPan {
+            track: 15,
+            pan: 1.0,
+        })
+        .unwrap();
+    handle.set_master_gain(0.5);
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, SETTLE);
+    handle.drain_meters();
+    render(&mut processor, SETTLE);
+    let meters = handle.drain_meters();
+    let close = |peak: [f32; 2], expected: [f32; 2]| {
+        assert!(
+            (peak[0] - expected[0]).abs() < 1.0e-3 && (peak[1] - expected[1]).abs() < 1.0e-3,
+            "{peak:?}"
+        );
+    };
+    close(meters.tracks[0], [0.5, 0.5]);
+    close(meters.tracks[15], [0.0, 0.25]);
+    close(meters.tracks[1], [0.0, 0.0]);
+    close(meters.master, [0.25, 0.375]);
+}
+
+#[test]
+fn clips_start_at_their_timeline_position() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.0, 10_000));
+    handle
+        .send(Command::SetPlaylist {
+            track: 1,
+            playlist: Some(Arc::new(Playlist::single(constant(0.5, 1_000), 5_000))),
+        })
+        .unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 8_000);
+    assert_eq!(left[4_999], 0.0);
+    assert!((left[5_000] - 0.5).abs() < 1.0e-4);
+    assert!((left[5_999] - 0.5).abs() < 1.0e-4);
+    assert_eq!(left[6_000], 0.0);
+}
+
+#[test]
+fn master_gain_is_smoothed() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(1.0, 100_000));
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, SETTLE);
+    handle.set_master_gain(0.0);
+    let (left, _) = render(&mut processor, SETTLE);
+    assert!(largest_step(&left) < 0.01);
+    assert_eq!(left[SETTLE - 1], 0.0);
+}
+
+#[test]
+fn meters_report_peaks_even_when_the_queue_overflowed() {
+    let (mut handle, mut processor) = engine();
+    // Une seule crête, tardive, après des secondes sans lecture côté UI.
+    let mut samples = vec![0.1; 480_000];
+    samples[400_000] = -1.5;
+    set_clip(&mut handle, 0, Arc::new(AudioClip::mono(samples)));
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 410_000);
+    assert!(handle.drain_meters().master[0] < 0.2, "file pleine");
+    render(&mut processor, 1_024);
+    assert!((handle.drain_meters().master[0] - 1.5).abs() < 1.0e-3);
+}
+
+#[test]
+fn invalid_samples_never_reach_the_output() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(f32::NAN, 10_000));
+    handle.send(Command::Play).unwrap();
+    assert!(render(&mut processor, 1_024).0.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn replaced_clips_are_freed_by_the_control_thread() {
+    let (mut handle, mut processor) = engine();
+    let first = constant(0.5, 100_000);
+    let weak = Arc::downgrade(&first);
+    set_clip(&mut handle, 0, first);
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, SETTLE);
+
+    set_clip(&mut handle, 0, constant(0.1, 100_000));
+    render(&mut processor, 1_024);
+    assert!(weak.upgrade().is_some(), "rendu, mais pas encore détruit");
+    handle.collect_garbage();
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn unknown_track_returns_its_clip_and_full_garbage_blocks_nothing() {
+    let (mut handle, mut processor) = engine();
+    let clip = constant(0.5, 10);
+    for _ in 0..200 {
+        set_clip(&mut handle, 99, Arc::clone(&clip));
+    }
+    render(&mut processor, 2_048);
+    assert_eq!(
+        Arc::strong_count(&clip),
+        201,
+        "rien n'est libéré par l'audio"
+    );
+    // La file de retour en contient 64 : le reste attend que l'UI la vide.
+    for remaining in [137, 73, 9, 1] {
+        handle.collect_garbage();
+        assert_eq!(Arc::strong_count(&clip), remaining);
+        render(&mut processor, 256);
+    }
+}
+
+#[test]
+fn control_and_audio_threads_run_concurrently() {
+    let (mut handle, mut processor) = engine();
+    let audio = std::thread::spawn(move || {
+        let (mut left, mut right) = (vec![0.0; 480], vec![0.0; 480]);
+        for _ in 0..5_000 {
+            assert_no_alloc(|| processor.process(&mut left, &mut right));
+            assert!(left.iter().chain(&right).all(|s| s.abs() <= 1.0));
+        }
+    });
+    let mut step = 0_u64;
+    while !audio.is_finished() {
+        step += 1;
+        handle.set_master_gain((step % 10) as f32 / 10.0);
+        // Une file momentanément pleine est normale ici : on martèle le moteur.
+        let _ = handle.send(match step % 4 {
+            0 => Command::Play,
+            1 => Command::Seek(step % 5_000),
+            2 => Command::Pause,
+            _ => Command::SetPlaylist {
+                track: 0,
+                playlist: Some(Arc::new(Playlist::single(constant(0.5, 5_000), 0))),
+            },
+        });
+        handle.drain_meters();
+    }
+    audio.join().unwrap();
+}
+
+#[test]
+fn offline_render_is_exact_and_complete() {
+    let ramp: Vec<f32> = (0..5_000).map(|i| i as f32 / 10_000.0 + 0.1).collect();
+    let clip = Arc::new(AudioClip::mono(ramp.clone()));
+    let setup = [
+        Command::SetPlaylist {
+            track: 0,
+            playlist: Some(Arc::new(Playlist::single(clip, 0))),
+        },
+        Command::SetTrackGain {
+            track: 0,
+            gain: 0.5,
+        },
+    ];
+    let mut output = Vec::new();
+    render_offline(SAMPLE_RATE, setup, 2.0, |left, right| {
+        assert_eq!(left, right);
+        output.extend_from_slice(left);
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    // Ni fondu de départ, ni lissage : les gains 0,5 et 2 se compensent.
+    assert_eq!(output, ramp);
+}

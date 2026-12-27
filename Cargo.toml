@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/daw-core", "crates/daw-io", "crates/daw-ui"]
+default-members = ["crates/daw-ui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+daw-core = { path = "crates/daw-core" }
+daw-io = { path = "crates/daw-io" }
+
+# File SPSC wait-free, sans dépendance.
+rtrb = "0.3.6"
+# Abandonne le processus si le callback alloue (builds debug uniquement).
+assert_no_alloc = "1.1.2"
+
+# `realtime` : priorité temps réel du thread audio (MMCSS sous Windows).
+cpal = { version = "0.18.2", features = ["realtime"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "flac", "id3v1", "id3v2", "opt-simd"] }
+hound = "3.5"
+rubato = "5.1.1"
+
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.dev]
+opt-level = 1
+
+# Décodage, rééchantillonnage et rendu UI restent rapides en debug.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

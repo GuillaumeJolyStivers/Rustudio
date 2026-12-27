@@ -1,0 +1,23 @@
+[package]
+name = "daw-ui"
+description = "Interface graphique egui et binaire de l'application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustudio"
+path = "src/main.rs"
+
+[dependencies]
+daw-core.workspace = true
+daw-io.workspace = true
+assert_no_alloc.workspace = true
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

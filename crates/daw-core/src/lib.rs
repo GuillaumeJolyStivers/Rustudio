@@ -1,0 +1,25 @@
+//! Moteur audio temps réel, indépendant de toute I/O et de toute interface.
+//!
+//! [`create_engine`] renvoie deux moitiés :
+//! - [`EngineHandle`], côté contrôle (UI) : envoie des commandes, lit les vumètres ;
+//! - [`AudioProcessor`], côté audio : déplacé dans le callback, il n'alloue jamais,
+//!   ne prend aucun verrou et ne libère aucune mémoire.
+
+mod clip;
+pub mod dsp;
+mod engine;
+mod meter;
+mod offline;
+mod playlist;
+mod track;
+mod transport;
+
+pub use clip::AudioClip;
+pub use engine::{
+    AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_TRACKS, TransportSnapshot,
+    create_engine,
+};
+pub use meter::{MeterFrame, StereoPeak};
+pub use offline::render_offline;
+pub use playlist::{Playlist, Region};
+pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};

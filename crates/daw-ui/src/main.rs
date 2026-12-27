@@ -1,0 +1,39 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod document;
+mod media;
+mod peak_meter;
+mod project;
+mod strip;
+mod sync;
+mod timeline;
+mod waveform;
+
+use std::path::PathBuf;
+
+use app::App;
+use eframe::egui;
+
+/// En debug, `assert_no_alloc` surveille le vrai callback audio : une allocation
+/// y abandonne immédiatement le processus.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+fn main() -> eframe::Result {
+    // `rustudio a.wav b.mp3` crée une piste par fichier ; un fichier `.rustudio`
+    // est ouvert comme projet.
+    let initial_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1100.0, 640.0])
+            .with_min_inner_size([720.0, 360.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Rustudio",
+        options,
+        Box::new(move |context| Ok(Box::new(App::new(&context.egui_ctx, initial_files)))),
+    )
+}

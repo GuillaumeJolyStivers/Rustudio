@@ -1,0 +1,138 @@
+//! Projet ouvert : contenu, historique d'annulation et état d'enregistrement.
+
+use std::path::{Path, PathBuf};
+
+use crate::project::Project;
+
+const HISTORY_LIMIT: usize = 200;
+
+#[derive(Default)]
+pub struct Document {
+    pub project: Project,
+    path: Option<PathBuf>,
+    /// Contenu du fichier sur disque.
+    saved: Project,
+    /// Dernier état enregistré dans l'historique.
+    committed: Project,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+}
+
+impl Document {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let project = Project::load(&path)?;
+        Ok(Self {
+            path: Some(path),
+            saved: project.clone(),
+            committed: project.clone(),
+            project,
+            ..Default::default()
+        })
+    }
+
+    pub fn save(&mut self, path: PathBuf) -> Result<(), String> {
+        self.project.save(&path)?;
+        self.saved = self.project.clone();
+        self.path = Some(path);
+        Ok(())
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.project != self.saved
+    }
+
+    /// À appeler à chaque image où aucun geste n'est en cours : tout ce qui a
+    /// changé depuis le dernier appel forme une seule étape d'annulation.
+    pub fn commit(&mut self) {
+        if self.project == self.committed {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.committed, self.project.clone());
+        self.undo.push(previous);
+        if self.undo.len() > HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty() || self.project != self.committed
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) {
+        self.commit();
+        if let Some(previous) = self.undo.pop() {
+            self.redo
+                .push(std::mem::replace(&mut self.committed, previous));
+            self.project = self.committed.clone();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.commit();
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.committed, next));
+            self.project = self.committed.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gesture_is_one_step_and_editing_clears_redo() {
+        let mut document = Document::default();
+        // Un glissement : beaucoup de valeurs, un seul relâchement.
+        for tempo in 121..=140 {
+            document.project.tempo = tempo as f32;
+        }
+        document.commit();
+        document.project.tempo = 90.0;
+        document.commit();
+        document.commit();
+
+        document.undo();
+        assert_eq!(document.project.tempo, 140.0);
+        document.undo();
+        assert_eq!(document.project.tempo, 120.0);
+        assert!(!document.can_undo() && !document.is_dirty());
+        document.undo();
+        document.redo();
+        assert_eq!(document.project.tempo, 140.0);
+        assert!(document.can_redo() && document.is_dirty());
+
+        document.project.tempo = 60.0;
+        document.commit();
+        assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn undoing_back_to_the_saved_state_is_clean() {
+        let path = std::env::temp_dir().join(format!("rustudio-{}.rustudio", std::process::id()));
+        let mut document = Document::default();
+        document.project.tempo = 100.0;
+        document.commit();
+        document.save(path.clone()).unwrap();
+        assert!(!document.is_dirty());
+        document.project.tempo = 110.0;
+        assert!(document.is_dirty());
+        document.undo();
+        assert!(!document.is_dirty());
+
+        let reopened = Document::open(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        let reopened = reopened.unwrap();
+        assert_eq!(reopened.project.tempo, 100.0);
+        assert!(!reopened.is_dirty() && !reopened.can_undo());
+    }
+}
