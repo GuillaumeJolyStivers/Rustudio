@@ -31,6 +31,8 @@ jobs:
       - name: Bibliothèques système
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Version de Rust
+        run: rustc --version
       - uses: Swatinem/rust-cache@v2
       - name: Mise en forme
         if: runner.os == 'Linux'
@@ -38,4 +40,6 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
+        # Même si Clippy échoue : un seul envoi montre tous les problèmes.
+        if: "!cancelled()"
         run: cargo test --locked --workspace --no-fail-fast

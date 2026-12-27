@@ -751,7 +751,7 @@ impl PianoRoll {
                 let row = grid.with_min_y(top).with_max_y(top + ROW_HEIGHT);
                 painter.rect_filled(row, CornerRadius::ZERO, line.gamma_multiply(0.3));
             }
-            if pitch % 12 == 0 {
+            if pitch.is_multiple_of(12) {
                 painter.hline(grid.x_range(), top + ROW_HEIGHT, (1.0, line));
             }
         }
@@ -857,7 +857,7 @@ impl PianoRoll {
             Color32::from_gray(240)
         };
         painter.rect_filled(key.shrink2(vec2(0.0, 0.5)), CornerRadius::ZERO, color);
-        if pitch % 12 == 0 {
+        if pitch.is_multiple_of(12) {
             painter.text(
                 key.right_center() - vec2(3.0, 0.0),
                 Align2::RIGHT_CENTER,
