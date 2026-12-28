@@ -235,6 +235,12 @@ impl Media {
         self.variant(&clip.source, clip.stretch.shape())
     }
 
+    /// Durée du fichier d'un clip, une fois étiré.
+    pub fn sound_of(&self, clip: &Clip) -> Option<f64> {
+        let audio = self.get(&clip.source)?;
+        Some(audio.duration() * clip.stretch.ratio)
+    }
+
     /// Vrai si seul l'étirement du clip manque encore.
     pub fn is_stretching(&self, clip: &Clip) -> bool {
         let shape = clip.stretch.shape();

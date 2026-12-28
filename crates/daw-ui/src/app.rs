@@ -35,7 +35,7 @@ use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
 use crate::templates::{Kind, Templates};
 use crate::tempo;
-use crate::timeline::{Playback, Timeline};
+use crate::timeline::{self, Playback, Timeline};
 use crate::updates::Updates;
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
@@ -142,6 +142,7 @@ enum Action {
     Undo,
     Redo,
     Split,
+    Crossfade,
     Cut,
     Copy,
     Paste,
@@ -175,7 +176,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 21] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 22] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -203,6 +204,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 21] = [
     (Modifiers::NONE, Key::R, Action::Record),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::NONE, Key::S, Action::Split),
+    (Modifiers::NONE, Key::X, Action::Crossfade),
     (Modifiers::NONE, Key::Delete, Action::Delete),
     (Modifiers::NONE, Key::Backspace, Action::Delete),
 ];
@@ -1709,6 +1711,12 @@ impl App {
             Action::Undo => self.document.undo(),
             Action::Redo => self.document.redo(),
             Action::Split => project.split_at(playhead, selected),
+            Action::Crossfade => {
+                let media = &self.media;
+                if project.crossfade(selected, |clip| media.sound_of(clip)) == 0 {
+                    self.fail("Aucun fondu à faire : choisissez deux clips audio qui se touchent, et dont le son continue au-delà de leur jonction.");
+                }
+            }
             Action::Cut | Action::Copy if !selected.is_empty() => {
                 self.clipboard = project.copy(selected);
                 // egui n'annonce « coller » que si le presse-papiers du système
@@ -1932,7 +1940,17 @@ impl App {
                 "S",
                 Action::Split,
             );
+            item(ui, has_selection, "Fondu enchaîné", "X", Action::Crossfade);
             item(ui, true, "Poser un repère", "Maj+M", Action::AddMarker);
+            let has_region = project.loop_range.is_set();
+            ui.add_enabled_ui(has_region, |ui| {
+                ui.menu_button("Mesures de la région", |ui| {
+                    let edit = timeline::region_menu(ui, project);
+                    self.timeline.arrange = edit.or(self.timeline.arrange);
+                })
+                .response
+                .on_disabled_hover_text("Tracez d'abord une région au-dessus de la règle");
+            });
             ui.separator();
             item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
             item(
@@ -2649,6 +2667,15 @@ impl eframe::App for App {
         }
         if let Some(rank) = started {
             self.run(&ctx, Action::NewFrom(rank), status.playhead);
+        }
+        if std::mem::take(&mut self.timeline.crossfade) {
+            self.run(&ctx, Action::Crossfade, status.playhead);
+        }
+        if let Some(edit) = self.timeline.arrange.take() {
+            self.notice = Some(match self.document.project.arrange(edit) {
+                Ok(text) => Notice::Info(text),
+                Err(error) => Notice::Error(error),
+            });
         }
         if let Some(index) = self.timeline.duplicate.take() {
             let project = &mut self.document.project;

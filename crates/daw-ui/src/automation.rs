@@ -124,7 +124,7 @@ impl Target {
 }
 
 impl PluginAutomation {
-    fn scale(&self) -> Scale {
+    pub fn scale(&self) -> Scale {
         Scale {
             min: self.min,
             max: self.max,

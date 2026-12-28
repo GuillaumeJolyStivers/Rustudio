@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod arrange;
 mod audio_panel;
 mod automation;
 mod collect;
@@ -12,6 +13,7 @@ mod drums;
 mod export;
 mod folders;
 mod harmony;
+mod joints;
 mod kit;
 mod loudness_meter;
 mod media;

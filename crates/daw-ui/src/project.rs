@@ -44,7 +44,7 @@ pub const MIN_LOOP_SECONDS: f64 = 0.05;
 /// Durée minimale d'une note.
 pub const MIN_NOTE_SECONDS: f64 = 0.01;
 /// Position maximale acceptée à l'ouverture d'un projet : une journée.
-const MAX_START_SECONDS: f64 = 86_400.0;
+pub const MAX_START_SECONDS: f64 = 86_400.0;
 
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
 /// 6 : contrôleurs MIDI. 7 : automation.

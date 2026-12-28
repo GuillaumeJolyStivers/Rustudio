@@ -37,6 +37,7 @@
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, application fermée ou déjà ouverte ; avis de nouvelle version, une recherche par jour au plus, sans téléchargement ; mise à jour par-dessus l'ancienne version sans perte de réglage ; réglages lus champ par champ et écrits sans risque de coupure. Paquets toujours non signés, faute de certificats |
 | 32. Pistes organisées | Douze couleurs, reprises par les clips ; piste dupliquée avec ses clips, ses effets, ses plugins et leurs réglages ; dossiers à replier, à déplacer en bloc, à rendre muets ou solo d'un clic, dont les clips restent visibles en réduction ; modèles de piste, avec leurs bus, et de projet, dont deux fournis. Un projet de 40 pistes repliées tient dans la fenêtre d'origine, et un morceau part d'un modèle en deux clics |
 | 33. Boîte à rythme | Un même motif en grille ou en cercle : une ligne ou un anneau par son, chacun avec son nombre de pas ; frappes posées d'un clic ou en glissant, réparties régulièrement, décalées en tournant. Force, chance et roulement par frappe, swing, plusieurs motifs par piste et leurs variantes, retouche pendant la lecture. Le clip se cale sur le cycle complet, se répète en s'allongeant et peut redevenir un clip de notes. Faite avant l'étape 32 |
+| 34. Arrangement | Mesures insérées ou retirées depuis la règle ; partie entre deux repères, ou région tracée, à répéter, copier, déplacer ou retirer d'un clic droit ; clip répété en tirant son coin ; fondu enchaîné entre deux clips audio voisins, réglable en tirant. Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
 
 ## À valider avec du vrai matériel
 
@@ -65,7 +66,6 @@ groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.5 : composer plus vite** | | |
-| 34. Arrangement | Insérer ou retirer des mesures partout à la fois ; copier ou déplacer une partie entre deux repères ; répéter un clip en tirant ; fondu enchaîné entre deux clips audio qui se touchent | Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
 | 35. Sons et rythme | Volet de fichiers avec dossiers favoris et écoute avant dépôt, calée sur le tempo ; swing repris par la quantification des notes ; tempo battu à la main | Une boucle s'écoute dans le tempo du projet en lecture, puis se dépose sans ouvrir l'explorateur |
 | **Version 0.6 : sculpter le son** | | |
 | 36. Effets à la carte | Ordre des effets au choix, plugins compris ; égaliseur à huit bandes dessiné sur le spectre ; chorus, phaser et trémolo ; préréglages pour les effets intégrés | Les projets d'avant sonnent à l'identique, et déplacer un effet pendant la lecture ne claque pas |
@@ -253,6 +253,13 @@ groupe donne une version publiée.
 - Un modèle de piste est un projet d'une piste, avec les bus qu'elle utilise. À l'ajout, un bus
   de même nom sert tel quel, sinon il est créé. Un modèle ne copie pas les fichiers audio :
   les déplacer le casse.
+- Toute opération sur le morceau entier (`arrange.rs`) est une suite de tranches de l'ancien
+  morceau, remises bout à bout. Une tranche garde son tempo et sa mesure : elle bouge d'un
+  bloc en secondes. Ce qui est daté dans `Project` doit être déplacé là aussi.
+- Les parties sont arrondies aux mesures : la suite reste ainsi sur la grille.
+- Un fondu enchaîné n'est pas enregistré à part : deux clips se chevauchent, et leurs fondus
+  durent autant (`joints.rs`). Il prend le son au-delà de la jonction, d'un seul côté s'il
+  le faut. Deux moitiés d'un clip coupé n'en reçoivent pas : le niveau y ferait une bosse.
 - La gamme est enregistrée avec le projet, mais ne change rien au son : seul l'éditeur la lit.
 - Le pas à pas (`steps.rs`) a son propre curseur : la tête de lecture ne dépasse pas la fin du
   projet. Un accord se pose au relâchement de sa dernière touche : une seule annulation, et

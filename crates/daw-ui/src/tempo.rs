@@ -3,6 +3,7 @@
 use daw_core::{MAX_TEMPO, MIN_TEMPO, Signature, TempoMap};
 use eframe::egui::{Button, DragValue, Grid, Ui};
 
+use crate::arrange::{self, Arrange};
 use crate::project::Project;
 
 const UNITS: [u8; 4] = [2, 4, 8, 16];
@@ -43,8 +44,9 @@ pub fn signature_picker(ui: &mut Ui, signature: &mut Signature) -> bool {
     *signature != before
 }
 
-/// Menu de la règle, à la position musicale `at`.
-pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64) {
+/// Menu de la règle, à la position musicale `at`. `bars` : nombre de mesures à ajouter
+/// ou à retirer.
+pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64, bars: &mut usize) -> Option<Arrange> {
     let map = project.tempo_map();
     let section = map.section(at);
     let (mut tempo, mut signature) = (section.tempo, section.signature);
@@ -76,6 +78,8 @@ pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64) {
         project.remove_mark(at);
         ui.close();
     }
+    ui.separator();
+    arrange::bars_menu(ui, &map, nearest_bar(&map, map.seconds(at)), bars)
 }
 
 /// Ce qu'un changement montre sur la règle.

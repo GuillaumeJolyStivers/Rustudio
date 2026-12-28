@@ -20,6 +20,12 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Modèles** : Fichier, « Nouveau depuis un modèle » ; deux sont fournis, et tout projet ou
   toute piste peut en devenir un.
 - **Repères** : endroits nommés au-dessus de la règle, à cliquer, tirer ou renommer.
+- **Arrangement** : clic droit sur un repère pour répéter, copier, déplacer ou retirer la
+  partie qui va jusqu'au suivant ; de même sur une région tracée au-dessus de la règle. Clic
+  droit sur la règle pour insérer ou retirer des mesures. Clips, courbes, tempo et repères
+  suivent ensemble.
+- **Répéter et enchaîner** : tirez le coin en bas à droite d'un clip pour le répéter. X fond
+  l'un dans l'autre deux clips audio qui se touchent.
 - **Projet** : projets récents ; « Rassembler les fichiers » copie à côté du projet tous les
   sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
@@ -125,6 +131,7 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj |
 | → / ← / Retour arrière | Pas à pas : silence ou note plus longue / reculer / effacer le dernier pas |
 | S | Scinder à la tête de lecture |
+| X | Fondu enchaîné entre les clips audio voisins |
 | Ctrl+D | Dupliquer |
 | Ctrl en tirant la fin d'un clip audio | L'étirer au lieu de le rogner |
 | Suppr | Supprimer |

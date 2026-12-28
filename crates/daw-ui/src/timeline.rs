@@ -7,14 +7,16 @@ use std::ops::Range;
 
 use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Id, InputState, Mesh, Painter,
-    PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Id, InputState, Mesh,
+    Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense,
+    Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 
+use crate::arrange::{self, Arrange};
 use crate::automation::{self, Curves, Shown};
 use crate::curve::Point;
 use crate::folders::Spot;
+use crate::joints::Crossed;
 use crate::media::Media;
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
@@ -41,6 +43,8 @@ const FROZEN: Color32 = Color32::from_rgb(120, 190, 235);
 const CLIP_HEADER: f32 = 16.0;
 /// Largeur de la zone de rognage à chaque bord d'un clip.
 const EDGE_WIDTH: f32 = 7.0;
+/// Coin en bas à droite d'un clip, à tirer pour le répéter.
+const REPEAT_SIZE: f32 = 16.0;
 /// Marge au-dessus et au-dessous d'une courbe.
 const CURVE_MARGIN: f32 = 10.0;
 /// Distance à laquelle la souris attrape un point.
@@ -88,6 +92,8 @@ enum DragKind {
     TrimEnd,
     /// Étire tout le clip au lieu de le rogner.
     Stretch,
+    /// Ajoute des copies à la suite.
+    Repeat,
     FadeIn,
     FadeOut,
 }
@@ -100,6 +106,10 @@ struct ClipDrag {
     group: Vec<(usize, Clip)>,
     /// Instant attrapé par la souris.
     grabbed: f64,
+    /// Fondu enchaîné au bord tenu.
+    crossed: Option<Crossed>,
+    /// Copies faites par ce geste.
+    copies: Vec<u64>,
 }
 
 impl ClipDrag {
@@ -152,7 +162,7 @@ impl ClipDrag {
         let original = &self.original;
         *clip = original.clone();
         match self.kind {
-            DragKind::Move => {}
+            DragKind::Move | DragKind::Repeat => {}
             DragKind::TrimStart => {
                 // Sans dépasser le début du fichier ni celui de la timeline.
                 let earliest = (original.start - original.offset).max(0.0);
@@ -340,6 +350,12 @@ pub struct Timeline {
     pub duplicate: Option<usize>,
     /// Piste dont faire un modèle.
     pub template: Option<usize>,
+    /// Opération demandée sur tout le morceau.
+    pub arrange: Option<Arrange>,
+    /// Nombre de mesures, dans le menu de la règle.
+    bars: usize,
+    /// Fondre les clips choisis avec leurs voisins.
+    pub crossfade: bool,
 }
 
 impl Timeline {
@@ -374,6 +390,9 @@ impl Timeline {
             freeze: None,
             duplicate: None,
             template: None,
+            arrange: None,
+            bars: 1,
+            crossfade: false,
         }
     }
 
@@ -469,14 +488,13 @@ impl Timeline {
     }
 
     /// Rang de la piste visible à cette hauteur, ou de la plus proche au-dessus.
-    fn row_at(&self, y: f32) -> Option<usize> {
-        let y = y - self.rows_top;
-        let place = self.rows.partition_point(|row| row.top <= y).max(1);
+    fn row_at(rows: &[Row], y: f32) -> Option<usize> {
+        let place = rows.partition_point(|row| row.top <= y).max(1);
         let track = |row: &Row| match row.kind {
             RowKind::Track(index) => Some(index),
             RowKind::Folder(_) => None,
         };
-        let (above, below) = self.rows.split_at(place.min(self.rows.len()));
+        let (above, below) = rows.split_at(place.min(rows.len()));
         let above = above.iter().rev().find_map(track);
         above.or_else(|| below.iter().find_map(track))
     }
@@ -545,7 +563,10 @@ impl Timeline {
             // Un clic dans le menu ne le ferme pas : on y règle des valeurs.
             Popup::context_menu(&ruler_response)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| tempo::mark_menu(ui, project, self.mark));
+                .show(|ui| {
+                    let edit = tempo::mark_menu(ui, project, self.mark, &mut self.bars);
+                    self.arrange = edit.or(self.arrange);
+                });
         }
         let map = project.tempo_map();
         let beats = self.visible_beats(&map);
@@ -1010,7 +1031,7 @@ impl Timeline {
 
     /// Applique le geste en cours. Aimanté aux temps, sauf avec Alt.
     fn apply_drag(&mut self, ui: &Ui, lanes: Rect, project: &mut Project, media: &Media) {
-        let Some(drag) = &self.drag else {
+        let Some(drag) = &mut self.drag else {
             return;
         };
         let (pointer, free, down) = ui.input(|input| {
@@ -1021,22 +1042,36 @@ impl Timeline {
             )
         });
         if let Some(pointer) = pointer {
-            let moved = self.raw_time(lanes, pointer.x) - drag.grabbed;
+            let time = self.origin + f64::from(pointer.x - lanes.left()) / self.scale;
+            let moved = time - drag.grabbed;
             let map = project.tempo_map();
             let place = |time: f64| if free { time } else { map.snap(time, None) };
             if drag.kind == DragKind::Move {
                 let shift = place(drag.original.start + moved) - drag.original.start;
-                let row = self.row_at(pointer.y);
+                let row = Self::row_at(&self.rows, pointer.y - self.rows_top);
                 drag.move_clips(project, &map, shift, row);
+            } else if drag.kind == DragKind::Repeat {
+                // Refaites à chaque image : la souris a pu revenir en arrière.
+                project.remove_clips(&drag.copies.iter().copied().collect());
+                let end = place(drag.original.end() + moved);
+                drag.copies = project.repeat(drag.original.id, end, &map);
+            } else if let Some(crossed) = &drag.crossed
+                && matches!(drag.kind, DragKind::FadeIn | DragKind::FadeOut)
+            {
+                crossed.resize(project, moved, |clip| media.sound_of(clip));
             } else if let Some(clip) = project.clip_mut(drag.original.id) {
                 let available = if clip.is_midi() {
                     Some(f64::INFINITY)
                 } else {
                     let original = &drag.original;
-                    let audio = media.get(&original.source);
-                    audio.map(|audio| audio.duration() * original.stretch.ratio - original.offset)
+                    let sound = media.sound_of(original);
+                    sound.map(|sound| sound - original.offset)
                 };
                 drag.reshape(clip, moved, place, available);
+                if let Some(crossed) = &drag.crossed {
+                    let trimmed = clip.clone();
+                    crossed.trimmed(project, trimmed);
+                }
             }
         }
         if !down {
@@ -1068,11 +1103,11 @@ impl Timeline {
         let times: Vec<_> = project.markers.iter().map(|marker| marker.time).collect();
         let mut seek = None;
         let mut removed = None;
-        for (index, marker) in project.markers.iter_mut().enumerate() {
+        for (index, time) in times.iter().copied().enumerate() {
             // Le nom s'arrête au repère suivant.
-            let later = times.iter().filter(|time| **time > marker.time);
+            let later = times.iter().filter(|later| **later > time);
             let next = later.map(|time| self.x(bar, *time));
-            let left = self.x(bar, marker.time);
+            let left = self.x(bar, time);
             let right = next.fold(left + MARKER_WIDTH, f32::min);
             if right < bar.left() || left > bar.right() {
                 continue;
@@ -1090,19 +1125,22 @@ impl Timeline {
                 .max_rect(place.with_min_x((left + 4.0).min(right)));
             let inner = &mut ui.new_child(builder);
             inner.set_clip_rect(bar.intersect(ui.clip_rect()));
-            let hint = "Clic pour y aller, glisser pour déplacer, clic droit pour supprimer";
-            let Some(response) = strip::name(inner, &mut marker.name, hint) else {
+            let hint = "Clic pour y aller, glisser pour déplacer, clic droit pour répéter ou déplacer la partie";
+            let Some(response) = strip::name(inner, &mut project.markers[index].name, hint) else {
                 continue;
             };
             if response.clicked() {
-                seek = Some(marker.time);
+                seek = Some(time);
             }
             if response.drag_started_by(PointerButton::Primary)
                 && let Some(origin) = ui.input(|input| input.pointer.press_origin())
             {
-                self.marker_drag = Some((index, self.raw_time(bar, origin.x) - marker.time));
+                self.marker_drag = Some((index, self.raw_time(bar, origin.x) - time));
             }
             Popup::context_menu(&response).show(|ui| {
+                let part = project.part_at(time);
+                self.arrange = arrange::part_menu(ui, project, part).or(self.arrange);
+                ui.separator();
                 if ui.button("Supprimer le repère").clicked() {
                     removed = Some(index);
                 }
@@ -1157,8 +1195,13 @@ impl Timeline {
         {
             project.loop_range.enabled = !range.enabled;
         }
+        if range.is_set() {
+            Popup::context_menu(&response).show(|ui| {
+                self.arrange = region_menu(ui, project).or(self.arrange);
+            });
+        }
         if let Some(pointer) = response.hover_pos() {
-            let hint = "Glisser pour définir la boucle, cliquer dessus pour l'activer";
+            let hint = "Glisser pour définir la boucle, cliquer dessus pour l'activer, clic droit pour en répéter les mesures";
             let cursor = match kind_at(pointer.x) {
                 LoopDragKind::Create => CursorIcon::Crosshair,
                 LoopDragKind::Move => CursorIcon::Grab,
@@ -1735,7 +1778,9 @@ impl Timeline {
                 };
             }
         }
-        if rect.width() < 3.0 * EDGE_WIDTH {
+        if repeat_corner(rect).is_some_and(|corner| corner.contains(pointer)) {
+            DragKind::Repeat
+        } else if rect.width() < 3.0 * EDGE_WIDTH {
             DragKind::Move
         } else if pointer.x - rect.left() <= EDGE_WIDTH {
             DragKind::TrimStart
@@ -1765,10 +1810,14 @@ impl Timeline {
         );
         if let Some(pointer) = response.hover_pos() {
             let kind = self.grab_at(rect, clip, pointer);
+            if kind == DragKind::Repeat {
+                response = response.on_hover_text("Tirer pour répéter le clip");
+            }
             response = response.on_hover_cursor(match self.drag_kind(ui, kind, clip) {
                 DragKind::Move => CursorIcon::Grab,
                 DragKind::TrimStart | DragKind::TrimEnd => CursorIcon::ResizeHorizontal,
                 DragKind::Stretch => CursorIcon::ResizeColumn,
+                DragKind::Repeat => CursorIcon::Copy,
                 DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
         }
@@ -1783,6 +1832,13 @@ impl Timeline {
                     if !clip.is_midi() {
                         self.level_edit = level_menu(ui, clip).or(self.level_edit);
                         self.stretch_edit = stretch::menu(ui, clip).or(self.stretch_edit);
+                        ui.separator();
+                        let button = Button::new("Fondu enchaîné").shortcut_text("X");
+                        let hint = "Avec les clips voisins, s'ils se touchent. Sa durée se règle ensuite en tirant un des fondus";
+                        if ui.add(button).on_hover_text(hint).clicked() {
+                            self.crossfade = true;
+                            ui.close();
+                        }
                     }
                     if !clip.takes.is_empty() {
                         let edit = take_menu(ui, clip).map(|edit| (clip.id, edit));
@@ -1802,8 +1858,16 @@ impl Timeline {
             if !self.selected.contains(&clip.id) {
                 self.select(clip.id, extend);
             }
+            let kind = self.drag_kind(ui, self.grab_at(rect, clip, origin), clip);
+            let crossed = match kind {
+                DragKind::FadeIn | DragKind::TrimStart => Crossed::find(project, clip.id, true),
+                DragKind::FadeOut | DragKind::TrimEnd => Crossed::find(project, clip.id, false),
+                DragKind::Move | DragKind::Stretch | DragKind::Repeat => None,
+            };
             self.drag = Some(ClipDrag {
-                kind: self.drag_kind(ui, self.grab_at(rect, clip, origin), clip),
+                kind,
+                crossed,
+                copies: Vec::new(),
                 original: clip.clone(),
                 group: project.selected_clips(&self.selected),
                 grabbed: self.raw_time(lane, origin.x),
@@ -1905,6 +1969,11 @@ impl Timeline {
             self.paint_notes(painter, lane, rect, clip, color);
         } else {
             self.paint_fades(ui, painter, lane, rect, clip);
+        }
+        if ui.rect_contains_pointer(rect.intersect(lane))
+            && let Some(corner) = repeat_corner(rect)
+        {
+            paint_repeat(painter, corner, ui.visuals().strong_text_color());
         }
     }
 
@@ -2165,6 +2234,43 @@ fn loop_color(range: LoopRange) -> Color32 {
     } else {
         Color32::from_gray(150)
     }
+}
+
+/// Coin à tirer pour répéter un clip. Aucun si le clip est trop étroit.
+fn repeat_corner(rect: Rect) -> Option<Rect> {
+    let size = vec2(REPEAT_SIZE, REPEAT_SIZE);
+    (rect.width() >= 6.0 * EDGE_WIDTH)
+        .then(|| Rect::from_min_size(rect.right_bottom() - size, size))
+}
+
+/// Flèche en boucle.
+fn paint_repeat(painter: &Painter, corner: Rect, color: Color32) {
+    const STEPS: usize = 14;
+    let center = corner.center();
+    let radius = 4.5;
+    let on_circle = |turn: f32| {
+        let angle = turn * std::f32::consts::TAU;
+        center + radius * vec2(angle.cos(), angle.sin())
+    };
+    let points = (0..=STEPS).map(|step| on_circle(0.8 * step as f32 / STEPS as f32));
+    painter.line(points.collect(), Stroke::new(1.5, color));
+    let tip = on_circle(0.0);
+    painter.add(Shape::convex_polygon(
+        vec![
+            tip + vec2(-3.0, 0.5),
+            tip + vec2(3.0, 0.5),
+            tip + vec2(0.0, -4.0),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Mesures de la région tracée au-dessus de la règle : les répéter, les retirer…
+pub fn region_menu(ui: &mut Ui, project: &Project) -> Option<Arrange> {
+    let range = project.loop_range;
+    let bars = arrange::whole_bars(&project.tempo_map(), range.start, range.end);
+    arrange::part_menu(ui, project, bars)
 }
 
 /// Ctrl ou Maj : ajoute à la sélection au lieu de la remplacer.
@@ -2664,6 +2770,41 @@ mod tests {
         let shortest = harness.clip(1).1;
         close(shortest.length, MIN_CLIP_SECONDS);
         close(shortest.end(), 2.0);
+    }
+
+    #[test]
+    fn the_corner_of_a_clip_repeats_it() {
+        let mut harness = Harness::new();
+        // Le coin en bas à droite, tiré de 2 s à 5 s.
+        harness.gesture((1.95, 86.0), (4.95, 86.0), Modifiers::NONE);
+        let mut places: Vec<_> = harness.project.tracks[0]
+            .clips
+            .iter()
+            .map(|clip| (clip.start, clip.length))
+            .collect();
+        places.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(places, [(0.0, 2.0), (2.0, 2.0), (4.0, 1.0)]);
+        assert!(harness.timeline.drag.is_none());
+    }
+
+    #[test]
+    fn a_crossfade_widens_when_one_of_its_fades_is_dragged() {
+        let mut harness = Harness::new();
+        let clips = &mut harness.project.tracks[0].clips;
+        clips[0].length = 1.0;
+        let mut second = clip(3, 1.0, 1.0);
+        second.offset = 0.7;
+        second.inverted = true;
+        clips.push(second);
+        let selection = [1, 3].into();
+        assert_eq!(harness.project.crossfade(&selection, |_| Some(2.0)), 1);
+        let shared = |harness: &Harness| harness.clip(1).1.end() - harness.clip(3).1.start;
+        close(shared(&harness), 0.25);
+        // Poignée du fondu d'entrée du second, à la fin du chevauchement.
+        harness.gesture((1.125, 12.0), (1.225, 12.0), Modifiers::NONE);
+        close(shared(&harness), 0.45);
+        close(harness.clip(1).1.fade_out, 0.45);
+        close(harness.clip(3).1.fade_in, 0.45);
     }
 
     #[test]
