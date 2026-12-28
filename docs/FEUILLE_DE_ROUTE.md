@@ -83,7 +83,7 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 | 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
 | 48. Génération d'audio par IA | Catalogue de modèles à télécharger depuis le logiciel, avec taille, licence et matériel conseillé, reprise du téléchargement et vérification du fichier ; calcul sur cet ordinateur, processeur ou carte graphique. Boucle, bruitage ou accompagnement tiré d'un texte, au tempo et dans la gamme du projet ; variante ou suite d'un clip choisi. Plusieurs propositions à écouter dans le volet de fichiers avant dépôt. Un agent peut aussi s'en servir | Sans connexion une fois le modèle installé, une boucle demandée par écrit se dépose calée sur le projet, sans coupure de la lecture pendant le calcul |
 | 49. Services de génération en ligne | Connexion aux services payants de musique, de voix et de bruitages (du type Suno, ElevenLabs ou Stable Audio), chacun avec le compte et la clé de la personne. Même fenêtre et mêmes demandes qu'à l'étape 48 : modèle local ou service au choix. Prix estimé et crédits restants quand le service les donne, plafond de dépense par mois, liste des demandes passées ; morceau reçu entier ou en pistes séparées si le service le permet | Un morceau demandé à un service arrive sur la timeline, calé sur le tempo, sans qu'aucune dépense ait eu lieu sans accord |
-| 50. Voix chantée | Piste de chant, dans l'esprit de Vocaloid : paroles posées sous les notes de l'éditeur, une syllabe par note, découpées en sons et corrigeables ; hauteur, vibrato, souffle, force et timbre dessinés sous les notes ; voix à installer depuis le catalogue de l'étape 48, en français, anglais et japonais selon les modèles ; chœurs tirés de la gamme du projet. Avec l'IA : paroles proposées sur un thème, chant complet tiré d'un texte et d'une mélodie, interprétation à refaire phrase par phrase, voix enregistrée rechantée par une autre | Une personne qui ne chante pas écrit un couplet et l'entend chanté en français, puis change un mot sans refaire le reste |
+| 50. Voix chantée | Piste de chant, dans l'esprit de Vocaloid : paroles posées sous les notes de l'éditeur, une syllabe par note, découpées en sons et corrigeables ; hauteur, vibrato, souffle, force et timbre dessinés sous les notes ; modèles de voix à installer depuis le catalogue de l'étape 48, filtrés par langue et par usage ; chœurs tirés de la gamme du projet. Avec l'IA : paroles proposées sur un thème, chant complet tiré d'un texte et d'une mélodie, interprétation à refaire phrase par phrase, voix enregistrée rechantée par une autre | Une personne qui ne chante pas écrit un couplet et l'entend chanté en français, puis change un mot sans refaire le reste |
 
 ### Points délicats
 
@@ -123,10 +123,23 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
   obtenu dépendent du service et de l'abonnement : ils sont notés avec le fichier.
 - **Étape 50** : elle s'appuie sur l'étape 42 pour les courbes de hauteur et sur l'étape 48 pour le
   calcul et le catalogue. Le chant n'est pas calculé dans le callback : chaque phrase est préparée à
-  part, gardée, et refaite seulement si elle change. Le premier travail est de trouver des voix
-  dont la licence permet la diffusion ; le français est la langue la moins bien servie. Imiter la voix
+  part, gardée, et refaite seulement si elle change. Le catalogue dit ce que chaque modèle permet
+  (langues, chant d'après des notes ou chanson entière, changement de voix, licence) et ne juge pas
+  le rendu : il progressera avec les modèles. Paroles, notes et courbes restent dans le projet,
+  indépendantes du modèle : en changer refait le chant sans rien réécrire. Imiter la voix
   d'une personne réelle demande son accord : Rustudio n'installe que des voix dont l'origine est
   déclarée, et le rappelle avant d'en créer une.
+
+  Modèles candidats, d'après leurs pages officielles lues le 28 décembre 2026 (à relire au moment
+  de commencer) :
+
+  | Modèle | Ce qu'il permet | Langues annoncées | Licence |
+  |---|---|---|---|
+  | Voix DiffSinger | Chant d'après notes et paroles, une voix par fichier | Selon la voix. OpenUtau sait découper les paroles en français, anglais, allemand, espagnol, italien, portugais, russe, ukrainien, finnois, japonais, coréen, chinois, cantonais, thaï et filipino | Propre à chaque voix |
+  | SoulX-Singer | Chant d'après notes ou mélodie, imitation d'un timbre, changement de voix | Mandarin, anglais, cantonais ; changement de voix sans limite de langue | Apache 2.0 |
+  | ACE-Step 1.5 | Chanson entière d'après paroles et style, reprise d'un passage | 50 codes de langue, dont français, anglais, espagnol, allemand, italien, portugais, japonais, coréen, chinois et arabe | MIT |
+  | HeartMuLa | Chanson entière d'après paroles et style | « Presque toutes les langues », sans liste | Apache 2.0 |
+  | YuE2 | Chanson entière d'après paroles et style | Liste à vérifier | Poids non commerciaux (CC BY-NC 4.0 et permission ajoutée) |
 
 ### Hors étapes
 
