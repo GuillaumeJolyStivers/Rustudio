@@ -1,4 +1,5 @@
-use crate::dsp::{Smoother, pan_gains};
+use crate::automation::{Automation, Clock, Param, ParamEvent};
+use crate::dsp::{Smoother, fader_gain, pan_gains};
 use crate::effects::{Delay, EffectSettings, Effects};
 use crate::meter::StereoPeak;
 use crate::plugin::{Events, MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
@@ -8,6 +9,8 @@ pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
 /// Durée pendant laquelle les effets tournent encore après la fin du son : retard,
 /// résonance de l'égaliseur, retour du compresseur.
 const TAIL_SECONDS: f32 = 1.0;
+/// Réglages transmis à un plugin par bloc ; le reste attend le suivant.
+const PARAMS_PER_BLOCK: usize = 64;
 
 /// Ce qu'une tranche a produit sur un bloc.
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,6 +19,17 @@ pub(crate) struct Activity {
     pub peak: StereoPeak,
     /// Réduction du compresseur, en dB.
     pub reduction: f32,
+}
+
+/// Retard du son, depuis la timeline, à différents endroits d'une tranche.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Timing {
+    /// À l'entrée du premier plugin.
+    pub entry: usize,
+    /// À l'entrée des effets intégrés, tranches alignées.
+    pub effects: usize,
+    /// Au volume et aux départs.
+    pub output: usize,
 }
 
 /// Tranche de mixage : plugins, effets intégrés, puis gain, panoramique et mute. Commune aux pistes
@@ -27,8 +41,15 @@ pub(crate) struct Channel {
     /// Un plugin vient de produire un son.
     sounding: bool,
     effects: Effects,
+    /// Réglages choisis à la main. Une courbe les remplace sans les perdre.
+    base_effects: EffectSettings,
     gain: f32,
     pan: f32,
+    automation: Option<Box<Automation>>,
+    automated_gain: Option<f32>,
+    automated_pan: Option<f32>,
+    params: [ParamEvent; PARAMS_PER_BLOCK],
+    timing: Timing,
     muted: bool,
     left_gain: Smoother,
     right_gain: Smoother,
@@ -45,8 +66,14 @@ impl Channel {
             align: Delay::new(MAX_PLUGIN_LATENCY),
             sounding: false,
             effects: Effects::new(sample_rate),
+            base_effects: EffectSettings::default(),
             gain: 1.0,
             pan: 0.0,
+            automation: None,
+            automated_gain: None,
+            automated_pan: None,
+            params: [ParamEvent::default(); PARAMS_PER_BLOCK],
+            timing: Timing::default(),
             muted: false,
             left_gain: unity.clone(),
             right_gain: unity,
@@ -75,8 +102,12 @@ impl Channel {
     }
 
     fn update_targets(&mut self) {
-        let gain = if self.muted { 0.0 } else { self.gain };
-        let (left, right) = pan_gains(self.pan);
+        let gain = if self.muted {
+            0.0
+        } else {
+            self.automated_gain.unwrap_or(self.gain)
+        };
+        let (left, right) = pan_gains(self.automated_pan.unwrap_or(self.pan));
         self.left_gain.set_target(gain * left);
         self.right_gain.set_target(gain * right);
     }
@@ -86,12 +117,97 @@ impl Channel {
     }
 
     pub fn set_effects(&mut self, settings: EffectSettings) {
-        self.effects.configure(settings);
+        self.base_effects = settings.sanitized();
+        self.apply_automation();
+    }
+
+    /// Installe des courbes et rend les anciennes, à ne pas détruire sur le thread
+    /// audio. Sans courbe, les réglages faits à la main reviennent.
+    #[must_use]
+    pub fn replace_automation(
+        &mut self,
+        automation: Option<Box<Automation>>,
+    ) -> Option<Box<Automation>> {
+        let old = std::mem::replace(&mut self.automation, automation);
+        self.apply_automation();
+        old
+    }
+
+    pub fn is_automated(&self) -> bool {
+        self.automation.is_some()
+    }
+
+    /// Lit les courbes à cet instant.
+    pub fn follow(&mut self, clock: &Clock) {
+        let Some(automation) = &mut self.automation else {
+            return;
+        };
+        let timing = self.timing;
+        let mut arrivals = [timing.entry; MAX_PLUGINS];
+        let mut delay = timing.entry;
+        for (arrival, plugin) in arrivals.iter_mut().zip(&self.plugins) {
+            *arrival = delay;
+            delay += plugin.as_ref().map_or(0, |plugin| plugin.latency());
+        }
+        automation.follow(clock, |param| match param {
+            Param::Gain | Param::Pan | Param::Send(_) => timing.output,
+            Param::Effect(_) => timing.effects,
+            Param::Plugin { slot, .. } => arrivals.get(slot).copied().unwrap_or(timing.entry),
+            Param::Instrument { .. } => 0,
+        });
+        self.apply_automation();
+    }
+
+    /// Valeurs que les courbes donnent en ce moment.
+    pub fn automated(&self) -> impl Iterator<Item = (Param, f64)> {
+        self.automation.iter().flat_map(|curves| curves.values())
+    }
+
+    fn apply_automation(&mut self) {
+        let mut effects = self.base_effects;
+        let (mut gain, mut pan) = (None, None);
+        for (param, value) in self.automated() {
+            match param {
+                Param::Gain => gain = Some(fader_gain(value as f32)),
+                Param::Pan => pan = Some(value as f32),
+                Param::Effect(param) => param.set(&mut effects, value as f32),
+                // L'instrument et les départs appartiennent à la piste.
+                Param::Plugin { .. } | Param::Instrument { .. } | Param::Send(_) => {}
+            }
+        }
+        let effects = effects.sanitized();
+        if effects != *self.effects.settings() {
+            self.effects.configure(effects);
+        }
+        if (gain, pan) != (self.automated_gain, self.automated_pan) {
+            (self.automated_gain, self.automated_pan) = (gain, pan);
+            self.update_targets();
+        }
+    }
+
+    /// Réglages à transmettre à l'instrument de la piste. Temps réel.
+    pub fn instrument_params(&mut self) -> &[ParamEvent] {
+        let count = self.automation.as_mut().map_or(0, |automation| {
+            let choose = |param| match param {
+                Param::Instrument { id } => Some(id),
+                _ => None,
+            };
+            automation.changes(choose, &mut self.params)
+        });
+        &self.params[..count]
+    }
+
+    /// Un plugin vient de changer : il n'a encore reçu aucun réglage.
+    pub fn forget_params(&mut self) {
+        if let Some(automation) = &mut self.automation {
+            automation.forget_sent();
+        }
     }
 
     /// `lookahead` : anticipation de l'étage. `wait` : retard des plugins de la
     /// tranche la plus lente, moins celui de cette tranche.
-    pub fn set_latency(&mut self, lookahead: usize, wait: usize) {
+    pub fn set_latency(&mut self, lookahead: usize, wait: usize, timing: Timing) {
+        self.timing = timing;
         self.effects.set_latency(lookahead);
         self.align.set_length(wait);
     }
@@ -108,7 +224,9 @@ impl Channel {
             return plugin;
         };
         self.sounding = false;
-        std::mem::replace(place, plugin)
+        let old = std::mem::replace(place, plugin);
+        self.forget_params();
+        old
     }
 
     pub fn has_plugins(&self) -> bool {
@@ -150,8 +268,22 @@ impl Channel {
         right: &mut [f32],
     ) -> Option<Activity> {
         if self.has_plugins() {
-            for plugin in self.plugins.iter_mut().flatten() {
-                plugin.process(state, Events::default(), left, right);
+            for (rank, plugin) in self.plugins.iter_mut().enumerate() {
+                let Some(plugin) = plugin else {
+                    continue;
+                };
+                let count = self.automation.as_mut().map_or(0, |automation| {
+                    let choose = |param| match param {
+                        Param::Plugin { slot, id } if slot == rank => Some(id),
+                        _ => None,
+                    };
+                    automation.changes(choose, &mut self.params)
+                });
+                let events = Events {
+                    params: &self.params[..count],
+                    ..Events::default()
+                };
+                plugin.process(state, events, left, right);
             }
             fed = is_audible(left, right);
             self.sounding = fed;

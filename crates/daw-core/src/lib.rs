@@ -8,6 +8,7 @@
 //! Un clip peut rester sur le disque ([`SampleSource`]) : un thread à part charge
 //! d'avance ce que la lecture va demander.
 
+mod automation;
 mod channel;
 mod clip;
 mod control;
@@ -27,6 +28,7 @@ pub mod synth;
 mod track;
 mod transport;
 
+pub use automation::{Automation, AutomationLane, Param, ParamEvent, interpolate};
 pub use clip::AudioClip;
 pub use control::{
     BEND_SEMITONES, ControlEvent, ControlPoint, ControlValues, Controller, controls_at_rest,

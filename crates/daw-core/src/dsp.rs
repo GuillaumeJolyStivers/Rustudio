@@ -7,6 +7,18 @@ pub fn db_to_gain(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
+/// En bas de course, un curseur de volume coupe complètement le son.
+pub const GAIN_FLOOR_DB: f32 = -60.0;
+
+/// Gain d'un curseur de volume.
+pub fn fader_gain(db: f32) -> f32 {
+    if db <= GAIN_FLOOR_DB {
+        0.0
+    } else {
+        db_to_gain(db)
+    }
+}
+
 pub fn gain_to_db(gain: f32) -> f32 {
     20.0 * gain.max(1.0e-10).log10()
 }

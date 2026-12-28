@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::automation::ParamEvent;
 use crate::control::ControlEvent;
 use crate::engine::INTERNAL_BLOCK;
 use crate::synth::{MAX_PITCH, Note};
@@ -49,6 +50,8 @@ pub struct NoteEvent {
 pub struct Events<'a> {
     pub notes: &'a [NoteEvent],
     pub controls: &'a [ControlEvent],
+    /// Réglages conduits par une courbe, tous au début du bloc.
+    pub params: &'a [ParamEvent],
 }
 
 /// Plugin prêt à jouer. Il change de thread avec le moteur ; le détruire, toujours

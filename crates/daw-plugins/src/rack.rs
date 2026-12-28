@@ -268,9 +268,9 @@ impl Rack {
         self.slots.is_empty()
     }
 
-    /// États modifiés dans les plugins, à écrire dans le projet. `now` : sans
-    /// attendre la fin d'un geste, et même si le plugin n'a rien signalé.
-    pub fn take_changes(&mut self, now: bool) -> Vec<(u64, PluginState)> {
+    /// États modifiés dans les plugins, à écrire dans le projet. `now` : pour
+    /// ces plugins, sans attendre la fin d'un geste, et même s'ils n'ont rien signalé.
+    pub fn take_changes(&mut self, now: impl Fn(u64) -> bool) -> Vec<(u64, PluginState)> {
         let mut changes = Vec::new();
         for slot in &mut self.slots {
             let Ok(instance) = &slot.instance else {
@@ -281,7 +281,7 @@ impl Rack {
             {
                 slot.changed = Some(Instant::now());
             }
-            if !now
+            if !now(slot.id)
                 && slot
                     .changed
                     .is_none_or(|changed| changed.elapsed() < SETTLE)

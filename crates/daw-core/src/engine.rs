@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
-use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS};
+use crate::automation::{Automation, Clock, TICK_FRAMES};
+use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS, Timing};
 use crate::control::controls_at_rest;
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
@@ -140,6 +141,12 @@ pub enum Command {
         strip: Strip,
         effects: EffectSettings,
     },
+    /// Remplace les courbes d'une tranche. Un réglage sans courbe reprend la valeur
+    /// donnée par sa commande.
+    SetAutomation {
+        strip: Strip,
+        automation: Option<Box<Automation>>,
+    },
 }
 
 impl Command {
@@ -166,6 +173,7 @@ enum Retired {
     Playlist(Arc<Playlist>),
     Plugin(Box<dyn Plugin>),
     Monitor(Box<MonitorSource>),
+    Automation(Box<Automation>),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -258,8 +266,8 @@ pub(crate) fn build(
         garbage: garbage_tx,
         shared,
         transport: Transport::new(fade_frames),
-        tracks: std::array::from_fn(|_| Track::new(rate)),
-        buses: std::array::from_fn(|_| Channel::new(rate)),
+        tracks: (0..MAX_TRACKS).map(|_| Track::new(rate)).collect(),
+        buses: (0..MAX_BUSES).map(|_| Channel::new(rate)).collect(),
         lookahead: lookahead_frames(rate),
         direct_delay: Delay::new(lookahead_frames(rate) + MAX_PLUGIN_LATENCY),
         click_delay: Delay::new(2 * (lookahead_frames(rate) + MAX_PLUGIN_LATENCY)),
@@ -268,6 +276,10 @@ pub(crate) fn build(
         content_end: 0,
         head_start,
         lacking: false,
+        automated: false,
+        clock: Clock::new(),
+        clock_end: None,
+        curves_changed: false,
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
@@ -356,6 +368,7 @@ impl EngineHandle {
                 Retired::Playlist(playlist) => drop(playlist),
                 Retired::Plugin(plugin) => drop(plugin),
                 Retired::Monitor(source) => drop(source),
+                Retired::Automation(automation) => drop(automation),
             }
         }
     }
@@ -389,8 +402,10 @@ pub struct AudioProcessor {
     garbage: Producer<Retired>,
     shared: Arc<Shared>,
     transport: Transport,
-    tracks: [Track; MAX_TRACKS],
-    buses: [Channel; MAX_BUSES],
+    /// Sur le tas, comme les bus : l'ouverture de la sortie déplace le processeur
+    /// plusieurs fois sur la pile, d'un mégaoctet seulement sous Windows.
+    tracks: Box<[Track]>,
+    buses: Box<[Channel]>,
     /// Retard d'un compresseur en mode anticipation.
     lookahead: usize,
     /// Aligne sur les bus ce qui va directement au mixage général.
@@ -404,6 +419,13 @@ pub struct AudioProcessor {
     head_start: usize,
     /// Des données manquaient au dernier bloc.
     lacking: bool,
+    /// Une tranche au moins suit des courbes.
+    automated: bool,
+    clock: Clock,
+    /// Fin du dernier morceau lu ; `None` après un silence.
+    clock_end: Option<u64>,
+    /// Des courbes viennent de changer : à relire sans attendre.
+    curves_changed: bool,
     master_gain: Smoother,
     metronome: Metronome,
     meter: MeterTap,
@@ -493,6 +515,12 @@ impl AudioProcessor {
             if self.transport.counting() == 0 {
                 self.metronome.silence();
             }
+            if self.automated {
+                // Suit la tête de lecture : au départ, tout sera déjà en place.
+                self.clock_end = None;
+                self.clock.start(self.transport.playhead());
+                self.follow_curves();
+            }
             self.tracks.iter_mut().for_each(Track::settle);
             self.buses.iter_mut().for_each(Channel::settle);
             if !self.is_ringing() {
@@ -521,7 +549,10 @@ impl AudioProcessor {
         // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut audible = self.transport.audible_frames(rest.0.len());
         while audible > 0 {
-            let (frames, seam) = self.transport.next_segment(audible);
+            let (mut frames, seam) = self.transport.next_segment(audible);
+            if self.automated {
+                frames = self.tick(frames);
+            }
             let input = input(rest.0.len(), frames);
             let (left, next_left) = rest.0.split_at_mut(frames);
             let (right, next_right) = rest.1.split_at_mut(frames);
@@ -541,12 +572,41 @@ impl AudioProcessor {
             audible = self.transport.audible_frames(audible - frames);
         }
         if !rest.0.is_empty() {
+            self.clock_end = None;
             let frames = rest.0.len();
             self.render_segment(None, None, input(frames, frames), rest.0, rest.1);
             self.quiet_frames = self.quiet_frames.saturating_add(frames);
         }
 
         self.meter.observe_master(left, right);
+    }
+
+    /// Relit les courbes si c'est le moment, et raccourcit le morceau pour qu'il ne
+    /// dépasse pas la lecture suivante.
+    fn tick(&mut self, frames: usize) -> usize {
+        let position = self.transport.playhead();
+        let continues = self.clock_end == Some(position);
+        match self.clock_end {
+            Some(end) => self.clock.advance(end, position),
+            None => self.clock.start(position),
+        }
+        let into_tick = position % TICK_FRAMES;
+        if into_tick == 0 || !continues || self.curves_changed {
+            self.follow_curves();
+        }
+        let frames = frames.min((TICK_FRAMES - into_tick) as usize);
+        self.clock_end = Some(position + frames as u64);
+        frames
+    }
+
+    fn follow_curves(&mut self) {
+        self.curves_changed = false;
+        for track in &mut self.tracks {
+            track.follow(&self.clock);
+        }
+        for bus in &mut self.buses {
+            bus.follow(&self.clock);
+        }
     }
 
     /// Lit l'entrée écoutée. Renvoie faux si elle est muette.
@@ -718,7 +778,12 @@ impl AudioProcessor {
                 self.monitor_leaving = true;
                 return;
             }
-            let replaces = matches!(next, Command::SetPlaylist { .. } | Command::SetMonitor(_));
+            let replaces = matches!(
+                next,
+                Command::SetPlaylist { .. }
+                    | Command::SetMonitor(_)
+                    | Command::SetAutomation { .. }
+            );
             if (next.moves_plugin() || replaces) && self.garbage.is_full() {
                 // Pas de place pour rendre l'ancien contenu : on attend que l'UI vide.
                 return;
@@ -917,6 +982,22 @@ impl AudioProcessor {
                 }
             }
             Command::SetEffects { strip, effects } => self.set_effects(strip, effects),
+            Command::SetAutomation { strip, automation } => {
+                let old = match strip {
+                    Strip::Track(index) => match self.tracks.get_mut(index) {
+                        Some(track) => track.replace_automation(automation),
+                        None => automation,
+                    },
+                    Strip::Bus(index) => match self.buses.get_mut(index) {
+                        Some(bus) => bus.replace_automation(automation),
+                        None => automation,
+                    },
+                };
+                self.retire(old.map(Retired::Automation));
+                self.curves_changed = true;
+                self.automated = self.tracks.iter().any(|track| track.channel.is_automated())
+                    || self.buses.iter().any(Channel::is_automated);
+            }
         }
     }
 
@@ -946,11 +1027,21 @@ impl AudioProcessor {
         let [tracks, buses] = after;
         for track in &mut self.tracks {
             let wait = tracks.plugins.saturating_sub(track.plugin_latency());
-            track.channel.set_latency(tracks.lookahead, wait);
+            let timing = Timing {
+                entry: track.instrument_latency(),
+                effects: tracks.plugins,
+                output: tracks.total(),
+            };
+            track.channel.set_latency(tracks.lookahead, wait, timing);
         }
         for channel in &mut self.buses {
             let wait = buses.plugins.saturating_sub(channel.plugin_latency());
-            channel.set_latency(buses.lookahead, wait);
+            let timing = Timing {
+                entry: tracks.total(),
+                effects: tracks.total() + buses.plugins,
+                output: tracks.total() + buses.total(),
+            };
+            channel.set_latency(buses.lookahead, wait, timing);
         }
         if before != after {
             self.direct_delay.set_length(buses.total());

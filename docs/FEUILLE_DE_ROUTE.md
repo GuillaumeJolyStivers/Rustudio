@@ -21,6 +21,7 @@
 | 15. Fiabilité | Copie de secours du projet modifié toutes les 5 s, proposée après un arrêt brutal ; enregistrement à l'abri d'une coupure de courant ; Clippy et tests sous Windows, Linux et macOS |
 | 16. Périphériques audio | Choix de la sortie, de l'entrée, de ses canaux et du tampon, sans redémarrer ; latence retenue par couple de périphériques ; écoute du micro à travers la piste armée |
 | 17. MIDI expressif | Molette de hauteur, modulation et autres contrôleurs : joués en direct, enregistrés, importés des `.mid`, dessinés sous les notes, transmis aux plugins CLAP ; quantification ; décompte d'une mesure avant une prise |
+| 18. Automation | Volume, panoramique, départs, effets et réglages de plugins suivent des courbes dessinées sur la timeline, par piste et par bus ; même son en lecture, en boucle et à l'export, retards des plugins compensés |
 
 ## À valider avec du vrai matériel
 
@@ -38,7 +39,6 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 18. Automation | Courbes de volume, panoramique, départs, effets et réglages de plugins, dessinées sur la timeline | Une courbe donne le même son en lecture et à l'export, sans marche audible |
 | 19. Effets d'espace et limiteur | Réverbération et écho calés sur le tempo, limiteur sur le mixage général | L'export d'un mixage trop fort ne sature plus ; les queues d'effet sont entières |
 | 20. Mesures et tempo | Autres mesures que 4/4, changements de mesure et de tempo, repris des fichiers `.mid` | Un fichier `.mid` à plusieurs tempos reste calé sur la grille et le métronome |
 | 21. Échantillonneur | Instrument qui joue des fichiers audio, un par touche ou transposés ; choisi d'office pour les percussions importées | Un kit de batterie se construit par glisser-déposer et suit le projet |
@@ -49,8 +49,8 @@ Points délicats connus :
 
 - Le chiffre 4 de la mesure est écrit dans `transport.rs`, `piano.rs`, `timeline.rs` et
   `processor.rs`, et `240.0 / tempo` ailleurs. L'étape 20 commence par réunir ces calculs.
-- L'automation doit rester exacte à l'échantillon près quand une boucle coupe un bloc ; les
-  contrôleurs MIDI de l'étape 17 peuvent servir de premier essai de courbe.
+- Les courbes sont en secondes : un changement de tempo dans l'étape 20 doit déplacer celles
+  des pistes MIDI comme leurs clips, ce que fait déjà `Project::set_tempo`.
 - Les pistes sont des tableaux de taille fixe : en ajouter demande de les construire hors
   du thread audio, comme les plugins.
 
@@ -69,6 +69,12 @@ Points délicats connus :
   que dans le silence.
 - Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
   en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo`.
+- Les courbes sont lues tous les 64 échantillons de la timeline, jamais du bloc reçu
+  (`Clock`, dans `daw-core/automation.rs`) : la lecture et l'export tombent sur les mêmes
+  instants. Chaque valeur passe par le lissage habituel du réglage. Celles d'un plugin sont
+  rangées dans son `PluginSlot` et le suivent quand on le déplace.
+- Le processeur audio traverse la pile du thread principal, d'un mégaoctet sous Windows :
+  ses gros tampons vont sur le tas.
 - Le moteur ne connaît que le trait `daw_core::Plugin`. Tout ce qui est propre à CLAP est
   dans `daw-plugins`, où `Rack` rapproche les plugins chargés de ceux du projet. Un plugin
   n'est désactivé ou détruit qu'une fois sa moitié audio rendue par le moteur.

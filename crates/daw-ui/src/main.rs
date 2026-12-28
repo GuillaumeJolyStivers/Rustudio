@@ -2,6 +2,7 @@
 
 mod app;
 mod audio_panel;
+mod automation;
 mod curve;
 mod detail;
 mod document;

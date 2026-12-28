@@ -1,19 +1,20 @@
 //! Bus et réglages d'une tranche : effets, sortie et départs.
 
 use daw_core::effects::{
-    ATTACK_RANGE, CompressorSettings, EQ_GAIN_RANGE, EqSettings, FREQUENCY_RANGE, MAKEUP_RANGE,
-    Q_RANGE, RATIO_RANGE, RELEASE_RANGE, THRESHOLD_RANGE,
+    ATTACK_RANGE, CompressorSettings, EQ_GAIN_RANGE, EffectParam, EqSettings, FREQUENCY_RANGE,
+    MAKEUP_RANGE, Q_RANGE, RATIO_RANGE, RELEASE_RANGE, THRESHOLD_RANGE,
 };
 use daw_core::{MAX_BUSES, Strip};
 use eframe::egui::{
-    Button, Color32, ComboBox, Context, Grid, Id, Rect, Sense, Shape, Slider, Stroke, Ui, Window,
-    pos2, vec2,
+    Button, Color32, ComboBox, Context, Grid, Id, Rect, Response, Sense, Shape, Slider, Stroke, Ui,
+    Window, pos2, vec2,
 };
 
+use crate::automation::{self, Automation, Target, effect_name};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
-use crate::project::{Bus, GAIN_FLOOR_DB, Project};
-use crate::strip::{self, gain_slider};
+use crate::project::{GAIN_FLOOR_DB, Project};
+use crate::strip::{self, DRIVEN, Panel, gain_slider};
 
 const BUS_WIDTH: f32 = 230.0;
 const CURVE_HEIGHT: f32 = 110.0;
@@ -25,20 +26,15 @@ const REDUCTION_COLOR: Color32 = Color32::from_rgb(230, 150, 60);
 const REDUCTION_DB: f32 = 24.0;
 
 /// Rangée des bus, au-dessus du volume général.
-pub fn show_buses(
-    ui: &mut Ui,
-    project: &mut Project,
-    meters: &[PeakMeter],
-    editing: &mut Option<Strip>,
-) {
+pub fn show_buses(ui: &mut Ui, project: &mut Project, meters: &[PeakMeter], panel: &mut Panel) {
     let mut removed = None;
     ui.horizontal_wrapped(|ui| {
-        for (index, (bus, meter)) in project.buses.iter_mut().zip(meters).enumerate() {
+        for (index, meter) in meters.iter().enumerate().take(project.buses.len()) {
             ui.push_id(("bus", index), |ui| {
                 ui.group(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(BUS_WIDTH);
-                        if show_bus(ui, bus, meter, Strip::Bus(index), editing) {
+                        if show_bus(ui, project, index, meter, panel) {
                             removed = Some(index);
                         }
                     });
@@ -48,19 +44,25 @@ pub fn show_buses(
     });
     if let Some(index) = removed {
         project.remove_bus(index);
-        *editing = None;
+        // Les rangs ont changé.
+        panel.curves.clear();
+        *panel.editing = None;
     }
 }
 
 /// Renvoie vrai si la suppression du bus est demandée.
 fn show_bus(
     ui: &mut Ui,
-    bus: &mut Bus,
+    project: &mut Project,
+    index: usize,
     meter: &PeakMeter,
-    strip: Strip,
-    editing: &mut Option<Strip>,
+    panel: &mut Panel,
 ) -> bool {
     let mut remove = false;
+    let strip = Strip::Bus(index);
+    let bus = &mut project.buses[index];
+    let driven = |target| automation::driven(&bus.automation, target, panel.playhead);
+    let (driven_gain, driven_pan) = (driven(Target::Volume), driven(Target::Pan));
     ui.horizontal(|ui| {
         let name_width = ui.available_width() - 96.0;
         ui.scope(|ui| {
@@ -68,7 +70,7 @@ fn show_bus(
             strip::name(ui, &mut bus.name);
         });
         let active = strip::has_effects(&bus.effects, &bus.plugins);
-        strip::effects_button(ui, active, strip, editing);
+        strip::effects_button(ui, active, strip, panel.editing);
         strip::mute_button(ui, &mut bus.muted);
         remove = ui
             .small_button("×")
@@ -78,11 +80,14 @@ fn show_bus(
     ui.spacing_mut().slider_width = 118.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
-        strip::volume(ui, &mut bus.gain_db);
+        strip::volume(ui, &mut bus.gain_db, driven_gain);
     });
     ui.horizontal(|ui| {
         ui.weak("Pan");
-        strip::pan_slider(ui, &mut bus.pan);
+        // La place d'un bouton à droite.
+        ui.spacing_mut().slider_width = 92.0;
+        strip::pan_slider(ui, &mut project.buses[index].pan, driven_pan);
+        automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
     meter.show_compact(ui);
     remove
@@ -128,21 +133,21 @@ pub fn show_window(
             ui.set_width(380.0);
             ui.spacing_mut().slider_width = 200.0;
             let next_id = project.next_plugin_id();
-            let (effects, chain) = match strip {
+            let (effects, chain, curves) = match strip {
                 Strip::Track(index) => {
                     let track = &mut project.tracks[index];
-                    (&mut track.effects, &mut track.plugins)
+                    (&mut track.effects, &mut track.plugins, &track.automation)
                 }
                 Strip::Bus(index) => {
                     let bus = &mut project.buses[index];
-                    (&mut bus.effects, &mut bus.plugins)
+                    (&mut bus.effects, &mut bus.plugins, &bus.automation)
                 }
             };
             plugins.chain(ui, chain, next_id);
             ui.separator();
-            equalizer(ui, &mut effects.eq, sample_rate);
+            equalizer(ui, &mut effects.eq, curves, sample_rate);
             ui.separator();
-            compressor(ui, &mut effects.compressor, reductions(strip));
+            compressor(ui, &mut effects.compressor, curves, reductions(strip));
             if let Strip::Track(index) = strip {
                 ui.separator();
                 routing(ui, project, index);
@@ -153,28 +158,71 @@ pub fn show_window(
     }
 }
 
-fn equalizer(ui: &mut Ui, eq: &mut EqSettings, sample_rate: u32) {
+/// Curseur bloqué si une courbe le conduit.
+fn effect_slider(
+    ui: &mut Ui,
+    curves: &[Automation],
+    param: EffectParam,
+    slider: Slider,
+) -> Response {
+    ui.label(effect_name(param));
+    let target = Target::Effect(param);
+    let driven = curves.iter().any(|curve| curve.target == target);
+    ui.add_enabled(!driven, slider)
+        .on_disabled_hover_text(DRIVEN)
+}
+
+fn equalizer(ui: &mut Ui, eq: &mut EqSettings, curves: &[Automation], sample_rate: u32) {
     ui.checkbox(&mut eq.enabled, "Égaliseur");
     curve(ui, eq, sample_rate);
     let default = EqSettings::default();
     Grid::new("eq").num_columns(2).show(ui, |ui| {
-        for (label, value, reset, slider) in [
+        for (param, value, reset, slider) in [
             (
-                "Coupe-bas",
+                EffectParam::LowCut,
                 &mut eq.low_cut_hz,
                 default.low_cut_hz,
                 low_cut as fn(&mut f32) -> Slider<'_>,
             ),
-            ("Grave", &mut eq.low_hz, default.low_hz, frequency),
-            ("Gain grave", &mut eq.low_db, default.low_db, decibels),
-            ("Médium", &mut eq.mid_hz, default.mid_hz, frequency),
-            ("Gain médium", &mut eq.mid_db, default.mid_db, decibels),
-            ("Finesse (Q)", &mut eq.mid_q, default.mid_q, sharpness),
-            ("Aigu", &mut eq.high_hz, default.high_hz, frequency),
-            ("Gain aigu", &mut eq.high_db, default.high_db, decibels),
+            (
+                EffectParam::LowFrequency,
+                &mut eq.low_hz,
+                default.low_hz,
+                frequency,
+            ),
+            (
+                EffectParam::LowGain,
+                &mut eq.low_db,
+                default.low_db,
+                decibels,
+            ),
+            (
+                EffectParam::MidFrequency,
+                &mut eq.mid_hz,
+                default.mid_hz,
+                frequency,
+            ),
+            (
+                EffectParam::MidGain,
+                &mut eq.mid_db,
+                default.mid_db,
+                decibels,
+            ),
+            (EffectParam::MidQ, &mut eq.mid_q, default.mid_q, sharpness),
+            (
+                EffectParam::HighFrequency,
+                &mut eq.high_hz,
+                default.high_hz,
+                frequency,
+            ),
+            (
+                EffectParam::HighGain,
+                &mut eq.high_db,
+                default.high_db,
+                decibels,
+            ),
         ] {
-            ui.label(label);
-            if ui.add(slider(value)).double_clicked() {
+            if effect_slider(ui, curves, param, slider(value)).double_clicked() {
                 *value = reset;
             }
             ui.end_row();
@@ -244,30 +292,45 @@ fn curve(ui: &mut Ui, eq: &EqSettings, sample_rate: u32) {
     painter.add(Shape::line(points, Stroke::new(2.0, color)));
 }
 
-fn compressor(ui: &mut Ui, settings: &mut CompressorSettings, reduction: f32) {
+fn compressor(
+    ui: &mut Ui,
+    settings: &mut CompressorSettings,
+    curves: &[Automation],
+    reduction: f32,
+) {
     ui.checkbox(&mut settings.enabled, "Compresseur");
     Grid::new("compressor").num_columns(2).show(ui, |ui| {
-        ui.label("Seuil");
-        ui.add(
+        effect_slider(
+            ui,
+            curves,
+            EffectParam::Threshold,
             Slider::new(&mut settings.threshold_db, THRESHOLD_RANGE)
                 .fixed_decimals(1)
                 .suffix(" dB"),
         );
         ui.end_row();
-        ui.label("Rapport");
-        ui.add(
+        effect_slider(
+            ui,
+            curves,
+            EffectParam::Ratio,
             Slider::new(&mut settings.ratio, RATIO_RANGE)
                 .logarithmic(true)
                 .fixed_decimals(1)
                 .suffix(":1"),
         );
         ui.end_row();
-        for (label, value, range) in [
-            ("Attaque", &mut settings.attack_ms, ATTACK_RANGE),
-            ("Relâchement", &mut settings.release_ms, RELEASE_RANGE),
+        for (param, value, range) in [
+            (EffectParam::Attack, &mut settings.attack_ms, ATTACK_RANGE),
+            (
+                EffectParam::Release,
+                &mut settings.release_ms,
+                RELEASE_RANGE,
+            ),
         ] {
-            ui.label(label);
-            ui.add(
+            effect_slider(
+                ui,
+                curves,
+                param,
                 Slider::new(value, range)
                     .logarithmic(true)
                     .max_decimals(1)
@@ -275,8 +338,10 @@ fn compressor(ui: &mut Ui, settings: &mut CompressorSettings, reduction: f32) {
             );
             ui.end_row();
         }
-        ui.label("Gain de sortie");
-        ui.add(
+        effect_slider(
+            ui,
+            curves,
+            EffectParam::Makeup,
             Slider::new(&mut settings.makeup_db, MAKEUP_RANGE)
                 .fixed_decimals(1)
                 .suffix(" dB"),
@@ -330,9 +395,13 @@ fn routing(ui: &mut Ui, project: &mut Project, index: usize) {
         for (bus, content) in project.buses.iter().enumerate() {
             ui.label(format!("Départ {}", content.name));
             let mut level = track.send_db(bus);
-            if gain_slider(ui, &mut level) {
-                level = GAIN_FLOOR_DB;
-            }
+            let target = Target::Send(bus);
+            let driven = track.automation.iter().any(|curve| curve.target == target);
+            ui.add_enabled_ui(!driven, |ui| {
+                if gain_slider(ui, &mut level) {
+                    level = GAIN_FLOOR_DB;
+                }
+            });
             track.set_send(bus, level);
             ui.end_row();
         }

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
+use crate::automation::{Automation, Clock, Param};
 use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
 use crate::control::{ControlPlayer, ControlValues, Controller};
-use crate::dsp::Smoother;
+use crate::dsp::{Smoother, fader_gain};
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
 use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
@@ -74,6 +75,8 @@ pub(crate) struct Track {
     output: Option<usize>,
     /// Niveau de départ vers chaque bus, en plus de la sortie.
     sends: [f32; MAX_BUSES],
+    /// Niveaux conduits par une courbe.
+    automated_sends: [Option<f32>; MAX_BUSES],
     to_master: Smoother,
     to_buses: [Smoother; MAX_BUSES],
 }
@@ -97,6 +100,7 @@ impl Track {
             silenced_by_solo: false,
             output: None,
             sends: [0.0; MAX_BUSES],
+            automated_sends: [None; MAX_BUSES],
             to_master: level(1.0),
             to_buses: std::array::from_fn(|_| level(0.0)),
         }
@@ -137,6 +141,7 @@ impl Track {
         self.synth.rest();
         self.controls.reset();
         self.sounding = false;
+        self.channel.forget_params();
         std::mem::replace(&mut self.instrument, instrument)
     }
 
@@ -146,8 +151,7 @@ impl Track {
 
     /// Retard cumulé de l'instrument et des plugins de la tranche.
     pub fn plugin_latency(&self) -> usize {
-        let instrument = self.instrument.as_ref();
-        instrument.map_or(0, |plugin| plugin.latency()) + self.channel.plugin_latency()
+        self.instrument_latency() + self.channel.plugin_latency()
     }
 
     pub fn play_note(&mut self, pitch: u8, velocity: f32) {
@@ -222,9 +226,50 @@ impl Track {
     fn update_routes(&mut self) {
         let main = |on: bool| if on { 1.0 } else { 0.0 };
         self.to_master.set_target(main(self.output.is_none()));
-        for (bus, (level, send)) in self.to_buses.iter_mut().zip(self.sends).enumerate() {
+        for (bus, level) in self.to_buses.iter_mut().enumerate() {
+            let send = self.automated_sends[bus].unwrap_or(self.sends[bus]);
             level.set_target(main(self.output == Some(bus)) + send);
         }
+    }
+
+    /// Installe des courbes et rend les anciennes, à ne pas détruire sur le thread
+    /// audio.
+    #[must_use]
+    pub fn replace_automation(
+        &mut self,
+        automation: Option<Box<Automation>>,
+    ) -> Option<Box<Automation>> {
+        let old = self.channel.replace_automation(automation);
+        self.apply_automation();
+        old
+    }
+
+    /// Lit les courbes à cet instant.
+    pub fn follow(&mut self, clock: &Clock) {
+        if self.channel.is_automated() {
+            self.channel.follow(clock);
+            self.apply_automation();
+        }
+    }
+
+    fn apply_automation(&mut self) {
+        let mut sends = [None; MAX_BUSES];
+        for (param, value) in self.channel.automated() {
+            if let Param::Send(bus) = param
+                && let Some(send) = sends.get_mut(bus)
+            {
+                *send = Some(fader_gain(value as f32));
+            }
+        }
+        if sends != self.automated_sends {
+            self.automated_sends = sends;
+            self.update_routes();
+        }
+    }
+
+    pub fn instrument_latency(&self) -> usize {
+        let instrument = self.instrument.as_ref();
+        instrument.map_or(0, |plugin| plugin.latency())
     }
 
     /// Prend les réglages sans transition si rien n'est audible ici.
@@ -287,6 +332,7 @@ impl Track {
             let events = Events {
                 notes: self.sequencer.advance(timeline, frames),
                 controls,
+                params: self.channel.instrument_params(),
             };
             instrument.process(state, events, in_left, in_right);
             self.sounding = is_audible(in_left, in_right);

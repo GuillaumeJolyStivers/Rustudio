@@ -531,3 +531,10 @@ fn recording_rolls_past_the_loop_and_the_content() {
     render(&mut processor, 256);
     assert_eq!(handle.transport().playhead, 256, "repart du début");
 }
+
+/// L'ouverture de la sortie le déplace plusieurs fois sur la pile du thread principal.
+#[test]
+fn the_processor_stays_small_on_the_stack() {
+    let size = size_of::<AudioProcessor>();
+    assert!(size < 16_384, "{size} octets");
+}

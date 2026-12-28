@@ -12,6 +12,8 @@ use crate::engine::INTERNAL_BLOCK;
 const LOOKAHEAD_SECONDS: f32 = 0.005;
 /// Lissage des réglages de l'égaliseur.
 const GLIDE_SECONDS: f32 = 0.02;
+/// Pas du lissage. Fixe : le son ne dépend pas de la taille des blocs.
+const GLIDE_FRAMES: usize = 32;
 /// Transition autour du seuil du compresseur.
 const KNEE_DB: f32 = 6.0;
 /// Pente des plateaux et du coupe-bas : sans bosse à la fréquence de coupure.
@@ -91,26 +93,106 @@ pub struct EffectSettings {
     pub compressor: CompressorSettings,
 }
 
+/// Réglage continu des effets intégrés.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EffectParam {
+    LowCut,
+    LowFrequency,
+    LowGain,
+    MidFrequency,
+    MidGain,
+    MidQ,
+    HighFrequency,
+    HighGain,
+    Threshold,
+    Ratio,
+    Attack,
+    Release,
+    Makeup,
+}
+
+impl EffectParam {
+    /// Ceux de l'égaliseur, puis ceux du compresseur.
+    pub const ALL: [Self; 13] = [
+        Self::LowCut,
+        Self::LowFrequency,
+        Self::LowGain,
+        Self::MidFrequency,
+        Self::MidGain,
+        Self::MidQ,
+        Self::HighFrequency,
+        Self::HighGain,
+        Self::Threshold,
+        Self::Ratio,
+        Self::Attack,
+        Self::Release,
+        Self::Makeup,
+    ];
+
+    pub fn range(self) -> RangeInclusive<f32> {
+        match self {
+            Self::LowCut | Self::LowFrequency | Self::MidFrequency | Self::HighFrequency => {
+                FREQUENCY_RANGE
+            }
+            Self::LowGain | Self::MidGain | Self::HighGain => EQ_GAIN_RANGE,
+            Self::MidQ => Q_RANGE,
+            Self::Threshold => THRESHOLD_RANGE,
+            Self::Ratio => RATIO_RANGE,
+            Self::Attack => ATTACK_RANGE,
+            Self::Release => RELEASE_RANGE,
+            Self::Makeup => MAKEUP_RANGE,
+        }
+    }
+
+    /// Fréquences, durées et rapports se règlent en proportion ; les dB, non.
+    pub fn is_logarithmic(self) -> bool {
+        !matches!(
+            self,
+            Self::LowGain | Self::MidGain | Self::HighGain | Self::Threshold | Self::Makeup
+        )
+    }
+
+    pub fn is_equalizer(self) -> bool {
+        !matches!(
+            self,
+            Self::Threshold | Self::Ratio | Self::Attack | Self::Release | Self::Makeup
+        )
+    }
+
+    pub fn get(self, settings: &EffectSettings) -> f32 {
+        *self.place(&mut settings.clone())
+    }
+
+    pub fn set(self, settings: &mut EffectSettings, value: f32) {
+        *self.place(settings) = value;
+    }
+
+    fn place(self, settings: &mut EffectSettings) -> &mut f32 {
+        let EffectSettings { eq, compressor } = settings;
+        match self {
+            Self::LowCut => &mut eq.low_cut_hz,
+            Self::LowFrequency => &mut eq.low_hz,
+            Self::LowGain => &mut eq.low_db,
+            Self::MidFrequency => &mut eq.mid_hz,
+            Self::MidGain => &mut eq.mid_db,
+            Self::MidQ => &mut eq.mid_q,
+            Self::HighFrequency => &mut eq.high_hz,
+            Self::HighGain => &mut eq.high_db,
+            Self::Threshold => &mut compressor.threshold_db,
+            Self::Ratio => &mut compressor.ratio,
+            Self::Attack => &mut compressor.attack_ms,
+            Self::Release => &mut compressor.release_ms,
+            Self::Makeup => &mut compressor.makeup_db,
+        }
+    }
+}
+
 impl EffectSettings {
     /// Ramène chaque valeur dans sa plage.
     pub fn sanitized(mut self) -> Self {
-        let eq = &mut self.eq;
-        let compressor = &mut self.compressor;
-        for (value, range) in [
-            (&mut eq.low_cut_hz, FREQUENCY_RANGE),
-            (&mut eq.low_hz, FREQUENCY_RANGE),
-            (&mut eq.low_db, EQ_GAIN_RANGE),
-            (&mut eq.mid_hz, FREQUENCY_RANGE),
-            (&mut eq.mid_db, EQ_GAIN_RANGE),
-            (&mut eq.mid_q, Q_RANGE),
-            (&mut eq.high_hz, FREQUENCY_RANGE),
-            (&mut eq.high_db, EQ_GAIN_RANGE),
-            (&mut compressor.threshold_db, THRESHOLD_RANGE),
-            (&mut compressor.ratio, RATIO_RANGE),
-            (&mut compressor.attack_ms, ATTACK_RANGE),
-            (&mut compressor.release_ms, RELEASE_RANGE),
-            (&mut compressor.makeup_db, MAKEUP_RANGE),
-        ] {
+        for param in EffectParam::ALL {
+            let range = param.range();
+            let value = param.place(&mut self);
             // `max` puis `min` écartent aussi NaN.
             *value = value.max(*range.start()).min(*range.end());
         }
@@ -255,6 +337,8 @@ struct Equalizer {
     /// Dosage de l'effet, pour l'activer sans clic.
     mix: Smoother,
     enabled: bool,
+    /// Échantillons avant le prochain pas du lissage.
+    until_glide: usize,
 }
 
 impl Equalizer {
@@ -268,6 +352,7 @@ impl Equalizer {
             states: Default::default(),
             mix: Smoother::new(0.0, GLIDE_SECONDS / 2.0, rate),
             enabled: false,
+            until_glide: 0,
         }
     }
 
@@ -285,6 +370,7 @@ impl Equalizer {
     /// Oublie le passé et prend les réglages demandés sans transition.
     fn reset(&mut self) {
         self.states = Default::default();
+        self.until_glide = 0;
         self.mix.snap();
         if self.current != self.target {
             self.current = self.target;
@@ -292,11 +378,11 @@ impl Equalizer {
         }
     }
 
-    fn glide(&mut self, frames: usize) {
+    fn glide(&mut self) {
         if self.current == self.target {
             return;
         }
-        let step = 1.0 - (-(frames as f32) / (GLIDE_SECONDS * self.rate as f32)).exp();
+        let step = 1.0 - (-(GLIDE_FRAMES as f32) / (GLIDE_SECONDS * self.rate as f32)).exp();
         for (current, target) in self.current.iter_mut().zip(self.target) {
             *current += (target - *current) * step;
             if (target - *current).abs() < 1.0e-3 {
@@ -311,8 +397,12 @@ impl Equalizer {
             self.reset();
             return;
         }
-        self.glide(left.len());
         for (left, right) in left.iter_mut().zip(right) {
+            if self.until_glide == 0 {
+                self.glide();
+                self.until_glide = GLIDE_FRAMES;
+            }
+            self.until_glide -= 1;
             let mix = self.mix.next_value();
             for (channel, sample) in [left, right].into_iter().enumerate() {
                 let mut wet = f64::from(*sample);

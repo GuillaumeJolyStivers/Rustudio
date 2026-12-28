@@ -5,8 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use daw_core::effects::EffectSettings;
-use daw_core::{Command, MAX_BUSES, MAX_TRACKS, Playlist, Strip};
+use daw_core::{Automation, AutomationLane, Command, MAX_BUSES, MAX_TRACKS, Playlist, Strip};
 
+use crate::automation;
 use crate::media::Media;
 use crate::project::{Bus, Clip, Project, Track, fader_gain};
 
@@ -18,6 +19,7 @@ struct SentTrack {
     ready: Vec<bool>,
     /// L'instrument est un plugin, même absent : le synthétiseur se tait.
     external: bool,
+    curves: Vec<AutomationLane>,
 }
 
 pub struct EngineSync {
@@ -26,6 +28,7 @@ pub struct EngineSync {
     loop_range: Option<Range<u64>>,
     tracks: [SentTrack; MAX_TRACKS],
     buses: [Bus; MAX_BUSES],
+    bus_curves: [Vec<AutomationLane>; MAX_BUSES],
 }
 
 impl EngineSync {
@@ -37,6 +40,7 @@ impl EngineSync {
             loop_range: None,
             tracks: std::array::from_fn(|_| SentTrack::default()),
             buses: Default::default(),
+            bus_curves: Default::default(),
         }
     }
 
@@ -112,6 +116,11 @@ impl EngineSync {
                     sent.settings.set_send(bus, track.send_db(bus));
                 }
             }
+            let curves = track_curves(track, self.sample_rate);
+            if curves != sent.curves {
+                send(automation_command(Strip::Track(index), &curves))?;
+                sent.curves = curves;
+            }
         }
         let empty = Bus::default();
         for (index, sent) in self.buses.iter_mut().enumerate() {
@@ -123,6 +132,11 @@ impl EngineSync {
             if (bus.gain_db, bus.pan, bus.muted) != (sent.gain_db, sent.pan, sent.muted) {
                 send(bus_command(index, bus))?;
                 (sent.gain_db, sent.pan, sent.muted) = (bus.gain_db, bus.pan, bus.muted);
+            }
+            let curves = bus_curves(bus, self.sample_rate);
+            if curves != self.bus_curves[index] {
+                send(automation_command(Strip::Bus(index), &curves))?;
+                self.bus_curves[index] = curves;
             }
         }
         Ok(())
@@ -143,6 +157,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
             solo_command(index, track),
             effects_command(Strip::Track(index), track.effects),
             output_command(index, track),
+            automation_command(Strip::Track(index), &track_curves(track, sample_rate)),
         ]);
         commands.extend((0..project.buses.len()).map(|bus| send_command(index, track, bus)));
     }
@@ -150,9 +165,26 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         commands.extend([
             bus_command(index, bus),
             effects_command(Strip::Bus(index), bus.effects),
+            automation_command(Strip::Bus(index), &bus_curves(bus, sample_rate)),
         ]);
     }
     commands
+}
+
+fn track_curves(track: &Track, sample_rate: u32) -> Vec<AutomationLane> {
+    let instrument = track.instrument_plugin.as_ref();
+    automation::lanes(&track.automation, instrument, &track.plugins, sample_rate)
+}
+
+fn bus_curves(bus: &Bus, sample_rate: u32) -> Vec<AutomationLane> {
+    automation::lanes(&bus.automation, None, &bus.plugins, sample_rate)
+}
+
+fn automation_command(strip: Strip, curves: &[AutomationLane]) -> Command {
+    Command::SetAutomation {
+        strip,
+        automation: (!curves.is_empty()).then(|| Box::new(Automation::new(curves.iter().cloned()))),
+    }
 }
 
 fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32) -> Command {
@@ -246,6 +278,8 @@ fn bus_command(bus: usize, settings: &Bus) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::automation::Target;
+    use crate::curve::Point;
     use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
     use crate::project::{GAIN_FLOOR_DB, LoopRange, Note};
@@ -394,6 +428,49 @@ mod tests {
         let first = output.iter().position(|sample| *sample != 0.0).unwrap();
         assert!((24_000..24_010).contains(&first), "{first}");
         assert!(output.len() > 48_000);
+    }
+
+    #[test]
+    fn curves_reach_the_engine_live_and_the_export() {
+        let mut media = Media::default();
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 96_000]), 48_000);
+        media.insert(Path::new("clip.wav"), audio);
+        let mut project = project(vec![vec![clip(1, 0.0, 2.0)]]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        let point = |time, value| Point { time, value };
+        project.tracks[0].automation.push(automation::Automation {
+            target: Target::Volume,
+            points: vec![point(0.0, 0.0), point(1.0, 0.0), point(1.1, GAIN_FLOOR_DB)],
+        });
+        // Même pendant un geste : la courbe s'entend pendant qu'on la dessine.
+        assert!(matches!(
+            changes(&mut sync, &project, &media, false)[..],
+            [Command::SetAutomation {
+                automation: Some(_),
+                ..
+            }]
+        ));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
+        let mut output = Vec::new();
+        let setup = full_setup(&project, &media, 48_000);
+        render_offline(48_000, setup, 1.0, |left, _| {
+            output.extend_from_slice(left);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        assert_eq!((output[0], output[47_000]), (0.5, 0.5));
+        assert_eq!(output[60_000], 0.0);
+
+        project.tracks[0].automation.clear();
+        assert!(matches!(
+            changes(&mut sync, &project, &media, false)[..],
+            [Command::SetAutomation {
+                automation: None,
+                ..
+            }]
+        ));
     }
 
     #[test]

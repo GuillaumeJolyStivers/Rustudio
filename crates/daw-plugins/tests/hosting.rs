@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::synth::Note;
 use daw_core::{
-    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Playlist, Region,
-    Strip, create_engine, render_offline,
+    AudioClip, AudioProcessor, Automation, AutomationLane, Command, ControlPoint, Controller,
+    EngineHandle, Param, Playlist, Region, Strip, create_engine, render_offline,
 };
 use daw_plugins::{Catalog, Place, PluginKey, PluginState, Rack, Wanted, describe};
 
@@ -161,6 +161,60 @@ fn an_effect_follows_its_parameters_and_its_latency() {
     studio.assert_no_fault(1);
 }
 
+/// Le plugin d'essai lit ses réglages au début de chaque bloc reçu.
+#[test]
+fn an_automated_setting_sounds_the_same_in_playback_and_export() {
+    let mut studio = Studio::new();
+    let key = key(GAIN);
+    let effect = [wanted(1, &key, Place::Effect(TRACK, 0))];
+    let setup = || {
+        let param = Param::Plugin { slot: 0, id: LEVEL };
+        // Une descente, une marche, puis une remontée.
+        let points = vec![(3_000, 1.0), (20_000, 0.25), (20_000, 0.75), (30_000, 0.0)];
+        let lane = AutomationLane::new(param, false, points);
+        vec![
+            constant(0, 0.5),
+            Command::SetAutomation {
+                strip: TRACK,
+                automation: Some(Box::new(Automation::new([lane]))),
+            },
+        ]
+    };
+    studio.settle(&effect);
+    for command in setup() {
+        studio.send(command);
+    }
+    studio.settle(&effect);
+    studio.send(Command::Play);
+    let played: Vec<f32> = [300, 4_096, 77, 10_000, 18_000]
+        .into_iter()
+        .flat_map(|frames| studio.run(frames))
+        .collect();
+
+    let mut commands = setup();
+    commands.extend(studio.rack.offline(&effect, RATE).unwrap());
+    let exported = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        render_offline(RATE, commands, 1.0, |left, _| {
+            output.extend_from_slice(left);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        output
+    })
+    .join()
+    .unwrap();
+    // Le fondu de départ de la lecture passé.
+    for frame in 1_000..played.len() {
+        let gap = (played[frame] - exported[frame]).abs();
+        assert!(gap < 1.0e-6, "{frame} : {gap}");
+    }
+    assert_eq!(exported[2_000], 0.5);
+    assert!((exported[11_500] - 0.3125).abs() < 0.002);
+    assert_eq!(exported[31_000], 0.0);
+    studio.assert_no_fault(1);
+}
+
 #[test]
 fn plugins_move_and_leave_with_the_project() {
     let mut studio = Studio::new();
@@ -199,14 +253,17 @@ fn settings_are_saved_undone_and_restored() {
     let key = key(GAIN);
     let mut effect = wanted(1, &key, Place::Effect(TRACK, 0));
     studio.settle(&[effect]);
-    assert!(studio.rack.take_changes(true).is_empty(), "rien n'a changé");
+    assert!(
+        studio.rack.take_changes(|_| true).is_empty(),
+        "rien n'a changé"
+    );
     studio.rack.set_parameter(1, LEVEL, 1.5);
     studio.run(1_024);
     // Le geste n'est pas encore fini.
-    assert!(studio.rack.take_changes(false).is_empty());
+    assert!(studio.rack.take_changes(|_| false).is_empty());
     let started = Instant::now();
     let changes = loop {
-        let changes = studio.rack.take_changes(false);
+        let changes = studio.rack.take_changes(|_| false);
         if !changes.is_empty() {
             break changes;
         }
@@ -230,7 +287,7 @@ fn settings_are_saved_undone_and_restored() {
     effect.state = Some(&read);
     reopened.settle(&[effect]);
     assert_eq!(level(&reopened), 1.5);
-    assert!(reopened.rack.take_changes(true).is_empty());
+    assert!(reopened.rack.take_changes(|_| true).is_empty());
     studio.assert_no_fault(1);
 }
 

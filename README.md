@@ -21,6 +21,8 @@ mixage, effets, plugins CLAP et enregistrement.
   enregistrés, puis dessinés sous les notes. Quantification.
 - **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs, égaliseur et
   compresseur par tranche.
+- **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
+  courbe dessinée sur la timeline, avec le bouton A de la piste ou du bus.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du
   plugin ne s'ouvre que sous Windows ; ailleurs, Rustudio affiche une liste de réglages.
 - **Export** : WAV stéréo 24 bits.

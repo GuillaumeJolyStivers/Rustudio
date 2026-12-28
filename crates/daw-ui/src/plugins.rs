@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use daw_core::{Command, MAX_PLUGINS};
-use daw_plugins::{Catalog, PluginInfo, Rack, default_folders, probe_in_child};
+use daw_plugins::{Catalog, Parameter, PluginInfo, Rack, default_folders, probe_in_child};
 use eframe::egui::{
     Align, Button, ComboBox, Context, Id, Layout, RichText, ScrollArea, Slider, Ui, Window, vec2,
 };
@@ -114,6 +114,14 @@ impl Plugins {
     /// Écrit dans le projet les réglages changés dans les plugins. `now` : voir
     /// [`Rack::take_changes`].
     pub fn write_states(&mut self, project: &mut Project, now: bool) {
+        // Une courbe bouge les réglages sans que l'utilisateur ait rien changé : seul ce
+        // que le plugin signale compte alors.
+        let automated: Vec<u64> = project
+            .plugins()
+            .filter(|slot| !slot.automation.is_empty())
+            .map(|slot| slot.id)
+            .collect();
+        let now = |id| now && !automated.contains(&id);
         for (id, state) in self.rack.take_changes(now) {
             if let Some(slot) = project.plugins_mut().find(|slot| slot.id == id) {
                 slot.state = Some(state);
@@ -124,6 +132,14 @@ impl Plugins {
     /// Commandes installant des copies des plugins dans un moteur hors ligne.
     pub fn offline(&mut self, project: &Project, sample_rate: u32) -> Result<Vec<Command>, String> {
         self.rack.offline(&project.wanted_plugins(), sample_rate)
+    }
+
+    pub fn parameter_count(&self, id: u64) -> usize {
+        self.rack.parameter_count(id)
+    }
+
+    pub fn parameter(&self, id: u64, index: usize) -> Option<Parameter> {
+        self.rack.parameter(id, index)
     }
 
     fn is_open(&self, id: u64) -> bool {
@@ -223,6 +239,7 @@ impl Plugins {
             name: plugin.name,
             enabled: true,
             state: None,
+            automation: Vec::new(),
         }
     }
 
@@ -452,6 +469,7 @@ pub fn missing(id: u64) -> PluginSlot {
         name: "Absent".into(),
         enabled: true,
         state: None,
+        automation: Vec::new(),
     }
 }
 

@@ -5,24 +5,44 @@ use daw_core::effects::EffectSettings;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{Button, Color32, Key, Label, RichText, Sense, Slider, TextEdit, Ui};
 
+use crate::automation::{self, Curves, Target};
 use crate::peak_meter::PeakMeter;
-use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Track};
+use crate::plugins::Plugins;
+use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project};
+
+/// Explique un curseur bloqué.
+pub const DRIVEN: &str = "Suit sa courbe : modifiez-la avec le bouton A";
 
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
 const EFFECTS_COLOR: Color32 = Color32::from_rgb(110, 175, 230);
 const ARM_COLOR: Color32 = Color32::from_rgb(230, 70, 70);
 const SOLO_COLOR: Color32 = Color32::from_rgb(225, 180, 60);
 
-/// Dessine la tranche et renvoie vrai si la suppression de la piste est demandée.
+/// Ce que toutes les tranches ont en commun.
+pub struct Panel<'a> {
+    pub plugins: &'a Plugins,
+    /// Courbe montrée pour chaque tranche.
+    pub curves: &'a mut Curves,
+    /// Tranche dont les effets sont ouverts.
+    pub editing: &'a mut Option<Strip>,
+    /// En secondes : un réglage suit sa courbe à l'écran aussi.
+    pub playhead: f64,
+}
+
+/// Dessine la tranche d'une piste et renvoie vrai si sa suppression est demandée.
 pub fn show(
     ui: &mut Ui,
-    track: &mut Track,
+    project: &mut Project,
+    index: usize,
     meter: &PeakMeter,
     armed: &mut bool,
-    strip: Strip,
-    editing: &mut Option<Strip>,
+    panel: &mut Panel,
 ) -> bool {
     let mut remove = false;
+    let strip = Strip::Track(index);
+    let track = &mut project.tracks[index];
+    let driven = |target| automation::driven(&track.automation, target, panel.playhead);
+    let (driven_gain, driven_pan) = (driven(Target::Volume), driven(Target::Pan));
     ui.spacing_mut().item_spacing.y = 4.0;
     ui.horizontal(|ui| {
         let name_width = ui.available_width() - 128.0;
@@ -47,26 +67,37 @@ pub fn show(
     ui.spacing_mut().slider_width = 118.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
-        volume(ui, &mut track.gain_db);
+        volume(ui, &mut track.gain_db, driven_gain);
     });
     ui.horizontal(|ui| {
         ui.weak("Pan");
-        // La place d'un bouton à droite.
-        ui.spacing_mut().slider_width = 92.0;
-        pan_slider(ui, &mut track.pan);
+        // La place de deux boutons à droite.
+        ui.spacing_mut().slider_width = 62.0;
+        let track = &mut project.tracks[index];
+        pan_slider(ui, &mut track.pan, driven_pan);
         let active = has_effects(&track.effects, &track.plugins);
-        effects_button(ui, active, strip, editing);
+        effects_button(ui, active, strip, panel.editing);
+        automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
     meter.show_compact(ui);
     remove
 }
 
-pub fn pan_slider(ui: &mut Ui, pan: &mut f32) {
-    let slider = Slider::new(pan, -1.0..=1.0)
+/// `driven` : valeur imposée par une courbe. Le curseur la montre et ne se règle plus.
+pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) {
+    let mut shown = driven.unwrap_or(*pan);
+    let slider = Slider::new(&mut shown, -1.0..=1.0)
         .custom_formatter(|pan, _| format_pan(pan))
         .custom_parser(parse_pan);
-    if ui.add(slider).double_clicked() {
-        *pan = 0.0;
+    let response = ui
+        .add_enabled(driven.is_none(), slider)
+        .on_disabled_hover_text(DRIVEN);
+    if driven.is_none() {
+        *pan = if response.double_clicked() {
+            0.0
+        } else {
+            shown
+        };
     }
 }
 
@@ -144,10 +175,15 @@ pub fn name(ui: &mut Ui, name: &mut String) {
     ui.data_mut(|data| data.insert_temp(id, renaming));
 }
 
-/// Curseur de volume ; double-clic pour revenir à 0 dB.
-pub fn volume(ui: &mut Ui, db: &mut f32) {
-    if gain_slider(ui, db) {
-        *db = 0.0;
+/// Curseur de volume ; double-clic pour revenir à 0 dB. `driven` : valeur imposée
+/// par une courbe.
+pub fn volume(ui: &mut Ui, db: &mut f32, driven: Option<f32>) {
+    let mut shown = driven.unwrap_or(*db);
+    let reset = ui
+        .add_enabled_ui(driven.is_none(), |ui| gain_slider(ui, &mut shown))
+        .inner;
+    if driven.is_none() {
+        *db = if reset { 0.0 } else { shown };
     }
 }
 
@@ -160,7 +196,9 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
             format!("{db:+.1} dB")
         }
     });
-    ui.add(slider).double_clicked()
+    ui.add(slider)
+        .on_disabled_hover_text(DRIVEN)
+        .double_clicked()
 }
 
 fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) {
@@ -174,7 +212,7 @@ fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color3
     }
 }
 
-fn format_pan(pan: f64) -> String {
+pub fn format_pan(pan: f64) -> String {
     let percent = (pan * 100.0).round() as i32;
     match percent {
         0 => "C".to_owned(),

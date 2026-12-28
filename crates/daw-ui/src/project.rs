@@ -11,17 +11,18 @@ use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
     ControlPoint, Controller, DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS,
-    MIN_TEMPO, Region, Strip, dsp, fade_curve,
+    MIN_TEMPO, Region, Strip, fade_curve,
 };
 use daw_io::{MidiFile, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
 use crate::media::{LoadedAudio, file_name};
 
-/// En bas de course, un curseur de volume coupe complètement le son.
-pub const GAIN_FLOOR_DB: f32 = -60.0;
+pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
+
 pub const GAIN_CEILING_DB: f32 = 6.0;
 /// Durée minimale d'un clip après rognage ou découpe.
 pub const MIN_CLIP_SECONDS: f64 = 0.01;
@@ -33,19 +34,11 @@ pub const MIN_NOTE_SECONDS: f64 = 0.01;
 const MAX_START_SECONDS: f64 = 86_400.0;
 
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
-/// 6 : contrôleurs MIDI.
-const FILE_VERSION: u32 = 6;
+/// 6 : contrôleurs MIDI. 7 : automation.
+const FILE_VERSION: u32 = 7;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
-
-pub fn fader_gain(db: f32) -> f32 {
-    if db <= GAIN_FLOOR_DB {
-        0.0
-    } else {
-        dsp::db_to_gain(db)
-    }
-}
 
 /// Plugin placé sur une tranche.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59,6 +52,9 @@ pub struct PluginSlot {
     /// Absent tant que rien n'a changé depuis l'ajout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<PluginState>,
+    /// Réglages conduits par une courbe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<PluginAutomation>,
 }
 
 /// Note d'un clip MIDI. Instants en secondes, comme le reste du projet : changer
@@ -265,6 +261,9 @@ pub struct Track {
     /// Avant les effets intégrés, dans l'ordre.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginSlot>,
+    /// Réglages conduits par une courbe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Automation>,
     pub clips: Vec<Clip>,
 }
 
@@ -356,6 +355,8 @@ pub struct Bus {
     pub effects: EffectSettings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Automation>,
 }
 
 /// Région répétée. Garde sa place quand elle est désactivée.
@@ -559,6 +560,88 @@ impl Project {
         tracks
             .flat_map(|track| track.instrument_plugin.iter_mut().chain(&mut track.plugins))
             .chain(buses)
+    }
+
+    pub fn has_strip(&self, strip: Strip) -> bool {
+        match strip {
+            Strip::Track(index) => index < self.tracks.len(),
+            Strip::Bus(index) => index < self.buses.len(),
+        }
+    }
+
+    /// Plugins d'une tranche, instrument compris.
+    pub fn strip_plugins(&self, strip: Strip) -> impl Iterator<Item = &PluginSlot> {
+        let (instrument, plugins) = match strip {
+            Strip::Track(index) => self.tracks.get(index).map_or((None, &[][..]), |track| {
+                (track.instrument_plugin.as_ref(), &track.plugins)
+            }),
+            Strip::Bus(index) => {
+                let bus = self.buses.get(index);
+                (None, bus.map_or(&[][..], |bus| &bus.plugins))
+            }
+        };
+        instrument.into_iter().chain(plugins)
+    }
+
+    /// Courbes d'une tranche, hors plugins.
+    pub fn automation(&self, strip: Strip) -> &[Automation] {
+        match strip {
+            Strip::Track(index) => self.tracks.get(index).map(|track| &track.automation),
+            Strip::Bus(index) => self.buses.get(index).map(|bus| &bus.automation),
+        }
+        .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn automation_mut(&mut self, strip: Strip) -> Option<&mut Vec<Automation>> {
+        match strip {
+            Strip::Track(index) => self
+                .tracks
+                .get_mut(index)
+                .map(|track| &mut track.automation),
+            Strip::Bus(index) => self.buses.get_mut(index).map(|bus| &mut bus.automation),
+        }
+    }
+
+    /// Vrai si un réglage de la tranche suit une courbe.
+    pub fn has_automation(&self, strip: Strip) -> bool {
+        !self.automation(strip).is_empty()
+            || self
+                .strip_plugins(strip)
+                .any(|slot| !slot.automation.is_empty())
+    }
+
+    pub fn effects(&self, strip: Strip) -> EffectSettings {
+        match strip {
+            Strip::Track(index) => self.tracks.get(index).map(|track| track.effects),
+            Strip::Bus(index) => self.buses.get(index).map(|bus| bus.effects),
+        }
+        .unwrap_or_default()
+    }
+
+    /// Valeur d'un réglage quand aucune courbe ne le conduit.
+    pub fn setting(&self, strip: Strip, target: Target) -> f32 {
+        let (gain_db, pan) = match strip {
+            Strip::Track(index) => self
+                .tracks
+                .get(index)
+                .map_or((0.0, 0.0), |track| (track.gain_db, track.pan)),
+            Strip::Bus(index) => self
+                .buses
+                .get(index)
+                .map_or((0.0, 0.0), |bus| (bus.gain_db, bus.pan)),
+        };
+        match target {
+            Target::Volume => gain_db,
+            Target::Pan => pan,
+            Target::Send(bus) => match strip {
+                Strip::Track(index) => self
+                    .tracks
+                    .get(index)
+                    .map_or(GAIN_FLOOR_DB, |track| track.send_db(bus)),
+                Strip::Bus(_) => GAIN_FLOOR_DB,
+            },
+            Target::Effect(param) => param.get(&self.effects(strip)),
+        }
     }
 
     pub fn next_plugin_id(&self) -> u64 {
@@ -850,10 +933,20 @@ impl Project {
     }
 
     /// Change le tempo. Les clips MIDI gardent leur place en mesures, donc bougent
-    /// en secondes ; l'audio reste où il est.
+    /// en secondes, avec les courbes de leur piste ; l'audio reste où il est.
     pub fn set_tempo(&mut self, tempo: f32) {
         let ratio = f64::from(self.tempo) / f64::from(tempo);
         self.tempo = tempo;
+        for track in self.tracks.iter_mut().filter(|track| track.is_midi()) {
+            let own = track.automation.iter_mut().map(|curve| &mut curve.points);
+            let slots = track.instrument_plugin.iter_mut().chain(&mut track.plugins);
+            let slots = slots.flat_map(|slot| &mut slot.automation);
+            for points in own.chain(slots.map(|curve| &mut curve.points)) {
+                for point in points {
+                    point.time *= ratio;
+                }
+            }
+        }
         let clips = self.tracks.iter_mut().flat_map(|track| &mut track.clips);
         for clip in clips.filter(|clip| clip.is_midi()) {
             for value in [&mut clip.start, &mut clip.offset, &mut clip.length] {
@@ -893,6 +986,7 @@ impl Project {
                 track.sends.remove(index);
                 track.trim_sends();
             }
+            automation::remove_bus(&mut track.automation, index);
         }
     }
 
@@ -994,6 +1088,7 @@ impl Project {
             bus.pan = bus.pan.clamp(-1.0, 1.0);
             bus.effects = bus.effects.sanitized();
             bus.plugins.truncate(MAX_PLUGINS);
+            automation::sanitize(&mut bus.automation, 0, MAX_START_SECONDS);
         }
         let bus_count = self.buses.len();
         let range = &mut self.loop_range;
@@ -1018,6 +1113,7 @@ impl Project {
                 *db = db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
             }
             track.trim_sends();
+            automation::sanitize(&mut track.automation, bus_count, MAX_START_SECONDS);
             for clip in &mut track.clips {
                 id += 1;
                 clip.id = id;
@@ -1048,6 +1144,7 @@ impl Project {
         }
         for (slot, id) in self.plugins_mut().zip(1..) {
             slot.id = id;
+            automation::sanitize_plugin(&mut slot.automation, MAX_START_SECONDS);
         }
     }
 }
@@ -1477,6 +1574,53 @@ pub mod tests {
         assert_eq!(project.tempo, 60.0);
         let notes = project.tracks[2].clips[0].notes.as_ref().unwrap();
         assert_eq!((notes[0].start, notes[0].length), (4.0, 2.0));
+    }
+
+    #[test]
+    fn curves_survive_a_save_and_follow_buses_and_tempo() {
+        let point = |time, value| Point { time, value };
+        let curve = |target, points: &[Point]| Automation {
+            target,
+            points: points.to_vec(),
+        };
+        let mut project = midi_project();
+        project.add_bus();
+        project.add_bus();
+        let ramp = [point(0.0, -10.0), point(2.0, 0.0)];
+        project.tracks[0].automation = vec![curve(Target::Volume, &ramp)];
+        project.buses[1].automation = vec![curve(Target::Pan, &[point(1.0, 0.5)])];
+        let midi = project.tracks.iter().position(Track::is_midi).unwrap();
+        project.tracks[midi].automation =
+            vec![curve(Target::Send(0), &ramp), curve(Target::Send(1), &ramp)];
+        project.tracks[midi].plugins = vec![PluginSlot {
+            automation: vec![PluginAutomation {
+                id: 4,
+                name: "Niveau".to_owned(),
+                min: 0.0,
+                max: 1.0,
+                stepped: false,
+                points: vec![point(2.0, 0.5)],
+            }],
+            ..crate::plugins::missing(1)
+        }];
+
+        let text = serde_json::to_string(&project).unwrap();
+        let mut read: Project = serde_json::from_str(&text).unwrap();
+        read.normalize(Path::new(""));
+        assert_eq!(read.tracks[0].automation, project.tracks[0].automation);
+        assert_eq!(read.tracks[midi], project.tracks[midi]);
+        assert_eq!(read.buses, project.buses);
+
+        // Deux fois plus vite : la piste MIDI bouge, pas l'audio ni les bus.
+        project.set_tempo(project.tempo * 2.0);
+        let track = &project.tracks[midi];
+        assert_eq!(track.automation[0].points[1].time, 1.0);
+        assert_eq!(track.plugins[0].automation[0].points[0].time, 1.0);
+        assert_eq!(project.buses[1].automation[0].points[0].time, 1.0);
+        project.remove_bus(0);
+        let curves = &project.tracks[midi].automation;
+        assert_eq!(curves.len(), 1);
+        assert_eq!(curves[0].target, Target::Send(0));
     }
 
     #[test]

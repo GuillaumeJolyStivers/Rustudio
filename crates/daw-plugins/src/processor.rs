@@ -417,6 +417,9 @@ impl Processor {
             };
             self.events.push(param_event(id, value));
         }
+        for param in events.params {
+            self.push(param_event(param.id, param.value));
+        }
         self.fill_events(events);
 
         self.fill_inputs(left, right);

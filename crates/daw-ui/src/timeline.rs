@@ -4,14 +4,17 @@
 use daw_core::Strip;
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
-    PointerButton, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2,
-    vec2,
+    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, pos2, vec2,
 };
 
+use crate::automation::{self, Curves, Shown};
+use crate::curve::Point;
 use crate::media::{LoadedAudio, Media};
 use crate::peak_meter::PeakMeter;
+use crate::plugins::Plugins;
 use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
-use crate::strip;
+use crate::strip::{self, Panel};
 
 const STRIP_WIDTH: f32 = 230.0;
 /// Bande de la boucle, au-dessus des graduations.
@@ -21,6 +24,10 @@ const LANE_HEIGHT: f32 = 96.0;
 const CLIP_HEADER: f32 = 16.0;
 /// Largeur de la zone de rognage à chaque bord d'un clip.
 const EDGE_WIDTH: f32 = 7.0;
+/// Marge au-dessus et au-dessous d'une courbe.
+const CURVE_MARGIN: f32 = 10.0;
+/// Distance à laquelle la souris attrape un point.
+const POINT_REACH: f32 = 9.0;
 
 const BEATS_PER_BAR: f64 = 4.0;
 /// Écart minimal entre deux traits de la règle, en pixels.
@@ -32,6 +39,7 @@ const MIN_SCALE: f64 = 0.02;
 const MAX_SCALE: f64 = 20_000.0;
 const MIN_FIT_SECONDS: f64 = 8.0;
 
+const CURVE: Color32 = Color32::from_rgb(150, 85, 200);
 const LOOP: Color32 = Color32::from_rgb(90, 160, 90);
 const RECORDING: Color32 = Color32::from_rgb(220, 60, 60);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
@@ -208,6 +216,10 @@ pub struct Timeline {
     drag: Option<ClipDrag>,
     marquee: Option<Marquee>,
     loop_drag: Option<LoopDrag>,
+    /// Point de courbe tenu : tranche et rang.
+    point_drag: Option<(Strip, usize)>,
+    /// Courbe montrée sur chaque tranche.
+    pub curves: Curves,
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
     pub selected: Selection,
@@ -230,6 +242,8 @@ impl Timeline {
             drag: None,
             marquee: None,
             loop_drag: None,
+            point_drag: None,
+            curves: Curves::new(),
             rows_top: 0.0,
             selected: Selection::new(),
             armed: None,
@@ -288,12 +302,14 @@ impl Timeline {
     }
 
     /// Dessine la timeline et renvoie la position demandée pour la lecture.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         project: &mut Project,
         media: &Media,
         meters: &[PeakMeter],
+        plugins: &Plugins,
         editing: &mut Option<Strip>,
         playback: Playback,
     ) -> Option<f64> {
@@ -308,6 +324,7 @@ impl Timeline {
         self.apply_drag(ui, lanes, project, media);
         // Annuler ou supprimer une piste a pu faire disparaître des clips.
         self.selected.retain(|id| project.find(*id).is_some());
+        automation::forget_missing(&mut self.curves, project);
 
         let (row, _) = ui.allocate_exact_size(vec2(area.width(), RULER_HEIGHT), Sense::hover());
         let header = row.with_min_x(lanes.left());
@@ -330,7 +347,7 @@ impl Timeline {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.rows_top = ui.cursor().top();
-                for index in 0..project.tracks.len() {
+                for (index, meter) in meters.iter().enumerate().take(project.tracks.len()) {
                     let (row, _) = ui.allocate_exact_size(
                         vec2(ui.available_width(), LANE_HEIGHT),
                         Sense::hover(),
@@ -340,18 +357,16 @@ impl Timeline {
                         .id_salt(("strip", index))
                         .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
                     // `new_child` n'alloue rien : la place est déjà réservée.
-                    let track = &mut project.tracks[index];
                     let mut armed = self.armed == Some(index);
                     let was_armed = armed;
                     let strip_ui = &mut ui.new_child(builder);
-                    if strip::show(
-                        strip_ui,
-                        track,
-                        &meters[index],
-                        &mut armed,
-                        Strip::Track(index),
-                        editing,
-                    ) {
+                    let mut panel = Panel {
+                        plugins,
+                        curves: &mut self.curves,
+                        editing: &mut *editing,
+                        playhead: playback.playhead,
+                    };
+                    if strip::show(strip_ui, project, index, meter, &mut armed, &mut panel) {
                         removed = Some(index);
                     }
                     if armed != was_armed {
@@ -360,6 +375,7 @@ impl Timeline {
                     }
                     let lane = row.with_min_x(split);
                     seek = self.lane(ui, lane, index, project, media, &beats).or(seek);
+                    self.curve(ui, lane, project, Strip::Track(index));
                     if let Some(from) = playback.recording_from
                         && self.armed == Some(index)
                     {
@@ -374,6 +390,9 @@ impl Timeline {
                     }
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
                     ui.painter().hline(row.x_range(), row.bottom(), line);
+                }
+                for index in 0..project.buses.len() {
+                    self.bus_row(ui, project, index, &beats);
                 }
                 // Le vide sous la dernière piste réagit comme un couloir.
                 let below = lanes.with_min_y(ui.cursor().top());
@@ -395,6 +414,13 @@ impl Timeline {
         if let Some(index) = removed {
             project.tracks.remove(index);
             *editing = None;
+            let curves = std::mem::take(&mut self.curves);
+            let curves = curves.into_iter().filter_map(|(strip, shown)| match strip {
+                Strip::Track(track) if track == index => None,
+                Strip::Track(track) if track > index => Some((Strip::Track(track - 1), shown)),
+                strip => Some((strip, shown)),
+            });
+            self.curves = curves.collect();
             self.armed = match self.armed {
                 Some(armed) if armed == index => None,
                 Some(armed) if armed > index => Some(armed - 1),
@@ -650,6 +676,237 @@ impl Timeline {
         }
     }
 
+    /// Fond d'un couloir et ses temps.
+    fn grid(&self, ui: &Ui, lane: Rect, beats: &[Beat]) -> Painter {
+        let painter = ui.painter_at(lane);
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        painter.rect_filled(lane, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
+        for beat in beats {
+            let color = if beat.is_bar {
+                line.color
+            } else {
+                line.color.gamma_multiply(0.4)
+            };
+            painter.vline(self.x(lane, beat.time), lane.y_range(), (1.0, color));
+        }
+        painter
+    }
+
+    /// Couloir d'un bus, présent seulement quand on montre une de ses courbes.
+    fn bus_row(&mut self, ui: &mut Ui, project: &mut Project, index: usize, beats: &[Beat]) {
+        let strip = Strip::Bus(index);
+        let Some(shown) = self.curves.get(&strip) else {
+            return;
+        };
+        let title = shown.name.clone();
+        let size = vec2(ui.available_width(), LANE_HEIGHT);
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        let split = row.left() + STRIP_WIDTH;
+        let builder = UiBuilder::new()
+            .id_salt(("bus strip", index))
+            .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
+        let header = &mut ui.new_child(builder);
+        header.horizontal(|ui| {
+            ui.strong(&project.buses[index].name);
+            if ui
+                .small_button("×")
+                .on_hover_text("Masquer la courbe")
+                .clicked()
+            {
+                self.curves.remove(&strip);
+            }
+        });
+        header.weak(title);
+        let lane = row.with_min_x(split);
+        self.grid(ui, lane, beats);
+        self.curve(ui, lane, project, strip);
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter().hline(row.x_range(), row.bottom(), line);
+    }
+
+    /// Dessine la courbe montrée sur cette tranche et la modifie à la souris. Elle
+    /// passe devant les clips, qui ne réagissent plus.
+    fn curve(&mut self, ui: &Ui, lane: Rect, project: &mut Project, strip: Strip) {
+        let Some(shown) = self.curves.get(&strip).cloned() else {
+            return;
+        };
+        let id = ui.scope_id().with(("curve", strip));
+        let response = ui.interact(lane, id, Sense::click_and_drag());
+        if response.dragged_by(PointerButton::Middle) {
+            self.pan(f64::from(response.drag_delta().x));
+        }
+        let before = automation::points(project, strip, shown.key);
+        let mut points = before.to_vec();
+        self.edit_curve(
+            ui,
+            lane,
+            &response,
+            strip,
+            &shown,
+            &mut points,
+            project.tempo,
+        );
+        let changed = points != before;
+
+        let painter = ui.painter_at(lane);
+        let veil = ui.visuals().extreme_bg_color.gamma_multiply(0.6);
+        painter.rect_filled(lane, CornerRadius::ZERO, veil);
+        let place = |point: &Point| self.place(lane, &shown, point);
+        if points.is_empty() {
+            // Pas encore de courbe : la valeur du réglage, en pointillé.
+            let y = place(&Point {
+                time: 0.0,
+                value: shown.rest,
+            })
+            .y;
+            let line = [pos2(lane.left(), y), pos2(lane.right(), y)];
+            painter.extend(Shape::dashed_line(&line, Stroke::new(1.5, CURVE), 6.0, 4.0));
+        } else {
+            let first = place(&points[0]);
+            let last = place(&points[points.len() - 1]);
+            let mut line = vec![pos2(lane.left().min(first.x), first.y)];
+            line.extend(points.iter().map(place));
+            line.push(pos2(lane.right().max(last.x), last.y));
+            painter.line(line, Stroke::new(2.0, CURVE));
+        }
+        let held = self.point_drag.filter(|(held, _)| *held == strip);
+        let pointer = response.hover_pos();
+        let near = held
+            .map(|(_, rank)| rank)
+            .or_else(|| self.point_at(lane, &shown, &points, pointer?));
+        for (rank, point) in points.iter().enumerate() {
+            let center = place(point);
+            if (lane.left() - 6.0..=lane.right() + 6.0).contains(&center.x) {
+                let radius = if near == Some(rank) { 5.0 } else { 3.5 };
+                painter.circle_filled(center, radius, CURVE);
+            }
+        }
+        painter.text(
+            lane.left_top() + vec2(6.0, 2.0),
+            Align2::LEFT_TOP,
+            &shown.name,
+            FontId::proportional(12.0),
+            ui.visuals().strong_text_color(),
+        );
+        if let Some(point) = near.and_then(|rank| points.get(rank)) {
+            let at = place(point);
+            // Jamais hors du couloir.
+            let below = at.y < lane.top() + 24.0;
+            let (offset, anchor) = if below {
+                (8.0, Align2::LEFT_TOP)
+            } else {
+                (-6.0, Align2::LEFT_BOTTOM)
+            };
+            painter.text(
+                at + vec2(8.0, offset),
+                anchor,
+                automation::format(&shown, point.value),
+                FontId::proportional(12.0),
+                ui.visuals().strong_text_color(),
+            );
+        } else if response.hovered() {
+            response
+                .on_hover_cursor(CursorIcon::Crosshair)
+                .on_hover_text("Cliquer : poser un point. Glisser : le déplacer. Clic droit : l'effacer. Alt : sans grille.");
+        }
+        if changed {
+            automation::set_points(project, strip, &shown, points);
+        }
+    }
+
+    fn place(&self, lane: Rect, shown: &Shown, point: &Point) -> Pos2 {
+        let inner = lane.shrink2(vec2(0.0, CURVE_MARGIN));
+        let y = inner.bottom() - shown.scale.height(point.value) * inner.height();
+        pos2(self.x(lane, point.time), y)
+    }
+
+    /// Rang du point sous la souris.
+    fn point_at(&self, lane: Rect, shown: &Shown, points: &[Point], at: Pos2) -> Option<usize> {
+        let distance = |point: &Point| self.place(lane, shown, point).distance(at);
+        let nearest = points
+            .iter()
+            .enumerate()
+            .map(|(rank, point)| (rank, distance(point)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        nearest
+            .filter(|(_, distance)| *distance <= POINT_REACH)
+            .map(|(rank, _)| rank)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn edit_curve(
+        &mut self,
+        ui: &Ui,
+        lane: Rect,
+        response: &Response,
+        strip: Strip,
+        shown: &Shown,
+        points: &mut Vec<Point>,
+        tempo: f32,
+    ) {
+        let (pointer, pressed, erased, down, free) = ui.input(|input| {
+            (
+                input.pointer.latest_pos(),
+                input.pointer.primary_pressed(),
+                input.pointer.secondary_pressed(),
+                input.pointer.primary_down(),
+                input.modifiers.alt,
+            )
+        });
+        let Some(at) = pointer else {
+            return;
+        };
+        let inner = lane.shrink2(vec2(0.0, CURVE_MARGIN));
+        let time = self.time(lane, at.x);
+        let target = Point {
+            time: if free {
+                time
+            } else {
+                snap_to_beat(time, tempo)
+            },
+            value: shown.scale.value((inner.bottom() - at.y) / inner.height()),
+        };
+        if response.contains_pointer() {
+            let near = self.point_at(lane, shown, points, at);
+            if erased && let Some(rank) = near {
+                points.remove(rank);
+                self.point_drag = None;
+                return;
+            }
+            if pressed {
+                let rank = near.unwrap_or_else(|| {
+                    let rank = points.partition_point(|point| point.time <= target.time);
+                    points.insert(rank, target);
+                    rank
+                });
+                // Un point attrapé ne bouge que si la souris bouge.
+                self.point_drag = Some((strip, rank));
+                return;
+            }
+        }
+        if let Some((held, rank)) = self.point_drag
+            && held == strip
+        {
+            let moved = ui.input(|input| input.pointer.delta() != vec2(0.0, 0.0));
+            if down && moved && rank < points.len() {
+                // Entre ses voisins : l'ordre des points ne change jamais.
+                let earliest = rank
+                    .checked_sub(1)
+                    .map_or(0.0, |before| points[before].time);
+                let latest = points
+                    .get(rank + 1)
+                    .map_or(f64::INFINITY, |after| after.time);
+                points[rank] = Point {
+                    time: target.time.clamp(earliest, latest),
+                    ..target
+                };
+            }
+            if !down {
+                self.point_drag = None;
+            }
+        }
+    }
+
     /// Dessine un couloir et ses clips.
     fn lane(
         &mut self,
@@ -671,18 +928,7 @@ impl Timeline {
             self.blank = Some((index, self.time(lane, pointer.x)));
         }
 
-        let painter = ui.painter_at(lane);
-        let line = ui.visuals().widgets.noninteractive.bg_stroke;
-        painter.rect_filled(lane, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
-        for beat in beats {
-            let color = if beat.is_bar {
-                line.color
-            } else {
-                line.color.gamma_multiply(0.4)
-            };
-            painter.vline(self.x(lane, beat.time), lane.y_range(), (1.0, color));
-        }
-
+        let painter = self.grid(ui, lane, beats);
         let track = &project.tracks[index];
         let color = if track.muted {
             Color32::from_gray(110)
@@ -1047,6 +1293,7 @@ mod tests {
         project: Project,
         media: Media,
         meters: Vec<PeakMeter>,
+        plugins: Plugins,
         lanes: Rect,
         clock: f64,
     }
@@ -1056,8 +1303,10 @@ mod tests {
             let mut media = Media::default();
             let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 96_000]), 48_000);
             media.insert(Path::new("clip.wav"), audio);
+            let ctx = Context::default();
             let mut harness = Self {
-                ctx: Context::default(),
+                plugins: Plugins::new(&ctx),
+                ctx,
                 timeline: Timeline::new(),
                 project: project(vec![vec![clip(1, 0.0, 2.0)], vec![clip(2, 0.0, 2.0)]]),
                 media,
@@ -1092,6 +1341,7 @@ mod tests {
                     &mut self.project,
                     &self.media,
                     &self.meters,
+                    &self.plugins,
                     &mut None,
                     STOPPED,
                 );
@@ -1135,6 +1385,85 @@ mod tests {
 
     fn close(value: f64, expected: f64) {
         assert!((value - expected).abs() < 1.0e-3, "{value} != {expected}");
+    }
+
+    #[test]
+    fn a_curve_is_drawn_moved_and_erased_without_touching_the_clips() {
+        let mut harness = Harness::new();
+        let strip = Strip::Track(0);
+        let target = automation::Target::Volume;
+        let shown = Shown {
+            key: automation::Key::Strip(target),
+            name: "Volume".to_owned(),
+            scale: target.scale(),
+            rest: 0.0,
+        };
+        harness.timeline.curves.insert(strip, shown);
+        let clips = harness.project.tracks[0].clips.clone();
+        let points = |harness: &Harness| {
+            let curves = harness.project.tracks[0].automation.first();
+            curves.map_or(Vec::new(), |curve| curve.points.clone())
+        };
+        let (top, bottom) = (CURVE_MARGIN, LANE_HEIGHT - CURVE_MARGIN);
+
+        // Posé sur la grille, puis glissé ; un clic, sans grille, n'en bouge aucun.
+        let seeks = harness.gesture((0.98, top), (0.98, top), Modifiers::NONE);
+        assert!(seeks.is_empty());
+        harness.gesture((3.1, top), (2.02, bottom), Modifiers::NONE);
+        harness.gesture((3.17, top), (3.17, top), Modifiers::ALT);
+        let drawn = points(&harness);
+        assert_eq!(drawn.len(), 3);
+        close(drawn[0].time, 1.0);
+        close(drawn[1].time, 2.0);
+        close(drawn[2].time, 3.17);
+        assert_eq!(drawn[1].value, crate::project::GAIN_FLOOR_DB);
+        assert_eq!(drawn[2].value, crate::project::GAIN_CEILING_DB);
+
+        // Un point ne dépasse jamais ses voisins.
+        harness.gesture((2.0, bottom), (6.0, top), Modifiers::NONE);
+        close(points(&harness)[1].time, 3.17);
+        assert_eq!(harness.project.tracks[0].clips, clips);
+        assert!(harness.timeline.selected.is_empty());
+
+        for remaining in (0..3).rev() {
+            let last = *points(&harness).last().unwrap();
+            let shown = harness.timeline.curves[&strip].clone();
+            let lane = Rect::from_min_size(harness.lanes.min, vec2(700.0, LANE_HEIGHT));
+            let pos = harness.timeline.place(lane, &shown, &last);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            harness.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+            harness.frame(vec![button(true)], Modifiers::NONE);
+            harness.frame(vec![button(false)], Modifiers::NONE);
+            assert_eq!(points(&harness).len(), remaining);
+        }
+        assert!(harness.project.tracks[0].automation.is_empty());
+    }
+
+    #[test]
+    fn a_bus_curve_gets_its_own_row() {
+        let mut harness = Harness::new();
+        harness.project.add_bus();
+        let target = automation::Target::Pan;
+        let shown = Shown {
+            key: automation::Key::Strip(target),
+            name: "Panoramique".to_owned(),
+            scale: target.scale(),
+            rest: 0.0,
+        };
+        harness.timeline.curves.insert(Strip::Bus(0), shown);
+        let y = 2.0 * LANE_HEIGHT + CURVE_MARGIN;
+        harness.gesture((1.0, y), (1.0, y), Modifiers::NONE);
+        let points = &harness.project.buses[0].automation[0].points;
+        close(points[0].time, 1.0);
+        assert_eq!(points[0].value, 1.0);
+        harness.project.remove_bus(0);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        assert!(harness.timeline.curves.is_empty());
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
 use crate::settings::{Settings, recovery_folder};
-use crate::strip::volume;
+use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
 use crate::timeline::{Playback, Timeline};
 
@@ -553,6 +553,7 @@ impl App {
             }
         }
         self.timeline.selected.clear();
+        self.timeline.curves.clear();
         // Sinon la piste de même rang ouvrirait le micro.
         self.timeline.armed = None;
         self.fit_when_loaded = true;
@@ -1422,18 +1423,24 @@ impl App {
         .inner
     }
 
-    fn master(&mut self, ui: &mut Ui) {
+    fn master(&mut self, ui: &mut Ui, playhead: f64) {
         let project = &mut self.document.project;
         // Comme les pistes : rien ne doit changer pendant une prise.
         let editable = self.recording.is_none();
         ui.add_enabled_ui(editable, |ui| {
-            mixer::show_buses(ui, project, &self.bus_meters, &mut self.editing);
+            let mut panel = strip::Panel {
+                plugins: &self.plugins,
+                curves: &mut self.timeline.curves,
+                editing: &mut self.editing,
+                playhead,
+            };
+            mixer::show_buses(ui, project, &self.bus_meters, &mut panel);
         });
         ui.horizontal(|ui| {
             ui.add_enabled_ui(editable, |ui| mixer::add_bus_button(ui, project));
             ui.label("Volume général");
             ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 400.0);
-            volume(ui, &mut project.master_db);
+            volume(ui, &mut project.master_db, None);
         });
         self.master_meter.show(ui);
     }
@@ -1790,7 +1797,7 @@ impl eframe::App for App {
             .inner;
         Panel::bottom("master").show(ui, |ui| {
             ui.add_space(6.0);
-            self.master(ui);
+            self.master(ui, status.playhead);
             ui.separator();
             self.status(ui);
             ui.add_space(4.0);
@@ -1839,6 +1846,7 @@ impl eframe::App for App {
                     &mut self.document.project,
                     &self.media,
                     &self.track_meters,
+                    &self.plugins,
                     &mut self.editing,
                     playback,
                 )
