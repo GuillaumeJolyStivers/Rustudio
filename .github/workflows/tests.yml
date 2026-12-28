@@ -6,6 +6,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      machine:
+        description: Intel quand les machines à puce Apple manquent
+        type: choice
+        options: [macos-latest, macos-26-intel]
 
 permissions:
   contents: read
@@ -15,7 +20,7 @@ env:
 
 jobs:
   tests:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.machine || 'macos-latest' }}
     # Un blocage ne doit pas épuiser le quota.
     timeout-minutes: 40
     steps:
@@ -30,7 +35,7 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
 
   paquet:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.machine || 'macos-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
