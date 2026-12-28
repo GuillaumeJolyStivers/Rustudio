@@ -8,6 +8,7 @@
 //! Un clip peut rester sur le disque ([`SampleSource`]) : un thread à part charge
 //! d'avance ce que la lecture va demander.
 
+mod arp;
 mod automation;
 mod channel;
 mod clip;
@@ -44,6 +45,9 @@ mod tempo;
 mod track;
 mod transport;
 
+pub use arp::{
+    ARP_STEPS, ArpNote, ArpOrder, ArpRate, ArpSettings, MAX_ARP_OCTAVES, MAX_ARP_SWING, arpeggiate,
+};
 pub use automation::{Automation, AutomationLane, Param, ParamEvent, interpolate};
 pub use clip::AudioClip;
 pub use control::{
@@ -66,7 +70,7 @@ pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
 pub use preview::Preview;
-pub use sampler::{Bank, Zone};
+pub use sampler::{Bank, Envelope, SampleLoop, Zone};
 pub use side::SideOutputs;
 pub use space::Space;
 pub use tempo::{

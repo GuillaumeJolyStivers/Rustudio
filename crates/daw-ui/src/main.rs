@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod arpeggiator;
 mod arrange;
 mod audio_panel;
 mod audition;
@@ -28,6 +29,7 @@ mod media;
 mod mixer;
 #[cfg(target_os = "macos")]
 mod opened;
+mod pad_loop;
 mod peak_meter;
 mod piano;
 mod piano_rythme;
@@ -35,6 +37,7 @@ mod plugins;
 mod project;
 mod recovery;
 mod rhythm;
+mod sample_names;
 mod settings;
 mod sound_library;
 mod sound_params;

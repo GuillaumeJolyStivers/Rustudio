@@ -3,10 +3,10 @@
 use std::sync::{Arc, Weak};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
-use daw_core::synth::Note;
+use daw_core::synth::{Note, SynthSettings};
 use daw_core::{
-    AudioClip, AudioProcessor, Bank, Command, EngineHandle, Playlist, Zone, create_engine,
-    render_offline,
+    ArpRate, ArpSettings, AudioClip, AudioProcessor, Bank, Command, EngineHandle, Envelope,
+    Playlist, SampleLoop, Zone, create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -30,6 +30,10 @@ fn bank(clip: &Arc<AudioClip>, gain: f32) -> Arc<Bank> {
         pan: 0.0,
         one_shot: true,
         choke: 0,
+        velocities: [0.0, 1.0],
+        dynamics: 1.0,
+        looped: None,
+        envelope: None,
     };
     Arc::new(Bank::new(vec![zone], 0.05))
 }
@@ -117,4 +121,117 @@ fn banks_change_without_a_click_and_come_back_to_the_ui() {
     render(&mut processor, 60_000);
     handle.collect_garbage();
     assert!(banks.iter().all(|bank| bank.upgrade().is_none()));
+}
+
+/// Piano de quatre couches, une toutes les trois touches, bouclées et enveloppées.
+fn piano() -> Arc<Bank> {
+    let mut zones = Vec::new();
+    for root in (21..=108).step_by(3) {
+        for layer in 0..4 {
+            let pitch = 440.0 * ((f32::from(root) - 69.0) / 12.0).exp2();
+            let phase = pitch / RATE as f32 * std::f32::consts::TAU;
+            let level = 0.05 * (layer + 1) as f32;
+            let sound = (0..24_000).map(|i| (i as f32 * phase).sin() * level);
+            zones.push(Zone {
+                clip: Arc::new(AudioClip::mono(sound.collect())),
+                low: root - 1,
+                high: root + 1,
+                root,
+                gain: 0.2,
+                pan: 0.0,
+                one_shot: false,
+                choke: 0,
+                velocities: [layer as f32 / 4.0, (layer + 1) as f32 / 4.0],
+                dynamics: 0.5,
+                looped: Some(SampleLoop {
+                    start: 8_000,
+                    end: 22_000,
+                    fade: 4_000,
+                }),
+                envelope: Some(Envelope {
+                    attack: 0.001,
+                    decay: 3.0,
+                    sustain: 0.2,
+                    release: 0.4,
+                }),
+            });
+        }
+    }
+    Arc::new(Bank::new(zones, 0.1))
+}
+
+#[test]
+fn a_layered_piano_plays_dense_music_without_clicks() {
+    // Cent notes par seconde, de toutes les forces, chacune tenue deux secondes.
+    let note = |i: u64| Note {
+        start: i * 480,
+        length: 96_000,
+        pitch: 21 + ((i * 37) % 88) as u8,
+        velocity: ((i * 29) % 100) as f32 / 100.0,
+    };
+    let playlist = Playlist::new(Vec::new()).with_notes((0..500).map(note).collect());
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle
+        .send(Command::SetPlaylist {
+            track: 0,
+            playlist: Some(Arc::new(playlist)),
+        })
+        .unwrap();
+    handle.send(set_bank(Some(piano()))).unwrap();
+    handle.send(Command::Play).unwrap();
+    let output = render(&mut processor, 48_000 * 6);
+    let peak = output.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    assert!((0.05..1.0).contains(&peak), "{peak}");
+    let steps = output.windows(2).map(|pair| (pair[0] - pair[1]).abs());
+    let step = steps.fold(0.0, f32::max);
+    // Au plus aigu, un sinus de ce niveau avance déjà d'autant.
+    assert!(step < 0.12, "{step}");
+}
+
+#[test]
+fn live_keys_are_arpeggiated_for_every_built_in_instrument() {
+    let clip = Arc::new(AudioClip::mono(vec![0.5; 2_000]));
+    for sampled in [true, false] {
+        let (mut handle, mut processor) = create_engine(RATE);
+        let sound = if sampled {
+            set_bank(Some(bank(&clip, 1.0)))
+        } else {
+            Command::SetInstrument {
+                track: 0,
+                settings: Some(SynthSettings::default()),
+            }
+        };
+        handle.send(sound).unwrap();
+        let arp = |enabled| Command::SetArp {
+            track: 0,
+            settings: ArpSettings {
+                enabled,
+                rate: ArpRate::Quarter,
+                gate: 0.05,
+                ..Default::default()
+            },
+        };
+        handle.send(arp(true)).unwrap();
+        let key = Command::PlayNote {
+            track: 0,
+            pitch: 36,
+            velocity: 1.0,
+        };
+        handle.send(key).unwrap();
+        // À l'arrêt et à 120 à la noire : un départ toutes les 24 000.
+        let output = render(&mut processor, 72_000);
+        let heard = |from: usize| output[from..from + 1_000].iter().any(|s| s.abs() > 0.01);
+        for beat in 0..3 {
+            assert!(heard(beat * 24_000), "{sampled} {beat}");
+            assert!(!heard(beat * 24_000 + 20_000), "{sampled} {beat}");
+        }
+        handle
+            .send(Command::StopNote {
+                track: 0,
+                pitch: 36,
+            })
+            .unwrap();
+        render(&mut processor, 24_000);
+        assert!(render(&mut processor, 48_000).iter().all(|s| *s == 0.0));
+    }
 }

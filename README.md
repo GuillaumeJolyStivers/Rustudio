@@ -60,7 +60,11 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Tempo** : toutes les mesures, changements de tempo et de mesure en cours de route, avec
   un clic droit sur la règle. « Battre », ou la touche T, règle le tempo à la main.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
-  intégrée.
+  intégrée. « Instrument… » monte un piano ou un violon à partir de ses fichiers, dont le nom
+  donne la note et la force : `Piano C4 mf.wav`, `A0v12.flac`. Chaque son a ses couches selon
+  la force, sa boucle et son enveloppe.
+- **Arpégiateur** : sous chaque instrument, plugins compris. Il égrène les accords joués ou
+  posés dans les clips, en mesure ; « Écrire dans les clips » en fait des notes à retoucher.
 - **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Porte de
   bruit, égaliseur, compresseur, saturation, chorus, phaser, trémolo, écho et réverbération
   par tranche, mixage général compris ; limiteur et niveau en LUFS à la sortie.
@@ -107,7 +111,7 @@ Une fois installé, un double-clic sur un projet `.rustudio` l'ouvre.
 gardés. Une fois par jour au plus, Rustudio demande à GitHub le numéro de la dernière version
 publiée et l'affiche dans la barre de menus si elle est plus récente. Il n'envoie rien d'autre
 et ne télécharge rien. Cette recherche se coupe dans « Fichier », « À propos de Rustudio… ».
-Elle utilise `curl`, et ne trouve rien tant que le dépôt GitHub est privé.
+Elle utilise `curl`.
 
 ## Compiler et lancer
 

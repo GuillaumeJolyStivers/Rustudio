@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
+use crate::arp::ArpSettings;
 use crate::automation::{Automation, Clock, TICK_FRAMES};
 use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS, Timing};
 use crate::control::controls_at_rest;
@@ -112,6 +113,12 @@ pub enum Command {
     SetBank {
         track: usize,
         bank: Option<Arc<Bank>>,
+    },
+    /// Arpégiateur des notes jouées en direct. Celles de la timeline doivent déjà être
+    /// arpégées : voir [`crate::arpeggiate`].
+    SetArp {
+        track: usize,
+        settings: ArpSettings,
     },
     /// Installe ou retire l'instrument externe d'une piste.
     SetInstrumentPlugin {
@@ -1072,6 +1079,7 @@ impl AudioProcessor {
                     old.stop_note(pitch);
                 }
             }
+            old.leave_live();
             old.set_controls(&controls_at_rest());
         }
         // Les molettes n'ont pas bougé : leur position suit sur la nouvelle piste.
@@ -1145,6 +1153,11 @@ impl AudioProcessor {
                 }
                 None => self.retire(bank.map(Retired::Bank)),
             },
+            Command::SetArp { track, settings } => {
+                if let Some(track) = self.tracks.get_mut(track) {
+                    track.set_arp(settings);
+                }
+            }
             Command::SetInstrumentPlugin { track, plugin } => {
                 let before = self.stage_latencies(None);
                 let retired = match self.tracks.get_mut(track) {

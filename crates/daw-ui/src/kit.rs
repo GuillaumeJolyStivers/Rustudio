@@ -5,17 +5,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use daw_core::synth::{ENVELOPE_RANGE, MAX_PITCH};
-use daw_core::{Bank, Drum, Zone};
+use daw_core::{Bank, Drum, Envelope, Zone};
 use eframe::egui::{
-    Button, Checkbox, Color32, ComboBox, DragValue, Grid, RichText, Slider, Ui, vec2,
+    Button, Checkbox, Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, Slider, Ui, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::harmony::NOTE_NAMES;
 use crate::media::{Media, file_name};
+use crate::pad_loop::{self, PadLoop};
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, fader_gain};
+use crate::sample_names;
 
-const MAX_PADS: usize = 128;
+const MAX_PADS: usize = 512;
+/// Sons affichés sans défilement propre.
+const SHOWN_PADS: usize = 24;
+/// Extinction d'un instrument chargé en une fois : celle d'un piano.
+const INSTRUMENT_RELEASE_MS: f32 = 250.0;
 /// Touche du premier son ajouté : la grosse caisse des batteries MIDI.
 const FIRST_KEY: u8 = 36;
 /// Touche d'origine d'un son étendu à tout le clavier : le do central.
@@ -53,7 +59,38 @@ fn drum_name(drum: Drum) -> &'static str {
     }
 }
 
-/// Son et étendue de touches.
+/// Volume d'un son dans le temps, à la place de l'extinction commune.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PadEnvelope {
+    pub attack_ms: f32,
+    pub decay_ms: f32,
+    /// De 0 à 1.
+    pub sustain: f32,
+    pub release_ms: f32,
+}
+
+impl Default for PadEnvelope {
+    fn default() -> Self {
+        Self {
+            attack_ms: 1.0,
+            decay_ms: 500.0,
+            sustain: 1.0,
+            release_ms: 250.0,
+        }
+    }
+}
+
+const ANY_VELOCITY: [f32; 2] = [0.0, 1.0];
+
+fn any_velocity() -> [f32; 2] {
+    ANY_VELOCITY
+}
+
+fn full() -> f32 {
+    1.0
+}
+
+/// Son, et étendue de touches et de forces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pad {
     pub sound: Sound,
@@ -67,6 +104,16 @@ pub struct Pad {
     pub one_shot: bool,
     /// Deux sons du même groupe se coupent ; 0 : aucun.
     pub choke: u8,
+    /// Forces qui jouent ce son, bornes comprises, de 0 à 1.
+    #[serde(default = "any_velocity")]
+    pub velocities: [f32; 2],
+    /// Part de la force dans le volume.
+    #[serde(default = "full")]
+    pub dynamics: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looped: Option<PadLoop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<PadEnvelope>,
 }
 
 impl Pad {
@@ -80,7 +127,22 @@ impl Pad {
             pan: 0.0,
             one_shot: true,
             choke: 0,
+            velocities: ANY_VELOCITY,
+            dynamics: 1.0,
+            looped: None,
+            envelope: None,
         }
+    }
+
+    /// Force la plus proche qui joue ce son et non la couche du dessous.
+    pub fn audible(&self, velocity: f32) -> f32 {
+        let [soft, loud] = self.velocities;
+        let soft = if soft > 0.0 { soft + 0.005 } else { soft };
+        velocity.max(soft).min(loud)
+    }
+
+    fn same_keys(&self, other: &Self) -> bool {
+        (self.low, self.high) == (other.low, other.high)
     }
 
     pub fn holds(&self, key: u8) -> bool {
@@ -217,8 +279,23 @@ impl Kit {
                 .iter()
                 .position(|pad| pad.low == key && pad.high == key);
             let index = if let Some(index) = alone {
-                self.pads[index].sound = sound;
-                self.pads[index].root = key;
+                // Les autres couches de cette touche partent avec l'ancien son.
+                let is_layer =
+                    |rank: usize, pad: &Pad| rank > index && (pad.low, pad.high) == (key, key);
+                let ranks = self.pads.iter().enumerate();
+                let gone = ranks.filter(|(rank, pad)| {
+                    is_layer(*rank, pad) && first.is_some_and(|first| *rank < first)
+                });
+                let gone = gone.count();
+                first = first.map(|first| first - gone);
+                let mut rank = 0;
+                self.pads.retain(|pad| {
+                    rank += 1;
+                    !is_layer(rank - 1, pad)
+                });
+                let pad = &mut self.pads[index];
+                (pad.sound, pad.root) = (sound, key);
+                (pad.velocities, pad.looped) = (ANY_VELOCITY, None);
                 index
             } else if self.pads.len() < MAX_PADS {
                 // Devant : l'emporte sur une étendue qui contient cette touche.
@@ -238,6 +315,107 @@ impl Kit {
         first
     }
 
+    /// Instrument dont les fichiers disent la note et la force. `None` si leurs noms ne
+    /// disent rien.
+    pub fn instrument(files: &[PathBuf]) -> Option<Self> {
+        let notes = sample_names::arrange(files);
+        let mut kit = Self {
+            pads: Vec::new(),
+            release_ms: INSTRUMENT_RELEASE_MS,
+        };
+        for (rank, note) in notes.iter().enumerate() {
+            // Chaque son couvre la moitié du chemin vers ses voisins.
+            let low = match rank.checked_sub(1) {
+                Some(before) => u8::midpoint(notes[before].key, note.key) + 1,
+                None => 0,
+            };
+            let next = notes.get(rank + 1);
+            let high = next.map_or(MAX_PITCH, |next| u8::midpoint(note.key, next.key));
+            let count = note.files.len();
+            for (layer, path) in note.files.iter().enumerate() {
+                kit.pads.push(Pad {
+                    low,
+                    high,
+                    one_shot: false,
+                    velocities: layer_range(layer, count),
+                    // Le son porte déjà une partie de la force.
+                    dynamics: if count > 1 { 0.5 } else { 1.0 },
+                    ..Pad::new(Sound::File(path.clone()), note.key)
+                });
+            }
+        }
+        (!kit.pads.is_empty() && kit.pads.len() <= MAX_PADS).then_some(kit)
+    }
+
+    /// Ajoute des fichiers posés sans touche précise. Une série de notes devient un
+    /// instrument, si rien n'est à perdre.
+    pub fn receive(&mut self, files: Vec<PathBuf>, key: Option<u8>) -> Option<usize> {
+        let is_free = self.files().next().is_none();
+        if key.is_none()
+            && is_free
+            && sample_names::is_instrument(&files)
+            && let Some(kit) = Self::instrument(&files)
+        {
+            *self = kit;
+            return Some(0);
+        }
+        self.add(files, key)
+    }
+
+    /// Ajoute des couches aux touches d'un son, des plus douces aux plus fortes, et
+    /// partage les forces entre toutes. Renvoie le rang de la première.
+    pub fn add_layers(&mut self, index: usize, files: Vec<PathBuf>) -> Option<usize> {
+        let model = self.pads.get(index)?.clone();
+        let room = MAX_PADS.saturating_sub(self.pads.len());
+        let place = self.pads.iter().rposition(|pad| pad.same_keys(&model))? + 1;
+        let added: Vec<_> = files
+            .into_iter()
+            .take(room)
+            .map(|path| Pad {
+                sound: Sound::File(path),
+                looped: None,
+                ..model.clone()
+            })
+            .collect();
+        let first = (!added.is_empty()).then_some(place)?;
+        self.pads.splice(place..place, added);
+        let mut layers: Vec<_> = self
+            .pads
+            .iter_mut()
+            .filter(|pad| pad.same_keys(&model))
+            .collect();
+        let count = layers.len();
+        for (rank, pad) in layers.iter_mut().enumerate() {
+            pad.velocities = layer_range(rank, count);
+        }
+        Some(first)
+    }
+
+    /// Vrai si le kit peut monter ou descendre d'autant de demi-tons.
+    fn can_shift(&self, shift: i8) -> bool {
+        let mut roots = self.pads.iter().map(|pad| pad.root);
+        !self.pads.is_empty()
+            && roots.all(|root| {
+                root.checked_add_signed(shift)
+                    .is_some_and(|root| root <= MAX_PITCH)
+            })
+    }
+
+    /// Change de touches tous les sons. Le premier et le dernier couvrent toujours le
+    /// bout du clavier.
+    fn shift(&mut self, shift: i8) {
+        for pad in &mut self.pads {
+            let moved = |key: u8| key.saturating_add_signed(shift).min(MAX_PITCH);
+            pad.root = moved(pad.root);
+            if pad.low > 0 {
+                pad.low = moved(pad.low);
+            }
+            if pad.high < MAX_PITCH {
+                pad.high = moved(pad.high);
+            }
+        }
+    }
+
     pub fn sanitize(&mut self) {
         self.pads.truncate(MAX_PADS);
         self.release_ms = clamp(self.release_ms, ENVELOPE_RANGE);
@@ -248,6 +426,20 @@ impl Kit {
             pad.gain_db = clamp(pad.gain_db, GAIN_FLOOR_DB..=GAIN_CEILING_DB);
             pad.pan = clamp(pad.pan, -1.0..=1.0);
             pad.choke = pad.choke.min(*CHOKE_GROUPS.end());
+            pad.dynamics = clamp(pad.dynamics, 0.0..=1.0);
+            let [soft, loud] = pad.velocities.map(|velocity| clamp(velocity, 0.0..=1.0));
+            pad.velocities = [soft, loud.max(soft)];
+            pad.looped = pad.looped.and_then(PadLoop::sanitized);
+            if let Some(envelope) = &mut pad.envelope {
+                for time in [
+                    &mut envelope.attack_ms,
+                    &mut envelope.decay_ms,
+                    &mut envelope.release_ms,
+                ] {
+                    *time = clamp(*time, ENVELOPE_RANGE);
+                }
+                envelope.sustain = clamp(envelope.sustain, 0.0..=1.0);
+            }
         }
     }
 
@@ -263,10 +455,24 @@ impl Kit {
                 pan: pad.pan,
                 one_shot: pad.one_shot,
                 choke: pad.choke,
+                velocities: pad.velocities,
+                dynamics: pad.dynamics,
+                looped: pad.looped.map(|looped| looped.frames(media.sample_rate())),
+                envelope: pad.envelope.map(|envelope| Envelope {
+                    attack: envelope.attack_ms / 1_000.0,
+                    decay: envelope.decay_ms / 1_000.0,
+                    sustain: envelope.sustain,
+                    release: envelope.release_ms / 1_000.0,
+                }),
             })
         });
         Arc::new(Bank::new(zones.collect(), self.release_ms / 1_000.0))
     }
+}
+
+/// Part des forces d'une couche.
+fn layer_range(rank: usize, count: usize) -> [f32; 2] {
+    [rank, rank + 1].map(|edge| edge as f32 / count as f32)
 }
 
 fn clamp(value: f32, range: RangeInclusive<f32>) -> f32 {
@@ -300,18 +506,31 @@ fn parse_key(text: &str) -> Option<f64> {
 /// Réglages du kit. `selected` : rang du son choisi. Renvoie la touche à faire
 /// entendre tant que le bouton de la souris est tenu.
 pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -> Option<u8> {
-    let mut heard = None;
-    ui.horizontal(|ui| {
+    let unnamed = ui.scope_id().with("unnamed");
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("Ajouter…")
             .on_hover_text("Un fichier audio par touche")
             .clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("Audio", &crate::app::AUDIO_EXTENSIONS)
-                .pick_files()
-            && let Some(first) = kit.add(paths, None)
+            && let Some(paths) = pick_sounds()
+            && let Some(first) = kit.receive(paths, None)
         {
             *selected = first;
+        }
+        if ui
+            .button("Instrument…")
+            .on_hover_text(
+                "Remplace tout par un instrument échantillonné. Le nom des fichiers donne \
+                 la note et la force : « Piano C4 mf », « A0v12 », « sol#2 fort »",
+            )
+            .clicked()
+            && let Some(paths) = pick_sounds()
+        {
+            let loaded = Kit::instrument(&paths);
+            ui.data_mut(|data| data.insert_temp(unnamed, loaded.is_none()));
+            if let Some(loaded) = loaded {
+                (*kit, *selected) = (loaded, 0);
+            }
         }
         if ui
             .button("Batterie")
@@ -321,15 +540,46 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
             *kit = Kit::drums();
         }
     });
+    if ui.data(|data| data.get_temp(unnamed).unwrap_or(false)) {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            "Aucune note lue dans ces noms : utilisez « Ajouter… ».",
+        );
+    }
     ui.weak("Ou déposez ici des fichiers audio, sur une touche ou sur cette liste.");
-    let mut removed = false;
+    let mut asked = None;
     if let Some(pad) = kit.pads.get_mut(*selected) {
-        ui.group(|ui| removed = pad_editor(ui, pad, media));
+        ui.group(|ui| asked = pad_editor(ui, pad, media));
     }
-    if removed {
-        kit.pads.remove(*selected);
+    match asked {
+        Some(Asked::Remove) => {
+            kit.pads.remove(*selected);
+        }
+        Some(Asked::Layers) => {
+            if let Some(paths) = pick_sounds()
+                && let Some(first) = kit.add_layers(*selected, paths)
+            {
+                *selected = first;
+            }
+        }
+        None => {}
     }
-    if kit.pads.iter().any(|pad| !pad.one_shot) {
+    if kit.pads.len() > 1 {
+        ui.horizontal(|ui| {
+            ui.label("Octave du kit");
+            for (shift, name) in [(-12, "−"), (12, "+")] {
+                let button = ui.add_enabled(kit.can_shift(shift), Button::new(name).small());
+                if button.clicked() {
+                    kit.shift(shift);
+                }
+            }
+        });
+    }
+    if kit
+        .pads
+        .iter()
+        .any(|pad| !pad.one_shot && pad.envelope.is_none())
+    {
         ui.horizontal(|ui| {
             ui.spacing_mut().slider_width = 70.0;
             ui.label("Extinction");
@@ -344,9 +594,47 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     // Dans l'ordre des touches ; le rang, lui, dit qui l'emporte.
     let mut order: Vec<usize> = (0..kit.pads.len()).collect();
     order.sort_by_key(|index| (kit.pads[*index].low, *index));
-    for index in order {
+    if order.len() > SHOWN_PADS {
+        let height = ui.spacing().interact_size.y;
+        ScrollArea::vertical()
+            .id_salt("pads")
+            .max_height(SHOWN_PADS as f32 / 2.0 * height)
+            .show_rows(ui, height, order.len(), |ui, rows| {
+                pad_list(ui, kit, &order[rows], selected, media)
+            })
+            .inner
+    } else {
+        pad_list(ui, kit, &order, selected, media)
+    }
+}
+
+fn pick_sounds() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .add_filter("Audio", &crate::app::AUDIO_EXTENSIONS)
+        .pick_files()
+}
+
+/// Renvoie la touche à faire entendre.
+fn pad_list(
+    ui: &mut Ui,
+    kit: &Kit,
+    order: &[usize],
+    selected: &mut usize,
+    media: &Media,
+) -> Option<u8> {
+    let mut heard = None;
+    for index in order.iter().copied() {
         let pad = &kit.pads[index];
-        let mut text = RichText::new(format!("{}  {}", pad.keys(), pad.sound.name()));
+        let mut text = format!("{}  {}", pad.keys(), pad.sound.name());
+        if pad.velocities != ANY_VELOCITY {
+            let [soft, loud] = pad.velocities.map(|velocity| velocity * 100.0);
+            text = format!(
+                "{}  {soft:.0}-{loud:.0} %  {}",
+                pad.keys(),
+                pad.sound.name()
+            );
+        }
+        let mut text = RichText::new(text);
         if problem(pad, media).is_some() {
             text = text.color(ui.visuals().error_fg_color);
         }
@@ -376,14 +664,33 @@ fn problem(pad: &Pad, media: &Media) -> Option<&'static str> {
         .then_some("Trop long : 30 secondes au plus")
 }
 
-/// Vrai si le son est à retirer.
-fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> bool {
-    let mut removed = false;
+/// Ce que l'éditeur d'un son demande au kit.
+enum Asked {
+    Remove,
+    Layers,
+}
+
+fn percent(value: &mut f32, range: RangeInclusive<f32>) -> DragValue<'_> {
+    DragValue::new(value)
+        .range(range)
+        .speed(0.005)
+        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+        .custom_parser(|text| {
+            let number = text.trim().trim_end_matches('%').trim_end();
+            Some(number.parse::<f64>().ok()? / 100.0)
+        })
+}
+
+fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
+    let mut asked = None;
     ui.horizontal(|ui| {
-        removed = ui
+        if ui
             .small_button("×")
             .on_hover_text("Retirer ce son")
-            .clicked();
+            .clicked()
+        {
+            asked = Some(Asked::Remove);
+        }
         let name = eframe::egui::Label::new(RichText::new(pad.sound.name()).strong());
         ui.add(name.truncate());
     });
@@ -413,6 +720,21 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> bool {
             ui.add(key_control(&mut pad.root, 0..=MAX_PITCH))
                 .on_hover_text("Touche où le son garde sa hauteur");
         });
+        ui.end_row();
+        ui.label("Forces");
+        ui.horizontal(|ui| {
+            let loud = pad.velocities[1];
+            ui.add(percent(&mut pad.velocities[0], 0.0..=loud))
+                .on_hover_text("Force à partir de laquelle ce son est joué");
+            ui.label("à");
+            let soft = pad.velocities[0];
+            ui.add(percent(&mut pad.velocities[1], soft..=1.0));
+        });
+        ui.end_row();
+        ui.label("Nuance");
+        ui.add(percent(&mut pad.dynamics, 0.0..=1.0)).on_hover_text(
+            "Part de la force dans le volume : à 0 %, le son garde toujours le même niveau",
+        );
         ui.end_row();
         ui.label("Volume");
         ui.add(
@@ -454,6 +776,16 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> bool {
         ui.end_row();
     });
     if ui
+        .small_button("Ajouter une couche…")
+        .on_hover_text(
+            "D'autres sons pour ces touches, du plus doux au plus fort. Les forces sont \
+             partagées entre eux",
+        )
+        .clicked()
+    {
+        asked = Some(Asked::Layers);
+    }
+    if ui
         .small_button("Tout le clavier")
         .on_hover_text("Transpose le son sur tout le clavier, tant que la touche est tenue")
         .clicked()
@@ -461,9 +793,109 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> bool {
         (pad.low, pad.high, pad.root) = (0, MAX_PITCH, MIDDLE_KEY);
         pad.one_shot = false;
     }
-    ui.add(Checkbox::new(&mut pad.one_shot, "Jouer en entier"))
-        .on_hover_text("Même si la touche est relâchée");
-    removed
+    ui.add_enabled(
+        pad.looped.is_none(),
+        Checkbox::new(&mut pad.one_shot, "Jouer en entier"),
+    )
+    .on_hover_text("Même si la touche est relâchée");
+    loop_editor(ui, pad, media);
+    envelope_editor(ui, pad);
+    asked
+}
+
+fn loop_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) {
+    let clip = media.sound(&pad.sound);
+    let rate = media.sample_rate();
+    let mut on = pad.looped.is_some();
+    let toggle = ui
+        .add_enabled(on || clip.is_some(), Checkbox::new(&mut on, "En boucle"))
+        .on_hover_text("Répète une partie du son tant que la touche est tenue");
+    if toggle.changed() {
+        let suggested = clip.as_ref().map(|clip| PadLoop::suggested(clip, rate));
+        pad.looped = suggested.filter(|_| on);
+        // Sans fin, la boucle doit s'arrêter avec la touche.
+        pad.one_shot &= pad.looped.is_none();
+    }
+    let (Some(looped), Some(clip)) = (&mut pad.looped, clip) else {
+        return;
+    };
+    pad_loop::show(ui, looped, &clip, rate);
+    let seconds = clip.frames() as f64 / f64::from(rate.max(1));
+    ui.horizontal(|ui| {
+        fn time(value: &mut f64, range: RangeInclusive<f64>) -> DragValue<'_> {
+            DragValue::new(value)
+                .range(range)
+                .speed(0.001)
+                .fixed_decimals(3)
+                .suffix(" s")
+        }
+        let end = looped.end;
+        ui.add(time(&mut looped.start, 0.0..=(end - 0.005).max(0.0)));
+        ui.label("à");
+        let start = looped.start;
+        ui.add(time(
+            &mut looped.end,
+            start + 0.005..=seconds.max(start + 0.005),
+        ));
+        if ui
+            .small_button("Caler")
+            .on_hover_text("Déplace un peu la fin, là où le raccord s'entend le moins")
+            .clicked()
+        {
+            looped.fit(&clip, rate);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Fondu");
+        let mut fade = looped.fade * 1_000.0;
+        let most = looped.start.min(looped.end - looped.start) * 1_000.0;
+        let drag = DragValue::new(&mut fade)
+            .range(0.0..=most)
+            .fixed_decimals(0)
+            .suffix(" ms");
+        if ui
+            .add(drag)
+            .on_hover_text("De la fin de la boucle vers son début")
+            .changed()
+        {
+            looped.fade = fade / 1_000.0;
+        }
+    });
+}
+
+fn envelope_editor(ui: &mut Ui, pad: &mut Pad) {
+    let mut on = pad.envelope.is_some();
+    if ui
+        .checkbox(&mut on, "Enveloppe propre")
+        .on_hover_text("Volume de ce son dans le temps, à la place de l'extinction du kit")
+        .changed()
+    {
+        pad.envelope = on.then(PadEnvelope::default);
+    }
+    let Some(envelope) = &mut pad.envelope else {
+        return;
+    };
+    Grid::new("pad envelope").num_columns(2).show(ui, |ui| {
+        ui.spacing_mut().slider_width = 52.0;
+        let time = |value| {
+            Slider::new(value, ENVELOPE_RANGE)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" ms")
+        };
+        ui.label("Attaque");
+        ui.add(time(&mut envelope.attack_ms));
+        ui.end_row();
+        ui.label("Déclin");
+        ui.add(time(&mut envelope.decay_ms));
+        ui.end_row();
+        ui.label("Maintien");
+        ui.add(percent(&mut envelope.sustain, 0.0..=1.0));
+        ui.end_row();
+        ui.label("Extinction");
+        ui.add(time(&mut envelope.release_ms));
+        ui.end_row();
+    });
 }
 
 /// Couleur des noms de sons sur la grille.
@@ -513,6 +945,95 @@ mod tests {
         assert_eq!(kit.add(vec!["h.wav".into()], None), None, "clavier plein");
         kit.add(vec!["i.wav".into(), "j.wav".into()], Some(127));
         assert_eq!(kit.pads.len(), 3);
+    }
+
+    #[test]
+    fn a_folder_of_notes_becomes_a_layered_instrument() {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for key in ["C3", "C4", "F4"] {
+            for layer in ["pp", "mf", "ff"] {
+                files.push(format!("piano {key} {layer}.wav").into());
+            }
+        }
+        let mut kit = Kit::drums();
+        assert_eq!(kit.receive(files.clone(), None), Some(0));
+        assert_eq!(kit.pads.len(), 9);
+        let ranges: Vec<_> = kit
+            .pads
+            .iter()
+            .step_by(3)
+            .map(|p| (p.low, p.high))
+            .collect();
+        assert_eq!(ranges, [(0, 54), (55, 62), (63, 127)]);
+        assert_eq!(kit.pads[1].sound.name(), "piano C3 mf.wav");
+        assert_eq!(kit.pads[2].velocities, [2.0 / 3.0, 1.0]);
+        assert!(kit.pads[2].audible(0.2) > 2.0 / 3.0);
+        let mut same = kit.clone();
+        same.sanitize();
+        assert_eq!(same, kit);
+        // D'une octave à l'autre et retour ; les bouts du clavier restent couverts.
+        assert!(kit.can_shift(12) && kit.can_shift(-12));
+        kit.shift(12);
+        assert_eq!((kit.pads[0].low, kit.pads[0].root), (0, 60));
+        kit.shift(-12);
+        assert_eq!(kit, same);
+        // Le kit a des fichiers : la suite s'ajoute, sans rien effacer.
+        kit.receive(files, None);
+        assert_eq!(kit.pads.len(), 9, "clavier plein");
+        assert_eq!(Kit::instrument(&["boum.wav".into()]), None);
+    }
+
+    #[test]
+    fn layers_share_the_strengths_and_leave_together() {
+        let mut kit = Kit::default();
+        kit.add(vec!["a.wav".into(), "z.wav".into()], Some(40));
+        let index = kit.pad_at(40).unwrap();
+        let first = kit.add_layers(index, vec!["b.wav".into(), "c.wav".into()]);
+        assert_eq!(first, Some(index + 1));
+        let layers: Vec<_> = kit.pads.iter().filter(|pad| pad.holds(40)).collect();
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[1].velocities, [1.0 / 3.0, 2.0 / 3.0]);
+        assert_eq!(layers[2].sound.name(), "c.wav");
+        kit.add(vec!["d.wav".into()], Some(40));
+        assert_eq!(kit.pads.len(), 2);
+        assert_eq!(kit.pads[kit.pad_at(40).unwrap()].velocities, ANY_VELOCITY);
+    }
+
+    #[test]
+    fn an_older_kit_is_read_unchanged() {
+        let json = r#"{"sound":{"File":"a.wav"},"low":1,"high":2,"root":1,"gain_db":0.0,
+            "pan":0.0,"one_shot":true,"choke":0}"#;
+        let pad: Pad = serde_json::from_str(json).unwrap();
+        assert_eq!((pad.velocities, pad.dynamics), (ANY_VELOCITY, 1.0));
+        assert!(pad.looped.is_none() && pad.envelope.is_none());
+    }
+
+    #[test]
+    fn the_editor_shows_every_part_of_a_sound() {
+        use eframe::egui::{Context, RawInput};
+        let mut media = Media::default();
+        media.set_sample_rate(48_000);
+        let clip = daw_core::AudioClip::mono(vec![0.5; 48_000]);
+        let audio = crate::media::LoadedAudio::in_memory(clip, 48_000);
+        media.insert(Path::new("a.wav"), audio);
+        let ctx = Context::default();
+        let mut kit = Kit::default();
+        kit.add(vec!["a.wav".into(); 40], None);
+        kit.pads[0].envelope = Some(PadEnvelope::default());
+        let clip = media.sound(&kit.pads[0].sound).unwrap();
+        kit.pads[0].looped = Some(PadLoop::suggested(&clip, 48_000));
+        let before = kit.clone();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| {
+                // Le volet en laisse 218.
+                ui.set_max_width(212.0);
+                assert_eq!(editor(ui, &mut kit, &mut 0, &media), None);
+                let width = ui.min_rect().width();
+                assert!(width <= 218.0, "déborde : {width}");
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(kit, before, "afficher ne change rien");
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use daw_core::effects::EffectSettings;
 use daw_core::{
-    Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS, Playlist,
-    SideOutputs, Space, Strip, TempoMap,
+    ArpSettings, Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS,
+    Playlist, SideOutputs, Space, Strip, TempoMap,
 };
 
 use crate::automation;
@@ -20,6 +20,8 @@ use daw_core::sound::{SOURCES, Sound, SoundPlayer};
 #[derive(Default)]
 struct SentTrack {
     settings: Track,
+    /// Arpège des touches ; `settings` a celui des clips, qui attend la fin d'un geste.
+    live_arp: ArpSettings,
     /// Clips dont l'audio était disponible lors de l'envoi.
     ready: Vec<bool>,
     /// L'instrument est un plugin, même absent : le synthétiseur se tait.
@@ -30,6 +32,8 @@ struct SentTrack {
     /// Fichiers du moteur de sons prêts lors de l'envoi.
     files: [bool; SOURCES],
     curves: Vec<AutomationLane>,
+    /// Tempos suivis par l'arpège des clips.
+    arp_tempo: Option<TempoMap>,
     /// La mémoire de l'écho et de la réverbération est en place.
     space: bool,
     /// Celle des voix du moteur de sons aussi.
@@ -83,8 +87,15 @@ impl EngineSync {
             return Ok(());
         };
         let kept = track.without(place);
+        let tempo = project.tempo_map();
         if kept.clips != track.clips {
-            send(playlist_command(index, &kept, media, self.sample_rate))?;
+            send(playlist_command(
+                index,
+                &kept,
+                media,
+                &tempo,
+                self.sample_rate,
+            ))?;
             self.tracks[index].settings.clips = kept.clips;
         }
         Ok(())
@@ -104,7 +115,7 @@ impl EngineSync {
         let tempo = project.tempo_map();
         if self.tempo.as_ref() != Some(&tempo) {
             send(Command::SetTempo(Arc::new(tempo.clone())))?;
-            self.tempo = Some(tempo);
+            self.tempo = Some(tempo.clone());
         }
         let loop_range = project.loop_range.frames(self.sample_rate);
         if settled && self.loop_range != loop_range {
@@ -127,15 +138,32 @@ impl EngineSync {
             if settled
                 && !waits
                 && (track.clips != sent.settings.clips
+                    || track.written_arp() != sent.settings.written_arp()
+                    || (sent.arp_tempo.is_some() && sent.arp_tempo.as_ref() != Some(&tempo))
                     || !track
                         .clips
                         .iter()
                         .map(is_ready)
                         .eq(sent.ready.iter().copied()))
             {
-                send(playlist_command(index, track, media, self.sample_rate))?;
+                send(playlist_command(
+                    index,
+                    track,
+                    media,
+                    &tempo,
+                    self.sample_rate,
+                ))?;
                 sent.settings.clips.clone_from(&track.clips);
                 sent.ready = track.clips.iter().map(is_ready).collect();
+                sent.arp_tempo = track.written_arp().map(|_| tempo.clone());
+                sent.settings.arp = track.arp;
+            }
+            if track.arp != sent.live_arp {
+                send(Command::SetArp {
+                    track: index,
+                    settings: track.arp,
+                })?;
+                sent.live_arp = track.arp;
             }
             let external = track.instrument_plugin.is_some();
             if (track.instrument, external) != (sent.settings.instrument, sent.external) {
@@ -262,6 +290,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         Command::SetTempo(Arc::new(project.tempo_map())),
         Command::SetLimiter(project.limiter),
     ];
+    let tempo = project.tempo_map();
     let played: Vec<_> = project
         .tracks
         .iter()
@@ -281,7 +310,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
     for (index, track) in played.iter().enumerate() {
         let (muted, soloed) = project.heard(index);
         commands.extend([
-            playlist_command(index, track, media, sample_rate),
+            playlist_command(index, track, media, &tempo, sample_rate),
             instrument_command(index, track),
             bank_command(index, track, media),
             gain_command(index, track),
@@ -344,12 +373,15 @@ fn automation_command(strip: Strip, curves: &[AutomationLane]) -> Command {
     }
 }
 
-fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32) -> Command {
+fn playlist_command(
+    index: usize,
+    track: &Track,
+    media: &Media,
+    tempo: &TempoMap,
+    sample_rate: u32,
+) -> Command {
     let regions = track.regions(media);
-    let clips = track.clips.iter();
-    let notes: Vec<_> = clips
-        .flat_map(|clip| clip.placed_notes(sample_rate))
-        .collect();
+    let notes = track.placed_notes(tempo, sample_rate);
     let controls = track.placed_controls(sample_rate);
     // Sans notes, les courbes règlent encore l'instrument joué en direct.
     let has_content = !(regions.is_empty() && notes.is_empty() && controls.is_empty());
@@ -850,6 +882,49 @@ mod tests {
         project.master = MasterStrip::default();
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
         assert!(changes(&mut sync, &project, &media, true).is_empty());
+    }
+
+    #[test]
+    fn an_arpeggio_follows_the_tempo_and_waits_for_the_end_of_a_drag() {
+        let media = Media::default();
+        let mut project = Project::default();
+        project.add_midi_track();
+        let id = project.add_midi_clip(0, 0.0, 4.0).unwrap();
+        let (_, clip) = project.find(id).unwrap();
+        let held = |pitch| crate::project::Note {
+            start: 0.0,
+            length: 2.0,
+            pitch,
+            velocity: 0.8,
+        };
+        project.tracks[0].clips[clip].notes = Some(vec![held(60), held(64)]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.tracks[0].arp.enabled = true;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, false)[..],
+            [Command::SetArp { .. }]
+        ));
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetPlaylist { .. }]
+        ));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+        // Retenir les touches ne concerne pas les clips.
+        project.tracks[0].arp.hold = true;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetArp { .. }]
+        ));
+        project.tempo *= 2.0;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetTempo(_), Command::SetPlaylist { .. }]
+        ));
+        project.tracks[0].arp.enabled = false;
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+        project.tempo /= 2.0;
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
     }
 
     #[test]

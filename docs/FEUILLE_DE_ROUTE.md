@@ -42,6 +42,7 @@
 | 36. Effets à la carte | Effets intégrés et plugins dans l'ordre voulu, en les tirant par leur poignée ; égaliseur à huit bandes de six types, réglé en tirant ses points sur le spectre du son ; chorus, phaser et trémolo, libres ou calés sur le tempo ; préréglages fournis et personnels par effet. Un projet d'avant sonne à l'identique, et déplacer un effet pendant la lecture passe par un fondu de 5 ms. Corrige aussi un claquement en tournant un bouton quand « Anticiper les attaques » était coché |
 | 37. Moteur de sons | Nouvel instrument, au choix dans une piste MIDI : trois sources mélangées (table d'ondes déformable, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, enregistrement lu normalement ou en grains, bruit), deux filtres en série ou en parallèle, quatre enveloppes, quatre LFO libres ou calés sur le tempo, 32 liaisons d'un mouvement vers un réglage, jeu en accords ou à une voix avec glissé. Les 80 sons de l'éditeur de Piano Rythme sont fournis, avec leurs effets, et leur niveau est comparé à celui de l'original à chaque test. Un son très chargé, à 16 notes et à côté de 40 pistes, prend 28 % d'un cœur. La pression des touches s'enregistre et se dessine comme les molettes. Le panneau d'une piste montre l'essentiel, le créateur de sons tout le reste |
 | 38. Créateur de sons | Une fenêtre, deux niveaux : 18 réglages aux noms parlants, ou le détail complet. 197 sons en treize familles, dont les 80 de Piano Rythme, avec recherche et favoris ; sons personnels, partagés en fichier avec leurs enregistrements ou importés de Piano Rythme. Onde dessinée à la souris ou tirée d'un fichier audio, table en relief, onde et spectre en direct ; un mouvement se relie en le tirant sur un bouton. Mélange de deux sons, « Surprise » dosable, comparaison avant/après. Chaque réglage du son s'automatise, et une note s'envoie sur une case de la boîte à rythme. Le niveau de tous les sons fournis est vérifié à chaque test |
+| 39. Échantillonneur et arpégiateur | Couches selon la force, boucle à bords tirés sur le dessin du son, enveloppe et nuance par son ; un dossier de notes devient un instrument d'après le nom des fichiers. 64 voix, contre 32. Arpégiateur calé sur la mesure pour tout instrument, plugins compris : sept ordres, quatre octaves, swing, accents dessinés, touches retenues ; il égrène le clavier comme les clips, et s'y écrit note par note |
 
 ## À valider avec du vrai matériel
 
@@ -55,7 +56,7 @@
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
-- l'avis de nouvelle version, une fois le dépôt GitHub public (étape 31).
+- l'avis de nouvelle version, à la prochaine version publiée (étape 31).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
 0.5.x.
@@ -69,7 +70,6 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.6 : sculpter le son** | | |
-| 39. Échantillonneur et arpégiateur | Couches par vélocité, boucle et enveloppe par son ; arpégiateur calé sur le tempo, pour tout instrument | Un piano à plusieurs couches se joue sans coupure |
 | **Version 0.7 : retoucher et mixer** | | |
 | 40. Mixage et finition | Bus envoyés dans d'autres bus ; analyseur de spectre et corrélation stéréo ; crête vraie dans le limiteur et l'export ; morceau de référence à niveau égal ; export dans un format compressé | Un export ne dépasse jamais -1 dB en crête vraie, mesuré par un outil extérieur |
 | 41. Clips audio en détail | Lecture à l'envers ; attaques repérées, pour scinder ou caler sur la grille ; points d'ancrage qui étirent une partie du clip ; clip découpé envoyé dans un kit | Une batterie jouée à la main se cale sur la grille sans doubler ses coups |

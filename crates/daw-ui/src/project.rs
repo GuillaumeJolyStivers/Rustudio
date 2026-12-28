@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
-    ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
-    MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark, fade_curve,
+    ArpNote, ArpSettings, ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES,
+    MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark,
+    arpeggiate, fade_curve,
 };
 use daw_io::{InputChannels, MidiControl, MidiFile, MidiNote, MidiTrack, Performance, Shape};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
@@ -56,7 +57,8 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
 /// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
 /// modulations. 21 : moteur de sons. 22 : ses fichiers audio et ses courbes.
-const FILE_VERSION: u32 = 22;
+/// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur.
+const FILE_VERSION: u32 = 23;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -205,6 +207,41 @@ impl Clip {
                     velocity: note.velocity,
                 }
             })
+    }
+
+    /// Le même clip, ses notes égrenées. Celles que le rognage cache restent telles
+    /// quelles.
+    fn arpeggiated(&self, arp: &ArpSettings, map: &TempoMap) -> Self {
+        let shift = self.start - self.offset;
+        let from = self.offset - 1.0e-6;
+        let to = self.offset + self.length - 1.0e-6;
+        let notes = self.notes.iter().flatten();
+        let (heard, mut kept): (Vec<_>, Vec<_>) =
+            notes.partition(|note| note.start >= from && note.start < to);
+        let end = map.quarters(self.end());
+        let heard: Vec<_> = heard
+            .into_iter()
+            .map(|note: Note| ArpNote {
+                start: map.quarters(note.start + shift),
+                end: map.quarters(note.end() + shift).min(end),
+                pitch: note.pitch,
+                velocity: note.velocity,
+            })
+            .collect();
+        kept.extend(arpeggiate(&heard, arp, map).iter().map(|note| {
+            let start = map.seconds(note.start);
+            Note {
+                start: start - shift,
+                length: (map.seconds(note.end) - start).max(MIN_NOTE_SECONDS),
+                pitch: note.pitch,
+                velocity: note.velocity,
+            }
+        }));
+        kept.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Self {
+            notes: Some(kept),
+            ..self.clone()
+        }
     }
 
     /// Clip MIDI vide, de longueur nulle.
@@ -422,6 +459,9 @@ pub struct Track {
     /// Moteur de sons, à la place du synthétiseur intégré.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<SoundSlot>,
+    /// Égrène les notes jouées et celles des clips, sauf les motifs.
+    #[serde(default, skip_serializing_if = "is_plain_arp")]
+    pub arp: ArpSettings,
     /// Motifs de la boîte à rythme, posés ou non.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<Pattern>,
@@ -442,6 +482,10 @@ pub struct Track {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<InputChannels>,
     pub clips: Vec<Clip>,
+}
+
+fn is_plain_arp(arp: &ArpSettings) -> bool {
+    *arp == ArpSettings::default()
 }
 
 /// Réglages qui agissent après le rendu d'une piste gelée.
@@ -519,6 +563,7 @@ impl Track {
             instrument: self.instrument,
             kit: self.kit.clone(),
             sound: self.sound.clone(),
+            arp: self.arp,
             patterns: Vec::new(),
             instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
                 automation: Vec::new(),
@@ -532,6 +577,42 @@ impl Track {
             input: None,
             clips: vec![audio],
         })
+    }
+
+    /// Arpège que les clips doivent suivre. Garder les notes ne vaut qu'en direct.
+    pub fn written_arp(&self) -> Option<ArpSettings> {
+        let has_notes = |clip: &Clip| clip.is_midi() && clip.pattern.is_none();
+        let used = self.arp.enabled && self.clips.iter().any(has_notes);
+        used.then_some(ArpSettings {
+            hold: false,
+            ..self.arp
+        })
+    }
+
+    /// Notes à jouer, arpège compris.
+    pub fn placed_notes(&self, map: &TempoMap, sample_rate: u32) -> Vec<synth::Note> {
+        let arp = self.written_arp();
+        let mut notes = Vec::new();
+        for clip in &self.clips {
+            match arp.filter(|_| clip.is_midi() && clip.pattern.is_none()) {
+                Some(arp) => notes.extend(clip.arpeggiated(&arp, map).placed_notes(sample_rate)),
+                None => notes.extend(clip.placed_notes(sample_rate)),
+            }
+        }
+        notes
+    }
+
+    /// Remplace les notes des clips par leur arpège, et éteint l'arpégiateur.
+    pub fn write_arp(&mut self, map: &TempoMap) {
+        let Some(arp) = self.written_arp() else {
+            return;
+        };
+        for clip in &mut self.clips {
+            if clip.is_midi() && clip.pattern.is_none() {
+                *clip = clip.arpeggiated(&arp, map);
+            }
+        }
+        self.arp.enabled = false;
     }
 
     /// La piste telle qu'il faut la rendre pour la geler : sans rien de ce qui agira
@@ -572,6 +653,7 @@ impl Track {
             _ => false,
         };
         instruments
+            && self.written_arp() == other.written_arp()
             && same_clips(&self.clips, &other.clips)
             && without_key(self.effects) == without_key(other.effects)
             && self.plugins.len() == other.plugins.len()
@@ -1967,6 +2049,7 @@ impl Project {
                 track.patterns.clear();
             }
             track.sanitize_patterns();
+            track.arp = track.arp.sanitized();
             if let Some(slot) = &mut track.sound {
                 slot.settings = std::mem::take(&mut slot.settings).sanitized();
                 for path in slot.files_mut() {
@@ -2952,6 +3035,54 @@ pub mod tests {
         assert_eq!(driver(&project, "Basse"), None);
         let master = project.master.effects.compressor.key.unwrap();
         assert_eq!(project.tracks[master].name, "Voix");
+    }
+
+    #[test]
+    fn an_arpeggio_is_saved_and_can_be_written_into_the_clips() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        let id = project.add_midi_clip(0, 1.0, 4.0).unwrap();
+        let held = |start, pitch| Note {
+            start,
+            length: 2.0,
+            pitch,
+            velocity: 0.8,
+        };
+        let (_, clip) = project.find(id).unwrap();
+        // La dernière dépasse du clip rogné, la première est cachée.
+        let clip = &mut project.tracks[0].clips[clip];
+        clip.notes = Some(vec![
+            held(0.0, 40),
+            held(0.5, 60),
+            held(0.5, 64),
+            held(3.0, 67),
+        ]);
+        (clip.offset, clip.length) = (0.5, 3.0);
+        let map = project.tempo_map();
+        let plain = project.tracks[0].clone();
+        assert!(plain.written_arp().is_none());
+        project.tracks[0].arp.enabled = true;
+        project.tracks[0].arp.length = 200;
+        assert!(!project.tracks[0].renders_like(&plain));
+
+        let json = serde_json::to_string(&project).unwrap();
+        let mut read: Project = serde_json::from_str(&json).unwrap();
+        read.normalize(Path::new(""));
+        assert_eq!(read.tracks[0].arp.length, 16);
+        assert!(read.tracks[0].arp.enabled);
+        // Un ancien projet n'en a pas.
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("arp"));
+
+        let heard = project.tracks[0].placed_notes(&map, 48_000);
+        assert!(heard.len() > 15 && heard[0].start == 48_000);
+        let track = &mut project.tracks[0];
+        track.write_arp(&map);
+        assert!(!track.arp.enabled);
+        let written = track.placed_notes(&map, 48_000);
+        assert_eq!(written, heard);
+        let notes = track.clips[0].notes.as_ref().unwrap();
+        assert_eq!((notes[0].pitch, notes[0].length), (40, 2.0));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Instrument qui joue des sons enregistrés, un par touche ou transposés sur une
-//! étendue de touches. Polyphonie fixe, allouée à la création.
+//! étendue de touches, avec des couches selon la force. Polyphonie fixe, allouée à la
+//! création.
 
 use std::sync::Arc;
 
@@ -10,13 +11,67 @@ use crate::engine::INTERNAL_BLOCK;
 use crate::synth::{Expression, MAX_PITCH, Note, Wheels};
 
 /// Notes entendues à la fois.
-const POLYPHONY: usize = 32;
+const POLYPHONY: usize = 64;
 /// Quelques voix de plus laissent s'éteindre celles qu'une note remplace.
 const VOICES: usize = POLYPHONY + 16;
 /// Extinction d'un son coupé par un autre.
 const CUT_SECONDS: f32 = 0.004;
+/// Plus courte boucle, en échantillons.
+const MIN_LOOP: usize = 16;
 
-/// Son et touches qui le jouent.
+/// Partie d'un son rejouée en rond tant que la note dure, en échantillons.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleLoop {
+    pub start: usize,
+    /// Premier échantillon après la boucle.
+    pub end: usize,
+    /// Fondu de la fin de la boucle vers ce qui précède son début.
+    pub fade: usize,
+}
+
+impl SampleLoop {
+    /// Ramène la boucle dans un son de `frames` échantillons ; `None` si elle n'y tient pas.
+    fn fitted(self, frames: usize) -> Option<Self> {
+        let end = self.end.min(frames);
+        let length = end.checked_sub(self.start)?;
+        (length >= MIN_LOOP).then(|| Self {
+            end,
+            fade: self.fade.min(self.start).min(length),
+            ..self
+        })
+    }
+}
+
+/// Volume d'un son dans le temps, en secondes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Envelope {
+    pub attack: f32,
+    /// Descente vers `sustain`.
+    pub decay: f32,
+    /// Niveau tenu, de 0 à 1.
+    pub sustain: f32,
+    /// Extinction, touche relâchée.
+    pub release: f32,
+}
+
+impl Envelope {
+    /// Niveau tant que la touche est tenue. Temps réel.
+    fn level(&self, seconds: f32) -> f32 {
+        if seconds < self.attack {
+            return seconds / self.attack;
+        }
+        let left = 1.0 - (seconds - self.attack) / self.decay.max(1.0e-4);
+        let left = left.max(0.0);
+        self.sustain + (1.0 - self.sustain) * left * left
+    }
+
+    /// Vrai quand plus rien ne s'entendra.
+    fn is_over(&self, seconds: f32) -> bool {
+        self.sustain <= 0.0 && seconds >= self.attack + self.decay
+    }
+}
+
+/// Son, et touches et forces qui le jouent.
 #[derive(Debug, Clone)]
 pub struct Zone {
     /// Entièrement en mémoire, sinon la zone reste muette.
@@ -32,37 +87,77 @@ pub struct Zone {
     pub one_shot: bool,
     /// Deux zones du même groupe se coupent l'une l'autre ; 0 : aucun groupe.
     pub choke: u8,
+    /// Forces qui jouent ce son, bornes comprises.
+    pub velocities: [f32; 2],
+    /// Part de la force dans le volume : 0, toujours plein ; 1, proportionnel.
+    pub dynamics: f32,
+    /// Une zone en boucle s'éteint toujours avec sa touche.
+    pub looped: Option<SampleLoop>,
+    /// `None` : volume constant, puis l'extinction commune.
+    pub envelope: Option<Envelope>,
+}
+
+impl Zone {
+    /// Distance entre cette force et celles de la zone.
+    fn distance(&self, velocity: f32) -> f32 {
+        let [soft, loud] = self.velocities;
+        (soft - velocity).max(velocity - loud).max(0.0)
+    }
 }
 
 /// Contenu de l'échantillonneur, immuable.
 #[derive(Debug)]
 pub struct Bank {
     zones: Vec<Zone>,
-    /// Zone de chaque touche.
-    keys: [Option<u16>; MAX_PITCH as usize + 1],
+    /// Zones de toutes les touches, à la suite.
+    layers: Vec<u16>,
+    /// Où commencent celles de chaque touche.
+    keys: [u32; MAX_PITCH as usize + 2],
     release_seconds: f32,
 }
 
 impl Bank {
-    /// Si deux zones se disputent une touche, la première gagne.
-    pub fn new(zones: Vec<Zone>, release_seconds: f32) -> Self {
-        let mut keys = [None; MAX_PITCH as usize + 1];
-        for (zone, index) in zones.iter().zip(0..u16::MAX).rev() {
-            if zone
-                .clip
-                .samples()
-                .is_some_and(|(left, _)| !left.is_empty())
-            {
-                for key in zone.low..=zone.high.min(MAX_PITCH) {
-                    keys[usize::from(key)] = Some(index);
+    /// Si deux zones se disputent une touche et une force, la première gagne.
+    pub fn new(mut zones: Vec<Zone>, release_seconds: f32) -> Self {
+        for zone in &mut zones {
+            let looped = zone.looped.take();
+            zone.looped = looped.and_then(|looped| looped.fitted(zone.clip.frames()));
+            zone.one_shot &= zone.looped.is_none();
+        }
+        let mut layers = Vec::new();
+        let mut keys = [0; MAX_PITCH as usize + 2];
+        for key in 0..=MAX_PITCH {
+            for (zone, index) in zones.iter().zip(0..u16::MAX) {
+                let samples = zone.clip.samples();
+                let sounds = samples.is_some_and(|(left, _)| !left.is_empty());
+                if sounds && (zone.low..=zone.high).contains(&key) {
+                    layers.push(index);
                 }
             }
+            keys[usize::from(key) + 1] = layers.len() as u32;
         }
         Self {
             zones,
+            layers,
             keys,
             release_seconds: release_seconds.clamp(0.001, 30.0),
         }
+    }
+
+    /// Zone d'une note : la première qui contient cette force, sinon la plus proche.
+    /// Temps réel.
+    fn find(&self, pitch: u8, velocity: f32) -> Option<(u16, &Zone)> {
+        let key = usize::from(pitch.min(MAX_PITCH));
+        let layers = self.keys[key] as usize..self.keys[key + 1] as usize;
+        let mut best: Option<(u16, &Zone, f32)> = None;
+        for index in self.layers.get(layers)? {
+            let zone = self.zone(*index)?;
+            let distance = zone.distance(velocity);
+            if best.is_none_or(|(_, _, nearest)| distance < nearest) {
+                best = Some((*index, zone, distance));
+            }
+        }
+        best.map(|(index, zone, _)| (index, zone))
     }
 
     fn zone(&self, index: u16) -> Option<&Zone> {
@@ -111,7 +206,12 @@ struct Voice {
     position: f64,
     step: f64,
     velocity: f32,
+    /// Échantillons depuis le départ de la note.
+    age: u64,
+    /// Descend de 1 à 0 une fois la touche relâchée, ou le son coupé.
     envelope: f32,
+    /// Niveau de l'enveloppe du son quand la touche a été relâchée.
+    released_at: f32,
     /// À couper à cet instant du bloc.
     cut_at: Option<usize>,
 }
@@ -131,16 +231,21 @@ impl Voice {
         &mut self,
         zone: &Zone,
         [release, cut]: [f32; 2],
+        sample_rate: f32,
         expression: &Expression,
-        left: &mut [f32],
-        right: &mut [f32],
+        [left, right]: [&mut [f32]; 2],
     ) {
         let Some((from_left, from_right)) = zone.clip.samples() else {
             self.stage = Stage::Idle;
             return;
         };
         let (gain_left, gain_right) = pan_gains(zone.pan);
-        let gain = zone.gain * self.velocity;
+        let gain = zone.gain * (1.0 - zone.dynamics * (1.0 - self.velocity));
+        let shape = zone.envelope;
+        let release = shape.map_or(release, |shape| {
+            1.0 / (shape.release * sample_rate).max(1.0)
+        });
+        let second = 1.0 / sample_rate;
         let (gain_left, gain_right) = (gain * gain_left, gain * gain_right);
         let output = left.iter_mut().zip(right.iter_mut());
         for (index, (left, right)) in output.enumerate() {
@@ -160,15 +265,33 @@ impl Voice {
                 self.stage = Stage::Idle;
                 return;
             }
-            let place = self.position as usize;
-            let part = (self.position - place as f64) as f32;
-            *left +=
-                read(from_left, place, part) * self.envelope * gain_left * expression.level[index];
-            *right += read(from_right, place, part)
-                * self.envelope
-                * gain_right
-                * expression.level[index];
+            let level = match &shape {
+                None => self.envelope,
+                Some(shape) => {
+                    let seconds = self.age as f32 * second;
+                    if self.stage == Stage::Playing {
+                        if shape.is_over(seconds) {
+                            self.stage = Stage::Idle;
+                            return;
+                        }
+                        self.released_at = shape.level(seconds);
+                    }
+                    // Une extinction en courbe s'entend plus régulière.
+                    self.released_at * self.envelope * self.envelope
+                }
+            };
+            let level = level * expression.level[index];
+            let [sound_left, sound_right] = match &zone.looped {
+                None => read_both([from_left, from_right], self.position),
+                Some(looped) => read_loop([from_left, from_right], self.position, looped),
+            };
+            *left += sound_left * level * gain_left;
+            *right += sound_right * level * gain_right;
+            self.age += 1;
             self.position += self.step * f64::from(expression.pitch[index]);
+            if let Some(looped) = &zone.looped {
+                self.position = looped_place(self.position, looped);
+            }
             if self.stage == Stage::Playing && !zone.one_shot {
                 self.held = self.held.saturating_sub(1);
                 if self.held == 0 {
@@ -177,6 +300,39 @@ impl Voice {
             }
         }
     }
+}
+
+/// Ramène une position au-delà de la boucle à l'intérieur.
+#[inline]
+fn looped_place(position: f64, looped: &SampleLoop) -> f64 {
+    let (start, end) = (looped.start as f64, looped.end as f64);
+    if position < end {
+        position
+    } else {
+        start + (position - start) % (end - start)
+    }
+}
+
+#[inline]
+fn read_both([left, right]: [&[f32]; 2], position: f64) -> [f32; 2] {
+    let place = position as usize;
+    let part = (position - place as f64) as f32;
+    [read(left, place, part), read(right, place, part)]
+}
+
+/// Lit dans la boucle. Sa fin se fond dans ce qui précède son début : le retour, à
+/// `end`, tombe alors juste sur `start`.
+#[inline]
+fn read_loop(sounds: [&[f32]; 2], position: f64, looped: &SampleLoop) -> [f32; 2] {
+    let here = read_both(sounds, position);
+    let (end, fade) = (looped.end as f64, looped.fade as f64);
+    let entered = position - (end - fade);
+    if entered <= 0.0 || looped.fade == 0 {
+        return here;
+    }
+    let before = read_both(sounds, position - (end - looped.start as f64));
+    let part = (entered / fade) as f32;
+    [0, 1].map(|side| here[side] + (before[side] - here[side]) * part)
 }
 
 /// Interpolation cubique (Hermite) ; exacte sur un échantillon.
@@ -313,16 +469,21 @@ impl Sampler {
             return;
         };
         let pitch = start.pitch.min(MAX_PITCH);
-        let found =
-            bank.keys[usize::from(pitch)].and_then(|index| Some((index, bank.zone(index)?)));
-        let Some((index, zone)) = found else {
+        let velocity = start.velocity.clamp(0.0, 1.0);
+        let Some((index, zone)) = bank.find(pitch, velocity) else {
             return;
         };
         let step = ((f64::from(pitch) - f64::from(zone.root)) / 12.0).exp2();
-        let position = start.late as f64 * step;
+        let mut position = start.late as f64 * step;
+        if let Some(looped) = &zone.looped {
+            position = looped_place(position, looped);
+        }
         if position >= zone.clip.frames() as f64 {
             return;
         }
+        let released_at = zone.envelope.map_or(1.0, |envelope| {
+            envelope.level(start.late as f32 / self.sample_rate)
+        });
         let (current, choke) = (self.current, zone.choke);
         for voice in self.voices.iter_mut().filter(|voice| voice.is_busy()) {
             let other = self.banks[voice.bank].as_ref();
@@ -343,7 +504,9 @@ impl Sampler {
             let sounding = self.voices.iter_mut().filter(|voice| {
                 matches!(voice.stage, Stage::Playing | Stage::Release) && !leaving(voice)
             });
-            if let Some(oldest) = sounding.min_by_key(|voice| voice.order) {
+            // Une touche relâchée manquera moins qu'une touche tenue.
+            let rank = |voice: &Voice| (voice.stage != Stage::Release, voice.order);
+            if let Some(oldest) = sounding.min_by_key(|voice| rank(voice)) {
                 oldest.cut_at = Some(start.wait);
             }
         }
@@ -375,8 +538,10 @@ impl Sampler {
                 zone: index,
                 position,
                 step,
-                velocity: start.velocity.clamp(0.0, 1.0),
+                velocity,
+                age: start.late,
                 envelope: 1.0,
+                released_at,
                 cut_at: None,
             };
         }
@@ -394,7 +559,7 @@ impl Sampler {
             }
             for note in &notes[..first] {
                 let late = position - note.start;
-                let one_shot = self.is_one_shot(note.pitch);
+                let one_shot = self.is_one_shot(note);
                 if (one_shot && resuming) || (!one_shot && note.end() > position) {
                     let held = note.end().saturating_sub(position);
                     self.start_note(note, 0, held, late);
@@ -408,10 +573,10 @@ impl Sampler {
         self.expected = Some(end);
     }
 
-    fn is_one_shot(&self, pitch: u8) -> bool {
+    fn is_one_shot(&self, note: &Note) -> bool {
         let bank = self.banks[self.current].as_ref();
-        bank.and_then(|bank| bank.zone(bank.keys[usize::from(pitch.min(MAX_PITCH))]?))
-            .is_some_and(|zone| zone.one_shot)
+        bank.and_then(|bank| bank.find(note.pitch, note.velocity.clamp(0.0, 1.0)))
+            .is_some_and(|(_, zone)| zone.one_shot)
     }
 
     fn start_note(&mut self, note: &Note, wait: usize, held: u64, late: u64) {
@@ -481,7 +646,13 @@ impl Sampler {
             let release = 1.0 / (bank.release_seconds * self.sample_rate);
             let [to_left, to_right] = if voice.live { &mut live } else { &mut placed };
             let (to_left, to_right) = (&mut to_left[..frames], &mut to_right[..frames]);
-            voice.render(zone, [release, cut], &expression, to_left, to_right);
+            voice.render(
+                zone,
+                [release, cut],
+                self.sample_rate,
+                &expression,
+                [to_left, to_right],
+            );
             voice.wait = 0;
         }
         left.copy_from_slice(&live[0][..frames]);
@@ -521,6 +692,10 @@ mod tests {
             pan: 0.0,
             one_shot: true,
             choke: 0,
+            velocities: [0.0, 1.0],
+            dynamics: 1.0,
+            looped: None,
+            envelope: None,
         }
     }
 
@@ -608,7 +783,7 @@ mod tests {
         let notes: Vec<_> = (0..200).map(|i| note(i * 200, 10, 60)).collect();
         let output = play(&mut sampler, &notes, 0, 40_000);
         let loudest = output.iter().fold(0.0_f32, |a, b| a.max(b.abs()));
-        assert!((0.31..0.34).contains(&loudest), "{loudest}");
+        assert!((0.63..0.67).contains(&loudest), "{loudest}");
         let steps = output.windows(2).map(|pair| pair[0] - pair[1]);
         assert!(steps.fold(0.0, f32::max) < 0.011);
     }
@@ -638,6 +813,134 @@ mod tests {
         play(&mut sampler, &[], 300, 300);
         assert!(sampler.take_unused().is_some());
         assert!(sampler.make_room());
+    }
+
+    #[test]
+    fn each_strength_plays_its_layer() {
+        let layer = |value: f32, soft: f32, loud: f32| Zone {
+            velocities: [soft, loud],
+            dynamics: 0.0,
+            ..zone(&Arc::new(AudioClip::mono(vec![value; 500])), 60, 60, 60)
+        };
+        // Rien entre 0,5 et 0,7 : la couche la plus proche joue.
+        let zones = vec![
+            layer(0.1, 0.0, 0.3),
+            layer(0.2, 0.3, 0.5),
+            layer(0.4, 0.7, 1.0),
+        ];
+        let mut sampler = sampler(zones);
+        let mut from = 0;
+        for (velocity, expected) in [
+            (0.0, 0.1),
+            (0.3, 0.1),
+            (0.31, 0.2),
+            (0.58, 0.2),
+            (0.65, 0.4),
+            (1.0, 0.4),
+        ] {
+            let played = Note {
+                velocity,
+                ..note(from, 10, 60)
+            };
+            let output = play(&mut sampler, &[played], from, 600);
+            assert_eq!(output[100], expected, "{velocity}");
+            from += 600;
+        }
+        let half = Zone {
+            dynamics: 0.5,
+            ..layer(1.0, 0.0, 1.0)
+        };
+        sampler = self::sampler(vec![half]);
+        let played = Note {
+            velocity: 0.5,
+            ..note(0, 10, 60)
+        };
+        assert_eq!(play(&mut sampler, &[played], 0, 10)[5], 0.75);
+    }
+
+    #[test]
+    fn a_loop_lasts_as_long_as_the_key_without_a_step() {
+        // Une attaque, puis un sinus de 100 échantillons par tour ; la boucle ne tombe
+        // pas sur un nombre entier de tours et compte sur son fondu.
+        let wave = |i: usize| (i as f32 / 100.0 * std::f32::consts::TAU).sin() * 0.5;
+        let clip = Arc::new(AudioClip::mono((0..4_000).map(wave).collect()));
+        for (end, fade, highest) in [(3_000, 0, 0.032), (3_037, 800, 0.036), (3_050, 0, 1.0)] {
+            let looped = Zone {
+                looped: Some(SampleLoop {
+                    start: 1_000,
+                    end,
+                    fade,
+                }),
+                ..zone(&clip, 0, 127, 60)
+            };
+            let mut sampler = sampler(vec![looped]);
+            let output = play(&mut sampler, &[note(0, 20_000, 60)], 0, 21_000);
+            assert!(output[19_800..20_000].iter().any(|s| s.abs() > 0.2));
+            assert!(output[20_500..].iter().all(|s| *s == 0.0));
+            let steps = output.windows(2).map(|pair| (pair[0] - pair[1]).abs());
+            let step = steps.fold(0.0, f32::max);
+            assert!(step < highest, "{end} {step}");
+        }
+        // Reprise en cours de note : la même place que sans saut.
+        let looped = Zone {
+            looped: Some(SampleLoop {
+                start: 1_000,
+                end: 3_000,
+                fade: 0,
+            }),
+            ..zone(&clip, 0, 127, 60)
+        };
+        let notes = [note(0, 20_000, 60)];
+        let whole = play(&mut sampler(vec![looped.clone()]), &notes, 0, 12_000);
+        let late = play(&mut sampler(vec![looped]), &notes, 10_000, 2_000);
+        assert_eq!(whole[10_000..], late[..]);
+    }
+
+    #[test]
+    fn an_envelope_shapes_the_sound_and_its_end() {
+        let clip = Arc::new(AudioClip::mono(vec![1.0; 48_000]));
+        let shaped = |sustain: f32| Zone {
+            one_shot: false,
+            envelope: Some(Envelope {
+                attack: 0.01,
+                decay: 0.02,
+                sustain,
+                release: 0.05,
+            }),
+            ..zone(&clip, 60, 60, 60)
+        };
+        let notes = [note(0, 9_600, 60)];
+        let output = play(&mut sampler(vec![shaped(0.25)]), &notes, 0, 14_400);
+        assert_eq!(output[0], 0.0);
+        assert!((output[240] - 0.5).abs() < 0.01);
+        assert!((output[960] - (0.25 + 0.75 * 0.25)).abs() < 0.01);
+        assert!((output[9_000] - 0.25).abs() < 1.0e-3);
+        assert!((output[10_800] - 0.25 * 0.25).abs() < 0.01);
+        assert!(output[12_100..].iter().all(|s| *s == 0.0));
+        let steps = output.windows(2).map(|pair| (pair[0] - pair[1]).abs());
+        assert!(steps.fold(0.0, f32::max) < 0.005);
+        // Sans tenue, la voix se libère dès la fin de la descente.
+        let mut short = sampler(vec![shaped(0.0)]);
+        play(&mut short, &[note(0, 40_000, 60)], 0, 1_600);
+        assert!(!short.is_active());
+    }
+
+    #[test]
+    fn a_released_key_gives_its_voice_first() {
+        let long = Arc::new(AudioClip::mono(vec![0.01; 200_000]));
+        let held = Zone {
+            one_shot: false,
+            ..zone(&long, 0, 127, 60)
+        };
+        let mut sampler = Sampler::new(RATE);
+        assert!(sampler.make_room());
+        sampler.set_bank(Some(Arc::new(Bank::new(vec![held], 10.0))));
+        // La première tient ; les autres sont relâchées et s'éteignent lentement.
+        let mut notes = vec![note(0, 100_000, 20)];
+        notes.extend((1..100).map(|i| note(i * 100, 50, 60)));
+        play(&mut sampler, &notes, 0, 12_000);
+        let mut held = sampler.voices.iter().filter(|voice| voice.is_busy());
+        assert!(held.any(|voice| voice.pitch == 20 && voice.stage == Stage::Playing));
     }
 
     #[test]

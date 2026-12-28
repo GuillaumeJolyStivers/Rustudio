@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::arp::{Arp, ArpSettings};
 use crate::automation::{Automation, Clock, Param};
 use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
 use crate::control::{ControlPlayer, ControlValues, Controller};
@@ -76,6 +77,8 @@ pub(crate) struct Track {
     /// Niveau des sorties séparées : elles ne suivent que le mute et le solo.
     side_level: Smoother,
     sequencer: Sequencer,
+    /// Égrène les notes jouées en direct ; celles de la timeline le sont déjà.
+    arp: Arp,
     controls: ControlPlayer,
     /// L'instrument externe vient de produire un son.
     sounding: bool,
@@ -111,6 +114,7 @@ impl Track {
             side: None,
             side_level: level(1.0),
             sequencer: Sequencer::new(),
+            arp: Arp::new(sample_rate),
             controls: ControlPlayer::new(),
             sounding: false,
             monitored: false,
@@ -233,7 +237,31 @@ impl Track {
         self.instrument_latency() + self.channel.plugin_latency()
     }
 
+    pub fn set_arp(&mut self, settings: ArpSettings) {
+        self.arp.configure(settings);
+    }
+
+    /// La piste ne reçoit plus le clavier : un arpège retenu s'arrête.
+    pub fn leave_live(&mut self) {
+        self.arp.let_go();
+    }
+
+    /// Touche enfoncée par l'utilisateur.
     pub fn play_note(&mut self, pitch: u8, velocity: f32) {
+        if self.arp.is_on() {
+            self.arp.press(pitch, velocity);
+        } else {
+            self.start_note(pitch, velocity);
+        }
+    }
+
+    pub fn stop_note(&mut self, pitch: u8) {
+        if !self.arp.release(pitch) {
+            self.end_note(pitch);
+        }
+    }
+
+    fn start_note(&mut self, pitch: u8, velocity: f32) {
         if self.instrument.is_some() {
             self.sequencer.play(pitch, velocity);
         } else if self.sampler.is_on() {
@@ -245,7 +273,7 @@ impl Track {
         }
     }
 
-    pub fn stop_note(&mut self, pitch: u8) {
+    fn end_note(&mut self, pitch: u8) {
         self.sequencer.stop(pitch);
         self.sampler.stop(pitch);
         if let Some(player) = &mut self.player {
@@ -409,6 +437,7 @@ impl Track {
     /// Vrai si une note, un effet ou un plugin peut s'entendre sans la timeline.
     pub fn is_ringing(&self) -> bool {
         self.plays_notes()
+            || self.arp.is_busy()
             || self.monitored
             || self.instrument.is_some()
             || self.channel.is_ringing()
@@ -435,6 +464,16 @@ impl Track {
         links: Links,
         outputs: &mut Outputs,
     ) -> Activity {
+        if self.arp.is_busy() {
+            self.arp.advance(state, frames);
+            for index in 0..self.arp.events().len() {
+                let event = self.arp.events()[index];
+                match event.velocity {
+                    Some(velocity) => self.start_note(event.pitch, velocity),
+                    None => self.end_note(event.pitch),
+                }
+            }
+        }
         let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
         let mut fed = match (source, &self.playlist) {

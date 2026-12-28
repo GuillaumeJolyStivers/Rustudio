@@ -717,7 +717,7 @@ impl App {
             .map(|path| std::path::absolute(&path).unwrap_or(path))
             .partition(|path| has_extension(path, &AUDIO_EXTENSIONS));
         if let Some(kit) = &mut project.tracks[track].kit
-            && let Some(first) = kit.add(sounds.clone(), key)
+            && let Some(first) = kit.receive(sounds.clone(), key)
         {
             self.piano.dropped(project, track, first, &sounds);
         }

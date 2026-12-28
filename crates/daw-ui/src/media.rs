@@ -140,6 +140,10 @@ impl Media {
         }
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
     /// Demande un fichier. Sans effet s'il est déjà là ; réessaie après un échec.
     pub fn request(&mut self, path: &Path) {
         let variants = self.sources.entry(path.to_owned());

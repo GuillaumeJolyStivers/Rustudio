@@ -11,6 +11,7 @@ use eframe::egui::{
     Ui, pos2, vec2,
 };
 
+use crate::arpeggiator;
 use crate::curve::{Point, controller_name};
 use crate::drums::{Drums, swing_slider};
 use crate::harmony::{
@@ -770,7 +771,11 @@ impl PianoRoll {
             },
         );
         if let Some(pitch) = heard {
-            self.sound(track, vec![pitch], &mut request);
+            // La couche choisie, et non celle de la force réglée.
+            let kit = project.tracks[track].kit.as_ref();
+            let pad = kit.and_then(|kit| kit.pads.get(self.pad));
+            let velocity = pad.map_or(self.velocity, |pad| pad.audible(self.velocity));
+            self.sound_at(track, vec![pitch], velocity, &mut request);
         }
         ui.allocate_rect(area, Sense::hover());
         // Un autre clip a pu être choisi dans la liste.
@@ -943,6 +948,7 @@ impl PianoRoll {
     ) -> Option<u8> {
         let rhythm = self.shows_pattern(project);
         plugins.instrument(ui, project, track);
+        let map = project.tempo_map();
         let rank = track;
         let track = &mut project.tracks[track];
         let mut heard = None;
@@ -961,6 +967,15 @@ impl PianoRoll {
             }
         }
         ui.separator();
+        // Un motif se joue tel quel ; le clavier de la piste, lui, peut être égrené.
+        if !rhythm || track.arp.enabled {
+            let writable = track.written_arp().is_some();
+            if arpeggiator::editor(ui, &mut track.arp, writable) {
+                track.write_arp(&map);
+                self.selected.clear();
+            }
+            ui.separator();
+        }
         if self.steps.is_some() {
             ui.weak(STEP_HELP);
             ui.add_space(6.0);
@@ -1814,13 +1829,16 @@ impl PianoRoll {
     }
 
     fn sound(&mut self, track: usize, pitches: Vec<u8>, request: &mut Request) {
+        self.sound_at(track, pitches, self.velocity, request);
+    }
+
+    fn sound_at(&mut self, track: usize, pitches: Vec<u8>, velocity: f32, request: &mut Request) {
         let sounding = Some((track, pitches));
         if self.sounding == sounding {
             return;
         }
         self.silence(request);
         self.sounding = sounding;
-        let velocity = self.velocity;
         if let Some((track, pitches)) = &self.sounding {
             let notes = pitches.iter().map(|pitch| Command::PlayNote {
                 track: *track,
