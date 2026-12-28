@@ -18,6 +18,7 @@
 | 12. Pistes MIDI | Notes dans des clips, éditeur de notes, synthétiseur intégré à 16 voix ; les clips MIDI suivent le tempo |
 | 13. Plugins CLAP | Recherche dans un processus à part, instruments et effets (4 par tranche), fenêtre du plugin sous Windows, liste de réglages ailleurs, état enregistré, retard compensé. Reste à valider : des plugins du commerce |
 | 14. Entrées MIDI | Claviers branchés à chaud, joués en direct sur la piste armée ou ouverte dans l'éditeur, notes enregistrées à l'instant entendu, pédale de maintien, import de fichiers `.mid` (formats 0 et 1). Reste à valider : un vrai clavier |
+| 15. Fiabilité | Copie de secours du projet modifié toutes les 5 s, proposée après un arrêt brutal ; enregistrement à l'abri d'une coupure de courant ; Clippy et tests lancés par GitHub sous Windows, Linux et macOS |
 
 ## À valider avec du vrai matériel
 
@@ -34,7 +35,6 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 15. Fiabilité | Sauvegarde automatique et récupération après un arrêt brutal ; tests et Clippy lancés par GitHub à chaque envoi, sous Windows, Linux et macOS | Un projet non enregistré se retrouve après avoir tué le processus ; les trois systèmes passent |
 | 16. Périphériques audio | Choix de la sortie, de l'entrée, de ses canaux et de la taille du tampon ; écoute du micro à travers la piste | On change de carte son sans redémarrer, et une prise reste calée |
 | 17. MIDI expressif | Molette de hauteur, modulation et contrôleurs, enregistrés et modifiables ; quantification ; décompte avant la prise | Un geste de molette est rejoué à l'identique, y compris par un plugin CLAP |
 | 18. Automation | Courbes de volume, panoramique, départs, effets et réglages de plugins, dessinées sur la timeline | Une courbe donne le même son en lecture et à l'export, sans marche audible |
@@ -76,6 +76,9 @@ Points délicats connus :
 - Les notes d'un clavier vont du thread du pilote au thread audio par `LiveInput`, sans
   passer par l'interface. Le verrou de `daw-io/midi.rs` n'est partagé qu'entre claviers et
   interface. Une note commencée a toujours une fin (`Keys`), même clavier débranché.
+- La copie de secours (`recovery.rs`) appartient à une session par un fichier verrou que le
+  système libère si Rustudio s'arrête. Elle n'est effacée que si le projet est enregistré,
+  abandonné par l'utilisateur, ou repris par une autre session.
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
   plugins.

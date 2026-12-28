@@ -3,8 +3,9 @@
 Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI,
 mixage, effets, plugins CLAP et enregistrement.
 
-> Projet jeune, en version 0.1. Il est développé et essayé sous Windows 11. Le code et
-> ses dépendances visent aussi Linux et macOS, mais il n'y a pas encore été testé.
+> Projet jeune, en version 0.1. Il est développé et essayé sous Windows 11. Les tests
+> automatiques passent aussi sous Linux et macOS, mais l'application n'y a pas encore été
+> essayée.
 
 ## Fonctions
 
@@ -19,6 +20,8 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du
   plugin ne s'ouvre que sous Windows ; ailleurs, Rustudio affiche une liste de réglages.
 - **Export** : WAV stéréo 24 bits.
+- **Récupération** : après un arrêt brutal, Rustudio propose de reprendre le projet modifié,
+  à quelques secondes près.
 
 ### Reste à valider
 
