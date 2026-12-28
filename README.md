@@ -11,6 +11,9 @@ mixage, effets, plugins CLAP et enregistrement.
 
 - **Timeline** : 128 pistes à réordonner ou à geler, déplacer, rogner, couper, dupliquer, fondus, boucle,
   annulation sur 200 étapes. Clic droit sur un clip audio : gain, normalisation, phase.
+- **Durée et hauteur** : dans le même menu, étirer un clip sans changer sa hauteur, ou le
+  transposer sans changer sa durée. « Suivre le tempo » le garde calé sur les mesures ;
+  indiquez le tempo d'une boucle, elle s'ajuste au projet.
 - **Repères** : endroits nommés au-dessus de la règle, à cliquer, tirer ou renommer.
 - **Projet** : projets récents ; « Rassembler les fichiers » copie à côté du projet tous les
   sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.
@@ -97,6 +100,7 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Q | Quantifier les notes sur la grille |
 | S | Scinder à la tête de lecture |
 | Ctrl+D | Dupliquer |
+| Ctrl en tirant la fin d'un clip audio | L'étirer au lieu de le rogner |
 | Suppr | Supprimer |
 | Ctrl+Z / Ctrl+Y | Annuler / rétablir |
 | Ctrl+S / Ctrl+O / Ctrl+N | Enregistrer / ouvrir / nouveau projet |

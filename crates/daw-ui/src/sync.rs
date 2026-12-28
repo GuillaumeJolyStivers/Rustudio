@@ -107,8 +107,12 @@ impl EngineSync {
         for (index, sent) in self.tracks.iter_mut().enumerate() {
             let track = project.tracks.get(index).unwrap_or(&empty);
             let track = &*track.played(media);
-            let is_ready = |clip: &Clip| clip.is_midi() || media.get(&clip.source).is_some();
+            let is_ready = |clip: &Clip| clip.is_midi() || media.of_clip(clip).is_some();
+            // L'ancienne version joue tant que l'étirement n'est pas calculé.
+            let waits = !sent.settings.clips.is_empty()
+                && track.clips.iter().any(|clip| media.is_stretching(clip));
             if settled
+                && !waits
                 && (track.clips != sent.settings.clips
                     || !track
                         .clips
@@ -373,6 +377,7 @@ mod tests {
     use crate::project::tests::{clip, project};
     use crate::project::{GAIN_FLOOR_DB, LoopRange, Note};
     use daw_core::{AudioClip, render_offline};
+    use daw_io::Shape;
     use std::path::Path;
 
     fn changes(
@@ -479,6 +484,28 @@ mod tests {
         );
         // Pendant la prise, la piste reste ainsi ; après, elle retrouve ses clips.
         assert!(changes(&mut sync, &project, &media, false).is_empty());
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
+    }
+
+    #[test]
+    fn the_old_sound_plays_until_the_new_one_is_ready() {
+        let mut media = Media::default();
+        let path = Path::new("clip.wav");
+        let audio = |seconds: usize| {
+            LoadedAudio::in_memory(AudioClip::mono(vec![0.5; seconds * 48_000]), 48_000)
+        };
+        media.insert(path, audio(1));
+        let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.tracks[0].clips[0].scale(2.0);
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+        media.insert_shaped(path, Shape::new(2.0, 0.0), audio(2));
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
+        // Dans un projet qu'on vient d'ouvrir, il n'y a rien d'ancien à garder.
+        media.clear();
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
     }
 

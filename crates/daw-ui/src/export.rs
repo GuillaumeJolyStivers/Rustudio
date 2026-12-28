@@ -411,7 +411,10 @@ impl Exporting {
             return Err("la sortie audio a changé".to_owned());
         }
         // Un export où il manque des sons doit être refusé, pas incomplet.
-        if let Some(file) = project.files().find(|file| media.get(file).is_none()) {
+        let missing = project.files().find(|file| media.get(file).is_none());
+        let mut clips = project.clips().filter(|clip| !clip.is_midi());
+        let unready = clips.find(|clip| media.of_clip(clip).is_none());
+        if let Some(file) = missing.or(unready.map(|clip| clip.source.as_path())) {
             return Err(format!("{} est illisible ou introuvable", file_name(file)));
         }
         let mut setup = full_setup(project, media, self.sample_rate);

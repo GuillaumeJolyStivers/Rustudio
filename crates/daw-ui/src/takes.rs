@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::curve::{Curve, Point};
 use crate::media::Media;
 use crate::project::{Clip, MIN_CLIP_SECONDS, MIN_NOTE_SECONDS, Note, Project, Selection, Track};
+use crate::stretch::Stretch;
 
 /// Écart sous lequel deux instants sont le même, en secondes.
 const SAME: f64 = 1.0e-6;
@@ -45,6 +46,8 @@ pub struct ClipTake {
     pub gain_db: f32,
     #[serde(default)]
     pub inverted: bool,
+    #[serde(default, skip_serializing_if = "Stretch::is_default")]
+    pub stretch: Stretch,
 }
 
 /// Contenu à poser sur la timeline.
@@ -57,6 +60,7 @@ pub struct Version {
     pub shift: f64,
     pub gain_db: f32,
     pub inverted: bool,
+    pub stretch: Stretch,
 }
 
 impl Version {
@@ -68,6 +72,7 @@ impl Version {
             shift,
             gain_db: 0.0,
             inverted: false,
+            stretch: Stretch::default(),
         }
     }
 
@@ -101,6 +106,7 @@ impl Version {
             shift: start,
             gain_db: 0.0,
             inverted: false,
+            stretch: Stretch::default(),
         }
     }
 
@@ -149,6 +155,7 @@ impl Version {
             origin,
             gain_db: moved.gain_db,
             inverted: moved.inverted,
+            stretch: moved.stretch,
         }
     }
 }
@@ -160,6 +167,7 @@ impl Clip {
             take.notes.clone_from(&self.notes);
             take.curves.clone_from(&self.curves);
             (take.gain_db, take.inverted) = (self.gain_db, self.inverted);
+            take.stretch = self.stretch;
         }
     }
 
@@ -182,6 +190,7 @@ impl Clip {
         self.notes.clone_from(&take.notes);
         self.curves.clone_from(&take.curves);
         (self.gain_db, self.inverted) = (take.gain_db, take.inverted);
+        self.stretch = take.stretch;
     }
 
     /// Ce que le clip jouerait avec une autre prise.
@@ -208,6 +217,7 @@ impl Clip {
             shift: clip.start - clip.offset,
             gain_db: clip.gain_db,
             inverted: clip.inverted,
+            stretch: clip.stretch,
         };
         if clip.takes.is_empty() {
             return vec![version(&clip)];
@@ -262,7 +272,7 @@ impl Clip {
             // Recalculées, les origines diffèrent d'un arrondi.
             ((a.origin - mine) - (b.origin - theirs)).abs() < SAME
                 && (&a.source, &a.notes, &a.curves) == (&b.source, &b.notes, &b.curves)
-                && (a.gain_db, a.inverted) == (b.gain_db, b.inverted)
+                && (a.gain_db, a.inverted, a.stretch) == (b.gain_db, b.inverted, b.stretch)
         };
         self.takes.len() == other.takes.len() && self.takes.iter().zip(&other.takes).all(alike)
     }
@@ -313,6 +323,7 @@ fn heard(clips: &[Clip], start: f64) -> Version {
         shift: start,
         gain_db: 0.0,
         inverted: false,
+        stretch: Stretch::default(),
     }
 }
 
@@ -324,7 +335,7 @@ impl Track {
             .clips
             .iter()
             .filter_map(|clip| {
-                let audio = media.get(&clip.source)?;
+                let audio = media.of_clip(clip)?;
                 let region = clip.region(audio);
                 Some((clip, region, f64::from(audio.sample_rate)))
             })
@@ -338,7 +349,7 @@ impl Track {
                     }
                     let end = first.start + first.length as u64;
                     let same = first.gain == second.gain
-                        && a.source == b.source
+                        && (&a.source, a.stretch) == (&b.source, b.stretch)
                         && (first.offset + first.length).abs_diff(second.offset) <= 1;
                     left != right
                         && !same

@@ -30,6 +30,7 @@
 | 24. Confort quotidien | Dix projets récents ; repères nommés au-dessus de la règle, qui suivent les mesures ; gain, normalisation à -1 dB et inversion par clip ; fichiers rassemblés à côté du projet, sons des kits et rendus gelés compris. Un projet rassemblé, déplacé sans ses originaux, s'ouvre complet |
 | 25. Export complet | Tout, la boucle ou les clips choisis ; un fichier par piste, ou par piste directe et par bus ; WAV 16, 24 et 32 bits flottants, FLAC 16 et 24 bits ; niveau visé en LUFS, crêtes sous -1 dB ; notes en `.mid`. Les fichiers de pistes directes et de bus, additionnés, redonnent le mixage sans limiteur |
 | 26. Prises | Chaque passage d'une boucle devient une prise calée, au micro comme au clavier ; montage en glissant sur les prises, joints fondus sur 10 ms ; région à enregistrer (« Punch ») ; plusieurs pistes à la fois, chacune avec son entrée. Reste à valider : une interface à plus de deux entrées, et un vrai clavier en boucle |
+| 27. Étirement et hauteur | Durée de 25 à 400 % sans changer la hauteur, hauteur de ±12 demi-tons sans changer la durée, par le menu du clip ou avec Ctrl en tirant sa fin ; clips audio qui suivent le tempo, d'après celui du fichier. Une boucle amenée de 90 à 120 BPM garde ses coups à moins d'une milliseconde de la grille |
 
 ## À valider avec du vrai matériel
 
@@ -55,7 +56,6 @@ donné la version 0.2.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.3 : façonner le son** | | |
-| 27. Étirement et hauteur | Changer la durée d'un clip audio sans sa hauteur, et l'inverse ; clips audio qui suivent le tempo | Une boucle de batterie passe de 90 à 120 BPM en restant calée, sans claquement |
 | 28. Mixage avancé | Effets et plugins sur le mixage général, compresseur piloté par une autre piste, saturation, porte de bruit, mesure LUFS | Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
 | 29. Écriture MIDI | Plusieurs clips dans l'éditeur, gammes et accords, humanisation, transposition, notes entrées pas à pas au clavier | Un accompagnement complet s'écrit sans quitter l'éditeur de notes |
 | **Version 0.4 : partout** | | |
@@ -64,8 +64,6 @@ donné la version 0.2.
 
 Points délicats connus :
 
-- **27** : l'étirement est trop lourd pour le callback. Le clip est rendu dans un fichier
-  par un thread de travail, comme une piste gelée, et l'ancien joue en attendant.
 - **28** : toutes les pistes sont calculées avant les bus et ont le même retard. Une piste
   qui en pilote une autre impose un ordre entre elles, et interdit les cercles.
 - **30** : il faut intégrer la fenêtre X11 ou Cocoa du plugin, et tester sur un vrai Mac.
@@ -156,3 +154,14 @@ Points délicats connus :
 - Pendant une prise, `EngineSync::mute_part` tait ce qu'elle remplace. Le moteur peut alors
   se croire vide : les boutons d'arrêt ne dépendent pas de lui.
 - L'écoute du micro ne passe que par la dernière piste audio armée.
+- L'étirement (`daw-io/stretch.rs`) est calculé par le thread qui décode, jamais dans le
+  callback. Il n'est pas enregistré : le projet ne garde que les réglages et le fichier
+  d'origine, et `Media` recalcule à l'ouverture. Un clip se lit par `Media::of_clip`, pas par
+  `Media::get`, qui rend le fichier tel quel.
+- Dans un clip, `offset`, `length` et les fondus se comptent en secondes étirées. Tout
+  changement de durée passe donc par `Clip::reshape`, qui recale aussi les prises.
+- Pendant le calcul, `EngineSync::update` garde les clips déjà envoyés : l'ancien son joue.
+- Un clip audio qui suit le tempo prend celui de son début. S'il enjambe un changement de
+  tempo, il faut le scinder à cet endroit.
+- Une attaque est recopiée sans étirement autour de son premier échantillon : c'est ce qui
+  garde les batteries nettes. Toutes les voies d'un fichier tournent de la même phase.

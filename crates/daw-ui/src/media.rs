@@ -1,6 +1,6 @@
 //! Fichiers audio décodés, partagés par tous les clips qui les utilisent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use daw_core::{AudioClip, Drum};
-use daw_io::load_clip;
+use daw_io::{Shape, load_shaped};
 use eframe::egui::Context;
 
 use crate::detail::{Detail, Window};
 use crate::kit::{Kit, Sound};
+use crate::project::Clip;
 use crate::waveform::{BASE_BIN, Extent, Waveform, WaveformBuilder};
 
 /// Décodages simultanés : au-delà, le disque sature.
@@ -113,10 +114,13 @@ enum Source {
     Failed,
 }
 
+/// Un fichier, d'abord tel quel, puis avec chaque durée et hauteur demandées.
+type Variants = Vec<(Shape, Source)>;
+
 #[derive(Default)]
 pub struct Media {
     sample_rate: u32,
-    sources: HashMap<PathBuf, Source>,
+    sources: HashMap<PathBuf, Variants>,
     /// Sons calculés de la batterie intégrée.
     drums: HashMap<Drum, Arc<AudioClip>>,
 }
@@ -127,7 +131,7 @@ impl Media {
     pub fn set_sample_rate(&mut self, sample_rate: u32) {
         if self.sample_rate != sample_rate {
             self.sample_rate = sample_rate;
-            for source in self.sources.values_mut() {
+            for (_, source) in self.sources.values_mut().flatten() {
                 *source = Source::Queued;
             }
             self.drums.clear();
@@ -136,12 +140,35 @@ impl Media {
 
     /// Demande un fichier. Sans effet s'il est déjà là ; réessaie après un échec.
     pub fn request(&mut self, path: &Path) {
-        let source = self
-            .sources
-            .entry(path.to_owned())
-            .or_insert(Source::Queued);
-        if matches!(source, Source::Failed) {
-            *source = Source::Queued;
+        let variants = self.sources.entry(path.to_owned());
+        let variants = variants.or_insert_with(|| vec![(Shape::default(), Source::Queued)]);
+        for (_, source) in variants {
+            if matches!(source, Source::Failed) {
+                *source = Source::Queued;
+            }
+        }
+    }
+
+    /// Prépare les sons étirés de ces clips, sans réessayer après un échec, et oublie ceux
+    /// qui ne servent plus. À appeler souvent.
+    pub fn prepare_shapes<'a>(&mut self, clips: impl Iterator<Item = &'a Clip>) {
+        let mut used = HashSet::new();
+        for (path, shape) in clips.flat_map(Clip::sounds) {
+            if !shape.is_plain() && used.insert((path, shape)) {
+                self.prepare_file(path);
+                if let Some(variants) = self.sources.get_mut(path)
+                    && !variants.iter().any(|(known, _)| *known == shape)
+                {
+                    variants.push((shape, Source::Queued));
+                }
+            }
+        }
+        for (path, variants) in &mut self.sources {
+            if variants.len() > 1 {
+                variants.retain(|(shape, _)| {
+                    shape.is_plain() || used.contains(&(path.as_path(), *shape))
+                });
+            }
         }
     }
 
@@ -186,22 +213,52 @@ impl Media {
         self.sources.clear();
     }
 
-    pub fn get(&self, path: &Path) -> Option<&LoadedAudio> {
-        match self.sources.get(path) {
+    fn source(&self, path: &Path, shape: Shape) -> Option<&Source> {
+        let mut variants = self.sources.get(path)?.iter();
+        variants.find(|(known, _)| *known == shape).map(|(_, s)| s)
+    }
+
+    fn variant(&self, path: &Path, shape: Shape) -> Option<&LoadedAudio> {
+        match self.source(path, shape) {
             Some(Source::Ready(audio)) => Some(audio),
             _ => None,
         }
     }
 
+    /// Le fichier tel quel.
+    pub fn get(&self, path: &Path) -> Option<&LoadedAudio> {
+        self.variant(path, Shape::default())
+    }
+
+    /// Le son que joue un clip audio, à sa durée et à sa hauteur.
+    pub fn of_clip(&self, clip: &Clip) -> Option<&LoadedAudio> {
+        self.variant(&clip.source, clip.stretch.shape())
+    }
+
+    /// Vrai si seul l'étirement du clip manque encore.
+    pub fn is_stretching(&self, clip: &Clip) -> bool {
+        let shape = clip.stretch.shape();
+        !clip.is_midi()
+            && !shape.is_plain()
+            && self.get(&clip.source).is_some()
+            && !matches!(
+                self.source(&clip.source, shape),
+                Some(Source::Ready(_) | Source::Failed)
+            )
+    }
+
     pub fn has_failed(&self, path: &Path) -> bool {
-        matches!(self.sources.get(path), Some(Source::Failed))
+        let variants = self.sources.get(path);
+        let mut variants = variants.into_iter().flatten();
+        variants.any(|(_, source)| matches!(source, Source::Failed))
     }
 
     /// Fichiers encore en file ou en cours de décodage.
     pub fn pending(&self) -> usize {
         self.sources
             .values()
-            .filter(|source| matches!(source, Source::Queued | Source::Loading(_)))
+            .flatten()
+            .filter(|(_, source)| matches!(source, Source::Queued | Source::Loading(_)))
             .count()
     }
 
@@ -209,7 +266,10 @@ impl Media {
     pub fn poll(&mut self, ctx: &Context) -> Vec<String> {
         let mut errors = Vec::new();
         let mut workers = 0;
-        for (path, source) in &mut self.sources {
+        let sources = self.sources.iter_mut();
+        for (path, source) in
+            sources.flat_map(|(path, all)| all.iter_mut().map(move |v| (path, &mut v.1)))
+        {
             let Source::Loading(loading) = source else {
                 continue;
             };
@@ -224,17 +284,26 @@ impl Media {
             *source = match result {
                 Ok(audio) => Source::Ready(audio),
                 Err(error) => {
-                    errors.push(format!("{} : {error}", file_name(path)));
+                    let error = format!("{} : {error}", file_name(path));
+                    // Le fichier et ses variantes échouent ensemble.
+                    if !errors.contains(&error) {
+                        errors.push(error);
+                    }
                     Source::Failed
                 }
             };
         }
-        for (path, source) in &mut self.sources {
-            if workers >= MAX_WORKERS {
-                break;
-            }
-            if matches!(source, Source::Queued) {
-                *source = Source::Loading(spawn_decoder(path, self.sample_rate, ctx));
+        // Les fichiers d'abord, puis ce qu'on en tire.
+        let mut queued: Vec<_> = self
+            .sources
+            .iter_mut()
+            .flat_map(|(path, all)| all.iter_mut().map(move |v| (path, v)))
+            .filter(|(_, (_, source))| matches!(source, Source::Queued))
+            .collect();
+        queued.sort_by_key(|(_, (shape, _))| !shape.is_plain());
+        for (path, (shape, source)) in queued {
+            if workers < MAX_WORKERS {
+                *source = Source::Loading(spawn_decoder(path, self.sample_rate, *shape, ctx));
                 workers += 1;
             }
         }
@@ -243,19 +312,26 @@ impl Media {
 
     #[cfg(test)]
     pub fn insert(&mut self, path: &Path, audio: LoadedAudio) {
-        self.sources.insert(path.to_owned(), Source::Ready(audio));
+        self.insert_shaped(path, Shape::default(), audio);
+    }
+
+    #[cfg(test)]
+    pub fn insert_shaped(&mut self, path: &Path, shape: Shape, audio: LoadedAudio) {
+        let variants = self.sources.entry(path.to_owned()).or_default();
+        variants.retain(|(known, _)| *known != shape);
+        variants.push((shape, Source::Ready(audio)));
     }
 }
 
 /// Décode et calcule la forme d'onde sur un thread de travail.
-fn spawn_decoder(path: &Path, sample_rate: u32, ctx: &Context) -> Loading {
+fn spawn_decoder(path: &Path, sample_rate: u32, shape: Shape, ctx: &Context) -> Loading {
     let (sender, result) = channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancelled);
     let (path, ctx) = (path.to_owned(), ctx.clone());
     std::thread::spawn(move || {
         let mut waveform = WaveformBuilder::new();
-        let loaded = load_clip(&path, sample_rate, &mut |left, right| {
+        let loaded = load_shaped(&path, sample_rate, shape, &mut |left, right| {
             waveform.push(left, right);
             if stop.load(Ordering::Relaxed) {
                 ControlFlow::Break(())

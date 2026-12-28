@@ -2297,6 +2297,9 @@ impl App {
                     thawed.join(", ")
                 )));
             }
+            if self.session.is_some() {
+                self.media.prepare_shapes(self.document.project.clips());
+            }
         }
         let sample_rate = self
             .session

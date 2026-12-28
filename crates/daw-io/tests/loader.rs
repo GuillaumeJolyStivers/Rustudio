@@ -169,3 +169,37 @@ fn loading_can_be_abandoned() {
         assert_eq!(calls, 1);
     }
 }
+
+#[test]
+fn a_file_is_loaded_longer_and_higher() {
+    use daw_io::{Shape, load_shaped};
+
+    let samples: Vec<i16> = (0..44_100)
+        .flat_map(|frame| {
+            let phase = f64::from(frame) * 300.0 * std::f64::consts::TAU / 44_100.0;
+            let sample = (phase.sin() * 16_000.0) as i16;
+            [sample, -sample]
+        })
+        .collect();
+    let file = TempFile::new("etire.wav", &wav(44_100, 2, &samples));
+    for (stretch, semitones, pitch) in [(1.5, 0.0, 300.0), (1.0, 12.0, 600.0), (0.8, -5.0, 224.7)] {
+        let shape = Shape::new(stretch, semitones);
+        let clip = load_shaped(
+            &file.0,
+            48_000,
+            shape,
+            &mut |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(clip.frames(), (48_000.0 * stretch).round() as usize);
+        let (left, right) = clip.samples().unwrap();
+        let middle = &left[8_000..left.len() - 8_000];
+        let rises = middle.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+        let heard = rises.count() as f64 * 48_000.0 / middle.len() as f64;
+        assert!((heard - pitch).abs() < 4.0, "{shape:?} : {heard} Hz");
+        let peak = middle.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!((peak - 0.488).abs() < 0.04, "{shape:?} : crête de {peak}");
+        let apart = left.iter().zip(right).map(|(a, b)| (a + b).abs());
+        assert!(apart.fold(0.0, f32::max) < 1.0e-3);
+    }
+}

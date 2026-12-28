@@ -14,13 +14,14 @@ use eframe::egui::{
 
 use crate::automation::{self, Curves, Shown};
 use crate::curve::Point;
-use crate::media::{LoadedAudio, Media};
+use crate::media::Media;
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{
     CLIP_GAIN_DB, Clip, LevelEdit, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project,
     Selection,
 };
+use crate::stretch::{self, StretchEdit};
 use crate::strip::{self, Panel, TrackAction};
 use crate::tempo;
 
@@ -85,6 +86,8 @@ enum DragKind {
     Move,
     TrimStart,
     TrimEnd,
+    /// Étire tout le clip au lieu de le rogner.
+    Stretch,
     FadeIn,
     FadeOut,
 }
@@ -129,7 +132,7 @@ impl ClipDrag {
                 if clip.is_midi() && !map.is_steady() {
                     clip.remap(|time| map.seconds(map.quarters(time) + ahead));
                 } else {
-                    clip.start = original.start + shift;
+                    clip.follow(original.start + shift, map);
                 }
             }
             project.move_to_track(original.id, track.saturating_add_signed(rows));
@@ -163,6 +166,11 @@ impl ClipDrag {
                 clip.length = (end - original.start)
                     .min(available.unwrap_or(original.length))
                     .max(MIN_CLIP_SECONDS);
+            }
+            DragKind::Stretch => {
+                let end = place(original.end() + moved);
+                let length = (end - original.start).max(MIN_CLIP_SECONDS);
+                clip.scale(length / original.length);
             }
             // Un fondu s'arrête là où commence l'autre.
             DragKind::FadeIn => {
@@ -297,6 +305,7 @@ pub struct Timeline {
     /// Repère tiré, et l'écart entre la souris et lui.
     marker_drag: Option<(usize, f64)>,
     level_edit: Option<LevelEdit>,
+    stretch_edit: Option<StretchEdit>,
     /// Piste à geler ou à dégeler.
     pub freeze: Option<(usize, bool)>,
 }
@@ -329,6 +338,7 @@ impl Timeline {
             moving: None,
             marker_drag: None,
             level_edit: None,
+            stretch_edit: None,
             freeze: None,
         }
     }
@@ -574,6 +584,9 @@ impl Timeline {
         if let Some(edit) = self.level_edit.take() {
             project.edit_levels(&self.selected, edit, media);
         }
+        if let Some(edit) = self.stretch_edit.take() {
+            project.edit_stretch(&self.selected, edit);
+        }
         if let Some((id, edit)) = self.take_edit.take()
             && let Some((track, index)) = project.find(id)
         {
@@ -728,9 +741,9 @@ impl Timeline {
                 let available = if clip.is_midi() {
                     Some(f64::INFINITY)
                 } else {
-                    media
-                        .get(&clip.source)
-                        .map(|audio| audio.duration() - drag.original.offset)
+                    let original = &drag.original;
+                    let audio = media.get(&original.source);
+                    audio.map(|audio| audio.duration() * original.stretch.ratio - original.offset)
                 };
                 drag.reshape(clip, moved, place, available);
             }
@@ -1357,8 +1370,8 @@ impl Timeline {
                 painter.rect_filled(rect, 3, fill);
                 // Pas de bandeau de titre ici.
                 let body = rect.with_min_y(rect.top() - CLIP_HEADER);
-                if let Some(audio) = media.get(&shown.source) {
-                    self.paint_waveform(&painter, lane, body, audio, &shown, color);
+                if media.get(&shown.source).is_some() {
+                    self.paint_waveform(&painter, lane, body, media, &shown, color);
                 } else if shown.is_midi() {
                     self.paint_notes(&painter, lane, body, &shown, color);
                 }
@@ -1454,9 +1467,11 @@ impl Timeline {
             Sense::click_and_drag(),
         );
         if let Some(pointer) = response.hover_pos() {
-            response = response.on_hover_cursor(match self.grab_at(rect, clip, pointer) {
+            let kind = self.grab_at(rect, clip, pointer);
+            response = response.on_hover_cursor(match self.drag_kind(ui, kind, clip) {
                 DragKind::Move => CursorIcon::Grab,
                 DragKind::TrimStart | DragKind::TrimEnd => CursorIcon::ResizeHorizontal,
+                DragKind::Stretch => CursorIcon::ResizeColumn,
                 DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
         }
@@ -1470,6 +1485,7 @@ impl Timeline {
                 .show(|ui| {
                     if !clip.is_midi() {
                         self.level_edit = level_menu(ui, clip).or(self.level_edit);
+                        self.stretch_edit = stretch::menu(ui, clip).or(self.stretch_edit);
                     }
                     if !clip.takes.is_empty() {
                         let edit = take_menu(ui, clip).map(|edit| (clip.id, edit));
@@ -1490,7 +1506,7 @@ impl Timeline {
                 self.select(clip.id, extend);
             }
             self.drag = Some(ClipDrag {
-                kind: self.grab_at(rect, clip, origin),
+                kind: self.drag_kind(ui, self.grab_at(rect, clip, origin), clip),
                 original: clip.clone(),
                 group: project.selected_clips(&self.selected),
                 grabbed: self.raw_time(lane, origin.x),
@@ -1511,6 +1527,16 @@ impl Timeline {
             }
         }
         None
+    }
+
+    /// Avec Ctrl, tirer la fin d'un clip audio l'étire.
+    fn drag_kind(&self, ui: &Ui, kind: DragKind, clip: &Clip) -> DragKind {
+        let stretches = ui.input(|input| input.modifiers.command) && !clip.is_midi();
+        if kind == DragKind::TrimEnd && stretches {
+            DragKind::Stretch
+        } else {
+            kind
+        }
     }
 
     fn select(&mut self, id: u64, extend: bool) {
@@ -1550,12 +1576,15 @@ impl Timeline {
         if clip.inverted {
             label.push_str("  inversé");
         }
+        label.push_str(&clip.stretch_label());
         if !clip.takes.is_empty() {
             label.push_str(&format!("  prise {}/{}", clip.take + 1, clip.takes.len()));
         }
         let mut label_color = ui.visuals().strong_text_color();
-        let audio = media.get(&clip.source);
-        if audio.is_none() && !clip.is_midi() {
+        let known = media.get(&clip.source).is_some();
+        if media.is_stretching(clip) {
+            label.push_str(" (calcul…)");
+        } else if media.of_clip(clip).is_none() && !clip.is_midi() {
             if media.has_failed(&clip.source) {
                 label.push_str(" (illisible ou introuvable)");
                 label_color = ui.visuals().error_fg_color;
@@ -1572,8 +1601,8 @@ impl Timeline {
                 FontId::proportional(11.0),
                 label_color,
             );
-        if let Some(audio) = audio {
-            self.paint_waveform(painter, lane, rect, audio, clip, color);
+        if known {
+            self.paint_waveform(painter, lane, rect, media, clip, color);
         }
         if clip.is_midi() {
             self.paint_notes(painter, lane, rect, clip, color);
@@ -1643,16 +1672,22 @@ impl Timeline {
         painter: &Painter,
         lane: Rect,
         rect: Rect,
-        audio: &LoadedAudio,
+        media: &Media,
         clip: &Clip,
         color: Color32,
     ) {
+        // Tant que le son étiré n'est pas prêt, on dessine celui d'origine à sa place.
+        let ready = media.of_clip(clip).map(|audio| (audio, 1.0));
+        let original = || Some((media.get(&clip.source)?, 1.0 / clip.stretch.ratio));
+        let Some((audio, speed)) = ready.or_else(original) else {
+            return;
+        };
         let body = rect.with_min_y(rect.top() + CLIP_HEADER).shrink(2.0);
         let visible = body.intersect(lane);
         if !visible.is_positive() {
             return;
         }
-        let rate = f64::from(audio.sample_rate);
+        let rate = f64::from(audio.sample_rate) * speed;
         let time_at = |x: f32| self.raw_time(lane, x) - clip.start;
         let frame_at = |x: f32| ((time_at(x) + clip.offset) * rate) as usize;
         let y = |sample: f32| body.center().y - sample.clamp(-1.0, 1.0) * body.height() / 2.0;
@@ -1846,6 +1881,7 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
+    use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
     use crate::takes::Version;
     use daw_core::AudioClip;
@@ -2025,6 +2061,23 @@ mod tests {
         assert_eq!(harness.clip(2).0, 1);
         harness.gesture((2.0, y), (2.0, LANE_HEIGHT / 2.0), Modifiers::NONE);
         assert_eq!(harness.clip(2).0, 0);
+    }
+
+    #[test]
+    fn the_end_of_a_clip_stretches_it_with_ctrl() {
+        let mut harness = Harness::new();
+        let y = LANE_HEIGHT / 2.0;
+        harness.gesture((1.98, y), (2.98, y), Modifiers::COMMAND);
+        let clip = harness.clip(1).1;
+        close(clip.length, 3.0);
+        close(clip.stretch.ratio, 1.5);
+        // Sans Ctrl, on le rogne, et il ne dépasse pas son fichier étiré.
+        harness.gesture((2.98, y), (1.98, y), Modifiers::NONE);
+        close(harness.clip(1).1.length, 2.0);
+        harness.gesture((1.98, y), (5.0, y), Modifiers::NONE);
+        let clip = harness.clip(1).1;
+        close(clip.length, 3.0);
+        close(clip.stretch.ratio, 1.5);
     }
 
     #[test]

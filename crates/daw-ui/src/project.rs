@@ -14,7 +14,7 @@ use daw_core::{
     ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
     MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark, fade_curve,
 };
-use daw_io::{InputChannels, MidiControl, MidiFile, MidiNote, MidiTrack, Performance};
+use daw_io::{InputChannels, MidiControl, MidiFile, MidiNote, MidiTrack, Performance, Shape};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,7 @@ use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
+use crate::stretch::Stretch;
 use crate::takes::ClipTake;
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
@@ -46,7 +47,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
-const FILE_VERSION: u32 = 13;
+/// 14 : durée et hauteur des clips.
+const FILE_VERSION: u32 = 14;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -117,6 +119,9 @@ pub struct Clip {
     /// Signal retourné, pour remettre deux micros en phase.
     #[serde(default)]
     pub inverted: bool,
+    /// Durée et hauteur données au fichier. `offset` et `length` se comptent après.
+    #[serde(default, skip_serializing_if = "Stretch::is_default")]
+    pub stretch: Stretch,
     /// Versions du même passage, s'il y en a plusieurs. Celle de rang `take` est
     /// jouée : le contenu du clip en est une copie, seule à jour.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,9 +202,16 @@ impl Clip {
 
     /// Fichiers audio du clip, prises comprises.
     pub fn sources(&self) -> impl Iterator<Item = &Path> {
-        let takes = self.takes.iter().map(|take| &take.source);
-        let sources = std::iter::once(&self.source).chain(takes);
-        sources.map(PathBuf::as_path).filter(|_| !self.is_midi())
+        self.sounds().map(|(path, _)| path)
+    }
+
+    /// Les mêmes, avec la durée et la hauteur à leur donner.
+    pub fn sounds(&self) -> impl Iterator<Item = (&Path, Shape)> {
+        let takes = self.takes.iter().map(|take| (&take.source, take.stretch));
+        let sounds = std::iter::once((&self.source, self.stretch)).chain(takes);
+        sounds
+            .filter(|_| !self.is_midi())
+            .map(|(path, stretch)| (path.as_path(), stretch.shape()))
     }
 
     /// Vrai si une coupe laisse de quoi faire deux clips.
@@ -239,6 +251,7 @@ impl Clip {
             fade_out: 0.0,
             gain_db: 0.0,
             inverted: false,
+            stretch: Stretch::default(),
             takes: Vec::new(),
             take: 0,
         }
@@ -799,7 +812,7 @@ impl Project {
                 LevelEdit::Reset => clip.gain_db = 0.0,
                 LevelEdit::Invert => clip.inverted = !clip.inverted,
                 LevelEdit::Normalize => {
-                    let heard = media.get(&clip.source).map_or(0.0, |audio| {
+                    let heard = media.of_clip(clip).map_or(0.0, |audio| {
                         let region = clip.region(audio);
                         audio.peak(region.offset..region.offset + region.length)
                     });
@@ -1161,7 +1174,7 @@ impl Project {
             if clip.is_midi() && !same {
                 copy.remap(|time| map.seconds(clipboard.map.quarters(time) + ahead));
             } else {
-                copy.start = time + (clip.start - clipboard.start);
+                copy.follow(time + (clip.start - clipboard.start), &map);
             }
             self.tracks[target].clips.push(copy);
             pasted.insert(id);
@@ -1392,7 +1405,8 @@ impl Project {
     }
 
     /// Change les tempos. Les clips MIDI gardent leur place en mesures, donc bougent
-    /// en secondes, avec les courbes de leur piste et les repères ; l'audio reste où il est.
+    /// en secondes, avec les courbes de leur piste et les repères. L'audio reste où il
+    /// est, sauf les clips qui suivent le tempo.
     fn retime(&mut self, change: impl FnOnce(&mut Self)) {
         let old = self.tempo_map();
         change(self);
@@ -1415,8 +1429,12 @@ impl Project {
             }
         }
         let clips = self.tracks.iter_mut().flat_map(|track| &mut track.clips);
-        for clip in clips.filter(|clip| clip.is_midi()) {
-            clip.remap(moved);
+        for clip in clips {
+            if clip.is_midi() {
+                clip.remap(moved);
+            } else if clip.follows_tempo() {
+                clip.follow(moved(clip.start), &new);
+            }
         }
     }
 
@@ -1640,6 +1658,7 @@ impl Project {
                     clip.source = PathBuf::new();
                     (clip.fade_in, clip.fade_out) = (0.0, 0.0);
                     (clip.gain_db, clip.inverted) = (0.0, false);
+                    clip.stretch = Stretch::default();
                 } else {
                     clip.source = folder.join(&clip.source);
                     clip.curves.clear();
@@ -1652,6 +1671,7 @@ impl Project {
                 let earliest = if silent { -MAX_START_SECONDS } else { 0.0 };
                 clip.offset = clip.offset.max(earliest);
                 clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+                clip.stretch = clip.stretch.sanitized();
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
             }
@@ -1690,11 +1710,13 @@ impl Clip {
             if midi {
                 take.source = PathBuf::new();
                 (take.gain_db, take.inverted, take.origin) = (0.0, false, 0.0);
+                take.stretch = Stretch::default();
             } else {
                 take.source = folder.join(&take.source);
                 take.curves.clear();
             }
             take.gain_db = take.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+            take.stretch = take.stretch.sanitized();
             take.origin = take.origin.clamp(-MAX_START_SECONDS, MAX_START_SECONDS);
             sanitize_notes(&mut take.notes, &mut take.curves);
         }

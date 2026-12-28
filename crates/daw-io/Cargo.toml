@@ -14,6 +14,7 @@ assert_no_alloc.workspace = true
 cpal.workspace = true
 hound.workspace = true
 midir.workspace = true
+realfft.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 serde.workspace = true

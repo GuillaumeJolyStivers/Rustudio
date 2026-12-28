@@ -18,6 +18,7 @@ mod plugins;
 mod project;
 mod recovery;
 mod settings;
+mod stretch;
 mod strip;
 mod sync;
 mod takes;

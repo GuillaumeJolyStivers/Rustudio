@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use daw_core::{AudioClip, SampleSource};
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
-use rubato::{Fft, FixedSync, Indexing, Resampler};
+use rubato::{
+    Async, Fft, FixedAsync, FixedSync, Indexing, Resampler, SincInterpolationParameters,
+    WindowFunction,
+};
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -19,8 +22,11 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 
 use crate::source::{CacheWriter, WavSource};
+use crate::stretch::{Shape, Stretcher};
 
 const RESAMPLER_CHUNK: usize = 1024;
+/// Longueur du filtre qui change la hauteur.
+const PITCH_FILTER: usize = 128;
 const SCAN_FRAMES: usize = 65_536;
 /// Au-delà, l'audio reste sur le disque.
 const MEMORY_SECONDS: usize = 30;
@@ -82,8 +88,20 @@ pub type Observer<'a> = &'a mut dyn FnMut(&[f32], &[f32]) -> ControlFlow<()>;
 /// deux canaux, seuls les deux premiers (avant gauche et avant droit) sont
 /// conservés.
 pub fn load_clip(path: &Path, target_rate: u32, observe: Observer) -> Result<AudioClip, LoadError> {
+    load_shaped(path, target_rate, Shape::default(), observe)
+}
+
+/// Comme [`load_clip`], avec une autre durée ou une autre hauteur. Le fichier d'origine
+/// n'est jamais modifié.
+pub fn load_shaped(
+    path: &Path,
+    target_rate: u32,
+    shape: Shape,
+    observe: Observer,
+) -> Result<AudioClip, LoadError> {
     let limit = target_rate as usize * MEMORY_SECONDS;
-    if let Some(wav) = WavSource::open(path).map_err(LoadError::Open)?
+    if shape.is_plain()
+        && let Some(wav) = WavSource::open(path).map_err(LoadError::Open)?
         && wav.sample_rate == target_rate
         && wav.frames > limit
     {
@@ -92,12 +110,19 @@ pub fn load_clip(path: &Path, target_rate: u32, observe: Observer) -> Result<Aud
     let mut converter = Converter {
         target_rate,
         resampler: None,
-        sink: Sink {
-            limit,
-            memory: Vec::new(),
-            disk: None,
-            frames: 0,
-            observe,
+        shaper: Shaper {
+            shape,
+            sample_rate: target_rate,
+            tools: None,
+            ready: Vec::new(),
+            received: 0,
+            sink: Sink {
+                limit,
+                memory: Vec::new(),
+                disk: None,
+                frames: 0,
+                observe,
+            },
         },
     };
     decode(path, |channels, sample_rate| {
@@ -126,6 +151,11 @@ fn scan(wav: WavSource, observe: Observer) -> Result<AudioClip, LoadError> {
     Ok(AudioClip::from_disk(Arc::new(wav), frames, channels))
 }
 
+/// Étape du traitement : reçoit un ou deux canaux de même longueur.
+trait Stage {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError>;
+}
+
 /// Destination du décodage : la mémoire, puis le disque si le fichier est long.
 struct Sink<'a> {
     limit: usize,
@@ -135,8 +165,7 @@ struct Sink<'a> {
     observe: Observer<'a>,
 }
 
-impl Sink<'_> {
-    /// Un ou deux canaux de même longueur.
+impl Stage for Sink<'_> {
     fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
         let (Some(left), Some(right)) = (channels.first(), channels.last()) else {
             return Ok(());
@@ -163,7 +192,9 @@ impl Sink<'_> {
         }
         Ok(())
     }
+}
 
+impl Sink<'_> {
     fn finish(self) -> Result<AudioClip, LoadError> {
         let count = self.memory.len();
         if let Some(disk) = self.disk {
@@ -179,18 +210,86 @@ impl Sink<'_> {
     }
 }
 
+/// Donne au son sa durée et sa hauteur. Pour monter d'une octave, il est étiré du double
+/// puis relu deux fois plus vite.
+struct Shaper<'a> {
+    shape: Shape,
+    sample_rate: u32,
+    /// Créés avec le premier bloc : il faut le nombre de canaux.
+    tools: Option<(Stretcher, Option<StreamResampler>)>,
+    /// Son étiré, à transmettre.
+    ready: Vec<Vec<f32>>,
+    received: usize,
+    sink: Sink<'a>,
+}
+
+impl Stage for Shaper<'_> {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        if self.shape.is_plain() {
+            return self.sink.push(channels);
+        }
+        if self.tools.is_none() {
+            let (count, pitch) = (channels.len(), self.shape.pitch());
+            let ratio = self.shape.stretch() * pitch;
+            let changed = pitch != 1.0;
+            let resampler = changed.then(|| StreamResampler::pitch(pitch, count));
+            self.ready = vec![Vec::new(); count];
+            self.tools = Some((
+                Stretcher::new(ratio, self.sample_rate, count),
+                resampler.transpose()?,
+            ));
+        }
+        if let Some((stretcher, _)) = &mut self.tools {
+            stretcher.push(channels, &mut self.ready);
+        }
+        self.received += channels.first().map_or(0, |channel| channel.len());
+        self.pass_on()
+    }
+}
+
+impl<'a> Shaper<'a> {
+    /// Transmet le son étiré, à la bonne hauteur.
+    fn pass_on(&mut self) -> Result<(), LoadError> {
+        let ready: Vec<&[f32]> = self.ready.iter().map(Vec::as_slice).collect();
+        match &mut self.tools {
+            _ if ready.first().is_none_or(|ready| ready.is_empty()) => {
+                // Un long calcul sans résultat doit pouvoir être abandonné aussi.
+                if (self.sink.observe)(&[], &[]).is_break() {
+                    return Err(LoadError::Cancelled);
+                }
+            }
+            Some((_, Some(resampler))) => resampler.push(&ready, &mut self.sink)?,
+            _ => self.sink.push(&ready)?,
+        }
+        self.ready.iter_mut().for_each(Vec::clear);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Sink<'a>, LoadError> {
+        if let Some((stretcher, _)) = &mut self.tools {
+            stretcher.finish(&mut self.ready);
+            self.pass_on()?;
+        }
+        if let Some((_, Some(resampler))) = self.tools {
+            let total = (self.received as f64 * self.shape.stretch()).round() as usize;
+            resampler.finish(total, &mut self.sink)?;
+        }
+        Ok(self.sink)
+    }
+}
+
 /// Amène l'audio décodé au taux du moteur, au fur et à mesure.
 struct Converter<'a> {
     target_rate: u32,
     /// `None` : pas encore d'audio, ou déjà au bon taux.
     resampler: Option<StreamResampler>,
-    sink: Sink<'a>,
+    shaper: Shaper<'a>,
 }
 
 impl Converter<'_> {
     fn push(&mut self, channels: &[&[f32]], sample_rate: u32) -> Result<(), LoadError> {
         if sample_rate == self.target_rate {
-            return self.sink.push(channels);
+            return self.shaper.push(channels);
         }
         let resampler = match &mut self.resampler {
             Some(resampler) => resampler,
@@ -200,19 +299,20 @@ impl Converter<'_> {
                 channels.len(),
             )?),
         };
-        resampler.push(channels, &mut self.sink)
+        resampler.push(channels, &mut self.shaper)
     }
 
     fn finish(mut self) -> Result<AudioClip, LoadError> {
         if let Some(resampler) = self.resampler {
-            resampler.finish(&mut self.sink)?;
+            let total = resampler.expected();
+            resampler.finish(total, &mut self.shaper)?;
         }
-        self.sink.finish()
+        self.shaper.finish()?.finish()
     }
 }
 
 struct StreamResampler {
-    resampler: Fft<f32>,
+    resampler: Box<dyn Resampler<f32>>,
     /// Taux d'entrée et de sortie.
     rates: (u32, u32),
     /// Entrée en attente d'un bloc complet.
@@ -234,18 +334,38 @@ impl StreamResampler {
             FixedSync::Input,
         )
         .map_err(LoadError::resample)?;
-        Ok(Self {
+        Ok(Self::with(Box::new(resampler), (from, to), channels))
+    }
+
+    /// Relit le son `pitch` fois plus vite, au même taux.
+    fn pitch(pitch: f64, channels: usize) -> Result<Self, LoadError> {
+        let filter =
+            SincInterpolationParameters::new(PITCH_FILTER, WindowFunction::BlackmanHarris2);
+        let resampler = Async::<f32>::new_sinc(
+            1.0 / pitch,
+            1.0,
+            &filter,
+            RESAMPLER_CHUNK,
+            channels,
+            FixedAsync::Input,
+        )
+        .map_err(LoadError::resample)?;
+        Ok(Self::with(Box::new(resampler), (1, 1), channels))
+    }
+
+    fn with(resampler: Box<dyn Resampler<f32>>, rates: (u32, u32), channels: usize) -> Self {
+        Self {
             pending: vec![Vec::new(); channels],
             output: vec![vec![0.0; resampler.output_frames_max()]; channels],
             skip: resampler.output_delay(),
-            rates: (from, to),
+            rates,
             received: 0,
             written: 0,
             resampler,
-        })
+        }
     }
 
-    fn push(&mut self, channels: &[&[f32]], sink: &mut Sink) -> Result<(), LoadError> {
+    fn push(&mut self, channels: &[&[f32]], sink: &mut dyn Stage) -> Result<(), LoadError> {
         for (pending, channel) in self.pending.iter_mut().zip(channels) {
             pending.extend_from_slice(channel);
         }
@@ -259,8 +379,8 @@ impl StreamResampler {
         (self.received as u64 * u64::from(to)).div_ceil(u64::from(from)) as usize
     }
 
-    fn finish(mut self, sink: &mut Sink) -> Result<(), LoadError> {
-        let total = self.expected();
+    /// Termine un résultat de `total` échantillons.
+    fn finish(mut self, total: usize, sink: &mut dyn Stage) -> Result<(), LoadError> {
         while self.written < total {
             // Du silence pousse dehors la fin du filtre.
             let chunk = self.resampler.input_frames_next();
@@ -273,7 +393,7 @@ impl StreamResampler {
     }
 
     /// Convertit les blocs complets, sans écrire au-delà de `total`.
-    fn process(&mut self, sink: &mut Sink, total: usize) -> Result<(), LoadError> {
+    fn process(&mut self, sink: &mut dyn Stage, total: usize) -> Result<(), LoadError> {
         let count = self.pending.len();
         let mut used = 0;
         loop {
