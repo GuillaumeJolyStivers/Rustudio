@@ -51,17 +51,16 @@
 - l'avis de nouvelle version, une fois le dépôt GitHub public (étape 31).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.3.x.
+0.4.x.
 
 ## À venir
 
 L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
 autres systèmes. Chaque groupe donne une version publiée : les étapes 24 à 26 ont donné la
-version 0.2, les étapes 27 à 29 la version 0.3.
+version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30 et 31 la version 0.4.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.4 : partout** | | |
 | Paquets signés | Certificats Windows et Apple, à acheter d'abord | Windows et macOS ouvrent Rustudio sans avertissement |
 
 Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
