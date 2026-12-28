@@ -35,6 +35,7 @@ use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
 use crate::tempo;
 use crate::timeline::{Playback, Timeline};
+use crate::updates::Updates;
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
 const IDLE_REFRESH: Duration = Duration::from_millis(200);
@@ -222,6 +223,7 @@ pub struct App {
     settings: Settings,
     audio_panel: AudioPanel,
     about: bool,
+    updates: Updates,
     /// Écoute de l'entrée. Éteinte au lancement : sans casque, elle siffle.
     monitoring: bool,
     /// Position à retrouver après un changement de sortie, en secondes.
@@ -280,6 +282,7 @@ impl App {
             settings: Settings::load(),
             audio_panel: AudioPanel::default(),
             about: false,
+            updates: Updates::default(),
             monitoring: false,
             resume: None,
             document: Document::default(),
@@ -315,6 +318,7 @@ impl App {
         };
         app.open_session(ctx);
         app.plugins.start(ctx, &app.settings);
+        app.updates.start(ctx, &app.settings.updates);
         if let Some(folder) = recovery_folder() {
             app.orphans = recovery::find(&folder);
             match Recovery::start(&folder) {
@@ -489,6 +493,21 @@ impl App {
             }
             self.imports.extend(audio);
             self.import_midi(&midi);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_from_finder(&mut self, ctx: &Context) {
+        let files = crate::opened::take(ctx);
+        if files.is_empty() {
+            return;
+        }
+        if self.recording.is_some() {
+            self.fail("Arrêtez d'abord l'enregistrement.");
+        } else if self.orphans.is_empty() {
+            self.receive_files(ctx, files);
+        } else {
+            self.waiting.extend(files);
         }
     }
 
@@ -883,6 +902,7 @@ impl App {
 
     /// Applique les réglages audio modifiés dans leur fenêtre.
     fn show_about(&mut self, ctx: &Context) {
+        let mut changed = false;
         Window::new("À propos de Rustudio")
             .open(&mut self.about)
             .resizable(false)
@@ -893,7 +913,14 @@ impl App {
                 ui.label(
                     "Composants tiers : fichier LICENCES-TIERCES.txt, installé avec Rustudio.",
                 );
+                ui.separator();
+                changed = self.updates.show(ui, &mut self.settings.updates);
             });
+        if (self.updates.poll(&mut self.settings.updates) || changed)
+            && let Err(error) = self.settings.save()
+        {
+            self.fail(format!("Réglages non mémorisés : {error}."));
+        }
     }
 
     fn show_audio_panel(&mut self, ctx: &Context) {
@@ -1872,6 +1899,11 @@ impl App {
         if let Err(error) = result {
             self.fail(error);
         }
+        if let Some(version) = self.settings.updates.available()
+            && ui.button(format!("Version {version} disponible")).clicked()
+        {
+            self.about = true;
+        }
         chosen.or(recent)
     }
 
@@ -2449,6 +2481,9 @@ impl eframe::App for App {
                 self.receive_files(&ctx, others);
             }
         }
+
+        #[cfg(target_os = "macos")]
+        self.open_from_finder(&ctx);
 
         let status = self.poll_engine();
         self.follow_recording(status.playhead);

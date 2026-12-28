@@ -14,6 +14,8 @@ mod kit;
 mod loudness_meter;
 mod media;
 mod mixer;
+#[cfg(target_os = "macos")]
+mod opened;
 mod peak_meter;
 mod piano;
 mod plugins;
@@ -27,6 +29,7 @@ mod sync;
 mod takes;
 mod tempo;
 mod timeline;
+mod updates;
 mod waveform;
 
 use std::path::PathBuf;
@@ -48,6 +51,8 @@ fn main() -> eframe::Result {
     // `rustudio a.wav b.mp3` crée une piste par fichier ; un fichier `.rustudio`
     // est ouvert comme projet.
     let initial_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    #[cfg(target_os = "macos")]
+    opened::listen();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustudio.png"))
         .expect("l'icône est un PNG valide");
     let options = eframe::NativeOptions {

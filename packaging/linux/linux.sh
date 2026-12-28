@@ -44,7 +44,7 @@ Architecture: $architecture
 Maintainer: GuillaumeJolyStivers <GuillaumeJolyStivers@users.noreply.github.com>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: libc6 (>= $glibc), libgcc-s1, libasound2t64 | libasound2, libegl1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1
-Recommends: xdg-desktop-portal
+Recommends: xdg-desktop-portal, curl
 Section: sound
 Priority: optional
 Homepage: https://github.com/GuillaumeJolyStivers/Rustudio

@@ -38,6 +38,14 @@ jobs:
         run: node packaging/licences.mjs --verifie
       - name: Image disque
         run: sh packaging/macos/macos.sh
+      - name: Ouvrir un projet par double-clic
+        run: sh packaging/macos/essai.sh target/paquets/*.dmg target/captures
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled()"
+        with:
+          name: captures-macos
+          path: target/captures
+          retention-days: 7
       - uses: actions/upload-artifact@v7
         with:
           name: Rustudio-macos

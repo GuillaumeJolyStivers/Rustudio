@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 
 use daw_io::AudioChoice;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::export::ExportChoice;
+use crate::project::write_atomic;
+use crate::updates::UpdateChoice;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -24,6 +27,8 @@ pub struct Settings {
     pub audio: AudioChoice,
     #[serde(default)]
     pub export: ExportChoice,
+    #[serde(default)]
+    pub updates: UpdateChoice,
     /// Projets ouverts ou enregistrés, du plus récent au plus ancien.
     #[serde(default)]
     pub recent: Vec<PathBuf>,
@@ -52,8 +57,21 @@ impl Settings {
     fn read(path: &Path) -> Self {
         std::fs::read(path)
             .ok()
-            .and_then(|json| serde_json::from_slice(&json).ok())
+            .and_then(|json| Self::recover(serde_json::from_slice(&json).ok()?))
             .unwrap_or_default()
+    }
+
+    /// Une autre version de Rustudio a pu écrire ces réglages : ce qui n'est pas compris
+    /// revient au défaut, et le reste est gardé.
+    fn recover(json: Map<String, Value>) -> Option<Self> {
+        let mut kept = Map::new();
+        for (name, value) in json {
+            let alone = Map::from_iter([(name.clone(), value.clone())]);
+            if serde_json::from_value::<Self>(alone.into()).is_ok() {
+                kept.insert(name, value);
+            }
+        }
+        serde_json::from_value(kept.into()).ok()
     }
 
     fn write(&self, path: &Path) -> Result<(), String> {
@@ -61,7 +79,7 @@ impl Settings {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
         }
-        std::fs::write(path, json).map_err(|error| error.to_string())
+        write_atomic(path, &json)
     }
 
     /// À défaut de mesure avec ce tampon, celle du tampon automatique : les pilotes
@@ -124,6 +142,27 @@ mod tests {
         assert_eq!(names.len(), MAX_RECENT);
         assert_eq!(names[..2], [Some("5.rustudio"), Some("11.rustudio")]);
         assert_eq!(names.iter().filter(|name| **name == names[0]).count(), 1);
+    }
+
+    /// Mettre à jour Rustudio, ou revenir en arrière, ne perd pas les réglages.
+    #[test]
+    fn settings_of_another_version_are_kept() {
+        // Écrits par la 0.3.0, plus un réglage d'une version future et un autre changé.
+        let json = r#"{
+            "latencies": {"Micro > Casque": 0.08},
+            "plugin_folders": ["D:/Plugins"],
+            "audio": {"input": null, "output": null, "buffer": 256},
+            "export": {"span": "Galaxie"},
+            "recent": ["a.rustudio", "b.rustudio"],
+            "hologram": {"depth": 3}
+        }"#;
+        let settings = Settings::recover(serde_json::from_str(json).unwrap()).unwrap();
+        assert_eq!(settings.latency("Micro", "Casque", None), Some(0.08));
+        assert_eq!(settings.plugin_folders, [PathBuf::from("D:/Plugins")]);
+        assert_eq!(settings.audio.buffer, Some(256));
+        assert_eq!(settings.recent.len(), 2);
+        assert_eq!(settings.export, ExportChoice::default());
+        assert!(settings.updates.automatic);
     }
 
     #[test]
