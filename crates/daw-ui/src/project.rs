@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
@@ -50,8 +50,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
-/// et saturation. 16 : gamme.
-const FILE_VERSION: u32 = 16;
+/// et saturation. 16 : gamme. 17 : sorties séparées des instruments.
+const FILE_VERSION: u32 = 17;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -71,6 +71,10 @@ pub struct PluginSlot {
     /// Réglages conduits par une courbe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<PluginAutomation>,
+    /// Bus qui reçoit chaque sortie séparée d'un instrument, par rang sans compter la
+    /// principale. Les autres restent avec la piste.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outputs: BTreeMap<usize, usize>,
 }
 
 /// Note d'un clip MIDI. Instants en secondes, comme le reste du projet : changer
@@ -441,6 +445,12 @@ pub fn moved_rank(track: usize, from: usize, to: usize) -> usize {
 }
 
 impl Track {
+    /// Chemins des sorties séparées de l'instrument : rang de la sortie et bus.
+    pub fn side_outputs(&self) -> impl Iterator<Item = (usize, usize)> {
+        let slot = self.instrument_plugin.iter();
+        slot.flat_map(|slot| slot.outputs.iter().map(|(output, bus)| (*output, *bus)))
+    }
+
     /// Ce que le moteur doit jouer : la piste, ou son rendu si elle est gelée.
     /// L'instrument intégré reste, pour le clavier.
     pub fn played(&self, media: &Media) -> Cow<'_, Self> {
@@ -469,6 +479,7 @@ impl Track {
             instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
                 automation: Vec::new(),
                 state: None,
+                outputs: BTreeMap::new(),
                 ..slot.clone()
             }),
             plugins: Vec::new(),
@@ -500,8 +511,8 @@ impl Track {
     fn renders_like(&self, other: &Self) -> bool {
         fn same_slot(a: &PluginSlot, b: &PluginSlot) -> bool {
             // Le fichier d'un plugin peut changer de place.
-            (&a.key.id, a.enabled, &a.state, &a.automation)
-                == (&b.key.id, b.enabled, &b.state, &b.automation)
+            (&a.key.id, a.enabled, &a.state, &a.automation, &a.outputs)
+                == (&b.key.id, b.enabled, &b.state, &b.automation, &b.outputs)
         }
         fn effects(track: &Track) -> impl Iterator<Item = &Automation> {
             let curves = track.automation.iter();
@@ -1695,6 +1706,12 @@ impl Project {
                 track.trim_sends();
             }
             automation::remove_bus(&mut track.automation, index);
+            if let Some(slot) = &mut track.instrument_plugin {
+                slot.outputs.retain(|_, bus| *bus != index);
+                for bus in slot.outputs.values_mut().filter(|bus| **bus > index) {
+                    *bus -= 1;
+                }
+            }
         }
     }
 
@@ -1835,6 +1852,9 @@ impl Project {
                 }
             }
             track.plugins.truncate(MAX_PLUGINS);
+            if let Some(slot) = &mut track.instrument_plugin {
+                slot.outputs.retain(|_, bus| *bus < bus_count);
+            }
             track.output = track.output.filter(|bus| *bus < bus_count);
             track.sends.truncate(bus_count);
             for db in &mut track.sends {
@@ -2064,7 +2084,10 @@ pub mod tests {
             ..crate::plugins::missing(id)
         };
         saved.tracks[0].plugins = vec![slot(1), slot(2)];
-        saved.tracks[1].instrument_plugin = Some(slot(3));
+        saved.tracks[1].instrument_plugin = Some(PluginSlot {
+            outputs: BTreeMap::from([(1, 0), (4, 0)]),
+            ..slot(3)
+        });
         saved.buses[0].plugins = vec![slot(4)];
         let places: Vec<_> = saved
             .wanted_plugins()
@@ -2473,6 +2496,28 @@ pub mod tests {
         let curves = &project.tracks[midi].automation;
         assert_eq!(curves.len(), 1);
         assert_eq!(curves[0].target, Target::Send(0));
+    }
+
+    #[test]
+    fn separate_outputs_follow_their_bus() {
+        let mut project = midi_project();
+        for _ in 0..3 {
+            project.add_bus();
+        }
+        project.tracks[1].instrument_plugin = Some(PluginSlot {
+            outputs: BTreeMap::from([(0, 0), (1, 1), (2, 2), (3, 9)]),
+            ..crate::plugins::missing(1)
+        });
+        let routes = |project: &Project| project.tracks[1].side_outputs().collect::<Vec<_>>();
+        project.normalize(Path::new(""));
+        assert_eq!(routes(&project), [(0, 0), (1, 1), (2, 2)]);
+        project.remove_bus(1);
+        assert_eq!(routes(&project), [(0, 0), (2, 1)]);
+        // Une sortie déplacée ne donne plus le même rendu.
+        let mut moved = project.tracks[1].clone();
+        assert!(moved.renders_like(&project.tracks[1]));
+        moved.instrument_plugin.as_mut().unwrap().outputs.clear();
+        assert!(!moved.renders_like(&project.tracks[1]));
     }
 
     #[test]

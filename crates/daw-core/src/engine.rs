@@ -20,6 +20,7 @@ use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin, is_audible};
 use crate::sampler::Bank;
+use crate::side::SideOutputs;
 use crate::sidechain::{MASTER, Sidechains};
 use crate::space::Space;
 use crate::streaming::Streamer;
@@ -99,6 +100,12 @@ pub enum Command {
     SetInstrumentPlugin {
         track: usize,
         plugin: Option<Box<dyn Plugin>>,
+    },
+    /// Envoie des sorties de l'instrument externe dans des bus, sans les effets ni le
+    /// volume de la piste. `None` : toutes restent dans la piste.
+    SetSideOutputs {
+        track: usize,
+        outputs: Option<Box<SideOutputs>>,
     },
     /// Installe ou retire un plugin d'effet, à la place `slot` de la chaîne.
     SetPlugin {
@@ -187,10 +194,13 @@ impl Command {
         )
     }
 
+    /// Vrai s'il faut attendre que tout le son en route soit sorti.
     fn moves_plugin(&self) -> bool {
         matches!(
             self,
-            Command::SetPlugin { .. } | Command::SetInstrumentPlugin { .. }
+            Command::SetPlugin { .. }
+                | Command::SetInstrumentPlugin { .. }
+                | Command::SetSideOutputs { .. }
         )
     }
 }
@@ -204,6 +214,7 @@ enum Retired {
     Monitor(Box<MonitorSource>),
     Automation(Box<Automation>),
     Space(Box<Space>),
+    Side(Box<SideOutputs>),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -417,6 +428,7 @@ impl EngineHandle {
                 Retired::Monitor(source) => drop(source),
                 Retired::Automation(automation) => drop(automation),
                 Retired::Space(space) => drop(space),
+                Retired::Side(side) => drop(side),
             }
         }
     }
@@ -1044,6 +1056,14 @@ impl AudioProcessor {
                 self.retire(retired.map(Retired::Plugin));
                 self.update_latencies(before);
             }
+            Command::SetSideOutputs { track, outputs } => {
+                let retired = match self.tracks.get_mut(track) {
+                    Some(track) => track.replace_side_outputs(outputs),
+                    None => outputs,
+                };
+                self.retire(retired.map(Retired::Side));
+                self.update_latencies(self.stage_latencies(None));
+            }
             Command::SetPlugin {
                 strip,
                 slot,
@@ -1191,6 +1211,7 @@ impl AudioProcessor {
                 output: tracks.total(),
             };
             track.channel.set_latency(tracks.lookahead, wait, timing);
+            track.set_side_latency(tracks.total().saturating_sub(timing.entry));
         }
         for channel in &mut self.buses {
             let wait = buses.plugins.saturating_sub(channel.plugin_latency());

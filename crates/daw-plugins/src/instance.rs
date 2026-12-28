@@ -17,18 +17,25 @@ use clap_sys::ext::note_ports::{
     CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI, clap_plugin_note_ports,
 };
 use clap_sys::ext::params::*;
+use clap_sys::ext::preset_load::{
+    CLAP_EXT_PRESET_LOAD, CLAP_EXT_PRESET_LOAD_COMPAT, clap_plugin_preset_load,
+};
 use clap_sys::ext::render::{CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, clap_plugin_render};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
+use clap_sys::ext::timer_support::{CLAP_EXT_TIMER_SUPPORT, clap_plugin_timer_support};
 use clap_sys::id::clap_id;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::stream::{clap_istream, clap_ostream};
 use daw_core::{MAX_BLOCK, MAX_PLUGIN_LATENCY};
 use rtrb::{Producer, RingBuffer};
 
+use crate::events::FASTEST;
 use crate::host::{Host, Waker};
 use crate::library::{Loaded, text};
+use crate::presets::{Preset, Target};
 use crate::processor::{Layout, Processor, input_events, output_events, param_event};
 use crate::state::PluginState;
+use crate::window::PluginWindow;
 
 const PARAM_QUEUE: usize = 1024;
 /// Le temps qu'un réglage envoyé au thread audio revienne.
@@ -64,8 +71,10 @@ pub(crate) struct Instance {
     active: Option<u32>,
     queue: Option<Producer<(clap_id, f64)>>,
     edited: Option<(clap_id, f64, Instant)>,
-    #[cfg(windows)]
-    window: Option<crate::window::PluginWindow>,
+    preset_load: *const clap_plugin_preset_load,
+    /// Noms des sorties en plus de la principale.
+    extra_outputs: Vec<String>,
+    window: Option<PluginWindow>,
 }
 
 impl Instance {
@@ -92,7 +101,8 @@ impl Instance {
                 active: None,
                 queue: None,
                 edited: None,
-                #[cfg(windows)]
+                preset_load: null(),
+                extra_outputs: Vec::new(),
                 window: None,
             };
             // En cas d'échec, `Drop` détruit le plugin, comme CLAP le demande.
@@ -102,6 +112,10 @@ impl Instance {
             this.params = this.extension(CLAP_EXT_PARAMS);
             this.state = this.extension(CLAP_EXT_STATE);
             this.gui = this.extension(CLAP_EXT_GUI);
+            this.preset_load = this.extension(CLAP_EXT_PRESET_LOAD);
+            if this.preset_load.is_null() {
+                this.preset_load = this.extension(CLAP_EXT_PRESET_LOAD_COMPAT);
+            }
             Ok(this)
         }
     }
@@ -116,8 +130,8 @@ impl Instance {
         }
     }
 
-    /// Canaux de chaque port et rang du port principal.
-    fn ports(&self, is_input: bool) -> (Vec<u32>, Option<usize>) {
+    /// Canaux et nom de chaque port, et rang du port principal.
+    fn ports(&self, is_input: bool) -> (Vec<(u32, String)>, Option<usize>) {
         let extension: *const clap_plugin_audio_ports = self.extension(CLAP_EXT_AUDIO_PORTS);
         if extension.is_null() {
             return (Vec::new(), None);
@@ -136,7 +150,11 @@ impl Instance {
                 if known && info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0 {
                     main.get_or_insert(index as usize);
                 }
-                counts.push(if known { info.channel_count } else { 0 });
+                let name = text(info.name.as_ptr()).filter(|_| known);
+                counts.push((
+                    if known { info.channel_count } else { 0 },
+                    name.unwrap_or_else(|| format!("Sortie {}", index + 1)),
+                ));
             }
         }
         let main = main.or((!counts.is_empty()).then_some(0));
@@ -186,9 +204,9 @@ impl Instance {
         }
         let (inputs, main_input) = self.ports(true);
         let (outputs, main_output) = self.ports(false);
-        let has_sound = |counts: &[u32], main: Option<usize>| {
-            main.is_some_and(|main| counts[main] > 0)
-                && counts.iter().all(|count| *count <= MAX_CHANNELS)
+        let has_sound = |ports: &[(u32, String)], main: Option<usize>| {
+            main.is_some_and(|main| ports[main].0 > 0)
+                && ports.iter().all(|(count, _)| *count <= MAX_CHANNELS)
         };
         if !has_sound(&outputs, main_output) {
             return Err("aucune sortie audio".to_owned());
@@ -201,10 +219,14 @@ impl Instance {
             return Err(format!("retard trop grand ({latency} échantillons)"));
         }
         let (clap, midi) = self.dialects();
+        let counts = |ports: &[(u32, String)]| ports.iter().map(|(count, _)| *count).collect();
+        let others = outputs.iter().enumerate();
+        let others = others.filter(|(index, _)| Some(*index) != main_output);
+        self.extra_outputs = others.map(|(_, (_, name))| name.clone()).collect();
         let layout = Layout {
-            inputs,
+            inputs: counts(&inputs),
             main_input,
-            outputs,
+            outputs: counts(&outputs),
             main_output,
             // Les notes CLAP portent un identifiant, que le MIDI n'a pas ; les
             // molettes, elles, sont plus souvent comprises en MIDI.
@@ -270,8 +292,9 @@ impl Instance {
         if self.host.flush.swap(false, Ordering::AcqRel) && !self.in_use() {
             self.flush(Vec::new());
         }
-        #[cfg(windows)]
+        self.serve_events();
         if let Some(window) = &self.window {
+            window.poll();
             let size = self.host.gui_size.swap(0, Ordering::AcqRel);
             if size != 0 {
                 window.resize((size >> 32) as u32, size as u32);
@@ -280,6 +303,79 @@ impl Instance {
                 self.window = None;
             }
         }
+    }
+
+    /// Appelle le plugin pour ses minuteries échues et ses fichiers prêts.
+    fn serve_events(&self) {
+        let due = self.host.registered().due(Instant::now());
+        if !due.is_empty() {
+            let timers: *const clap_plugin_timer_support = self.extension(CLAP_EXT_TIMER_SUPPORT);
+            // SAFETY: extension fournie par le plugin, ou pointeur nul.
+            let call = unsafe { timers.as_ref() }.and_then(|timers| timers.on_timer);
+            for id in due {
+                // Une minuterie a pu en arrêter une autre.
+                if let Some(call) = call
+                    && self.host.registered().has_timer(id)
+                {
+                    // SAFETY: nous sommes sur le thread de l'interface.
+                    unsafe { call(self.plugin, id) };
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use clap_sys::ext::posix_fd_support::*;
+            let ready = self.host.registered().ready();
+            if !ready.is_empty() {
+                let files: *const clap_plugin_posix_fd_support =
+                    self.extension(CLAP_EXT_POSIX_FD_SUPPORT);
+                // SAFETY: extension fournie par le plugin, ou pointeur nul.
+                let call = unsafe { files.as_ref() }.and_then(|files| files.on_fd);
+                for (file, flags) in ready {
+                    if let Some(call) = call
+                        && self.host.registered().has_file(file)
+                    {
+                        // SAFETY: nous sommes sur le thread de l'interface.
+                        unsafe { call(self.plugin, file, flags) };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Temps avant que [`Self::pump`] ait à faire, si le plugin a besoin d'être réveillé.
+    pub fn wait(&self) -> Option<Duration> {
+        let window = (self.window.is_some() && PluginWindow::NEEDS_POLLING).then_some(FASTEST);
+        let events = self.host.registered().wait(Instant::now());
+        window.into_iter().chain(events).min()
+    }
+
+    pub fn extra_outputs(&self) -> &[String] {
+        &self.extra_outputs
+    }
+
+    pub fn has_presets(&self) -> bool {
+        !self.preset_load.is_null()
+    }
+
+    pub fn load_preset(&mut self, preset: &Preset) -> Result<(), String> {
+        if self.preset_load.is_null() {
+            return Err("ce plugin ne charge pas de préréglage".to_owned());
+        }
+        let target = Target::new(preset)?;
+        self.edited = None;
+        self.host.take_preset_error();
+        // SAFETY: extension fournie par le plugin ; les textes vivent pendant l'appel.
+        let loaded = unsafe {
+            (*self.preset_load).from_location.is_some_and(|load| {
+                load(self.plugin, target.kind, target.file(), target.load_key())
+            })
+        };
+        if loaded {
+            return Ok(());
+        }
+        let reason = self.host.take_preset_error();
+        Err(reason.unwrap_or_else(|| "préréglage refusé".to_owned()))
     }
 
     fn flush(&mut self, events: Vec<crate::processor::Event>) {
@@ -439,24 +535,17 @@ impl Instance {
     }
 
     pub fn has_window(&self) -> bool {
-        cfg!(windows) && !self.gui.is_null()
+        !self.gui.is_null()
     }
 
     pub fn is_window_open(&self) -> bool {
-        #[cfg(windows)]
-        return self.window.is_some();
-        #[cfg(not(windows))]
-        false
+        self.window.is_some()
     }
 
     pub fn close_window(&mut self) {
-        #[cfg(windows)]
-        {
-            self.window = None;
-        }
+        self.window = None;
     }
 
-    #[cfg(windows)]
     pub fn open_window(&mut self, title: &str) -> Result<(), String> {
         if let Some(window) = &self.window {
             window.focus();
@@ -464,14 +553,8 @@ impl Instance {
         }
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_size.store(0, Ordering::Relaxed);
-        let window = crate::window::PluginWindow::open(self.plugin, self.gui, title)?;
-        self.window = Some(window);
+        self.window = Some(PluginWindow::open(self.plugin, self.gui, title)?);
         Ok(())
-    }
-
-    #[cfg(not(windows))]
-    pub fn open_window(&mut self, _title: &str) -> Result<(), String> {
-        Err("fenêtre non prise en charge sur ce système".to_owned())
     }
 }
 

@@ -1,9 +1,12 @@
-//! Trois plugins CLAP minimaux : un instrument, un effet, et le même instrument qui
-//! comprend aussi le MIDI. Ils vérifient que
+//! Plugins CLAP minimaux : un instrument, un effet, le même instrument qui comprend aussi
+//! le MIDI, et un autre à trois sorties. Ils vérifient que
 //! l'hôte respecte les règles de CLAP et comptent ses fautes dans un paramètre en
 //! lecture seule.
 
-use std::cell::UnsafeCell;
+mod gui;
+mod presets;
+
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -11,14 +14,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::*;
 use clap_sys::ext::audio_ports::*;
-#[cfg(windows)]
-use clap_sys::ext::gui::*;
+use clap_sys::ext::gui::CLAP_EXT_GUI;
 use clap_sys::ext::latency::*;
 use clap_sys::ext::note_ports::*;
 use clap_sys::ext::params::*;
+use clap_sys::ext::preset_load::CLAP_EXT_PRESET_LOAD;
 use clap_sys::ext::state::*;
 use clap_sys::ext::thread_check::*;
+use clap_sys::ext::timer_support::CLAP_EXT_TIMER_SUPPORT;
 use clap_sys::factory::plugin_factory::*;
+use clap_sys::factory::preset_discovery::CLAP_PRESET_DISCOVERY_FACTORY_ID;
 use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
@@ -34,6 +39,11 @@ const LEVEL: clap_id = 1;
 const DELAY: clap_id = 2;
 /// Fautes de l'hôte, en lecture seule.
 const FAULTS: clap_id = 99;
+/// Vie de la fenêtre, en lecture seule : appels de la minuterie, largeur, et si elle est
+/// visible.
+const BEATS: clap_id = 100;
+const WIDTH: clap_id = 101;
+const DRAWN: clap_id = 102;
 
 #[repr(transparent)]
 #[allow(dead_code, reason = "lu à travers un pointeur C")]
@@ -71,16 +81,25 @@ const fn descriptor(
     }
 }
 
-/// Rang de l'effet et de l'instrument MIDI parmi les descripteurs.
+/// Sorties du dernier instrument. Une note va dans celle de sa hauteur, modulo 3.
+const OUTPUTS: usize = 3;
+
+/// Rang de certains plugins parmi les descripteurs.
 const GAIN: usize = 1;
 const MIDI: usize = 2;
+const MULTIPLE: usize = 3;
 
-static DESCRIPTORS: [clap_plugin_descriptor; 3] = [
+static DESCRIPTORS: [clap_plugin_descriptor; 4] = [
     descriptor(c"rustudio.essai.synthe", c"Synthé d'essai", &SYNTH_FEATURES),
     descriptor(c"rustudio.essai.gain", c"Gain d'essai", &GAIN_FEATURES),
     descriptor(
         c"rustudio.essai.midi",
         c"Synthé MIDI d'essai",
+        &SYNTH_FEATURES,
+    ),
+    descriptor(
+        c"rustudio.essai.sorties",
+        c"Synthé à trois sorties d'essai",
         &SYNTH_FEATURES,
     ),
 ];
@@ -111,6 +130,7 @@ struct Essai {
     instrument: bool,
     /// Accepte les messages MIDI.
     midi: bool,
+    outputs: usize,
     level: AtomicU64,
     delay: AtomicU32,
     /// Retard annoncé, fixé à l'activation.
@@ -122,8 +142,11 @@ struct Essai {
     /// Le paramètre de retard a changé pendant le traitement.
     restart: AtomicBool,
     audio: UnsafeCell<Audio>,
-    #[cfg(windows)]
-    window: std::cell::Cell<windows_sys::Win32::Foundation::HWND>,
+    /// Réservé au thread de l'interface, comme la suite.
+    view: RefCell<Option<gui::View>>,
+    size: Cell<(u32, u32)>,
+    timer: Cell<Option<clap_id>>,
+    beats: Cell<u32>,
 }
 
 impl Essai {
@@ -335,7 +358,8 @@ unsafe extern "C" fn process(
         let frames = process.frames_count as usize;
         let expected_inputs = u32::from(!this.instrument);
         this.check(
-            process.audio_inputs_count == expected_inputs && process.audio_outputs_count == 1,
+            process.audio_inputs_count == expected_inputs
+                && process.audio_outputs_count as usize == this.outputs,
         );
         this.read_params(process.in_events);
         let output = &*process.audio_outputs;
@@ -386,15 +410,24 @@ unsafe extern "C" fn process(
                 }
             }
             let bend = audio.bend;
-            let mut sample = 0.0;
+            let mut samples = [0.0; OUTPUTS];
             for voice in audio.voices.iter_mut().filter(|voice| voice.active) {
                 // Un cosinus : la note s'entend dès son premier échantillon.
-                sample += (voice.phase * std::f64::consts::TAU).cos() as f32 * voice.velocity;
+                let output = voice.key.rem_euclid(this.outputs as i16) as usize;
+                samples[output] +=
+                    (voice.phase * std::f64::consts::TAU).cos() as f32 * voice.velocity;
                 let pitch = f64::from(voice.key) + voice.tuning + bend;
                 let hz = 440.0 * ((pitch - 69.0) / 12.0).exp2();
                 voice.phase = (voice.phase + hz / rate).fract();
             }
-            [left[index], right[index]] = [sample * level; 2];
+            for (output, sample) in samples.iter().enumerate().take(this.outputs) {
+                let output = &*process.audio_outputs.add(output);
+                for channel in 0..2 {
+                    (*output.data32.add(channel))
+                        .add(index)
+                        .write(sample * level);
+                }
+            }
         }
         this.check(next == count);
         CLAP_PROCESS_CONTINUE
@@ -410,28 +443,37 @@ fn write_text<const N: usize>(target: &mut [c_char; N], text: &str) {
 
 unsafe extern "C" fn port_count(plugin: *const clap_plugin, is_input: bool) -> u32 {
     // SAFETY: appelé par l'hôte avec notre plugin.
-    let instrument = unsafe { essai(plugin) }.instrument;
-    u32::from(!(is_input && instrument))
+    let this = unsafe { essai(plugin) };
+    match (is_input, this.instrument) {
+        (true, instrument) => u32::from(!instrument),
+        (false, _) => this.outputs as u32,
+    }
 }
 
 unsafe extern "C" fn port_get(
-    _plugin: *const clap_plugin,
+    plugin: *const clap_plugin,
     index: u32,
-    _is_input: bool,
+    is_input: bool,
     info: *mut clap_audio_port_info,
 ) -> bool {
-    if index != 0 {
+    // SAFETY: appelé par l'hôte avec notre plugin.
+    if index >= unsafe { port_count(plugin, is_input) } {
         return false;
     }
     let mut port = clap_audio_port_info {
-        id: 0,
+        id: index,
         name: [0; _],
-        flags: CLAP_AUDIO_PORT_IS_MAIN,
+        flags: if index == 0 {
+            CLAP_AUDIO_PORT_IS_MAIN
+        } else {
+            0
+        },
         channel_count: 2,
         port_type: CLAP_PORT_STEREO.as_ptr(),
         in_place_pair: clap_sys::id::CLAP_INVALID_ID,
     };
-    write_text(&mut port.name, "Principal");
+    let names = ["Principal", "Caisse claire", "Cymbales"];
+    write_text(&mut port.name, names[index as usize]);
     // SAFETY: l'hôte fournit la place.
     unsafe { info.write(port) };
     true
@@ -471,7 +513,7 @@ unsafe extern "C" fn latency_get(plugin: *const clap_plugin) -> u32 {
 }
 
 unsafe extern "C" fn param_count(_plugin: *const clap_plugin) -> u32 {
-    3
+    6
 }
 
 unsafe extern "C" fn param_info(
@@ -495,6 +537,15 @@ unsafe extern "C" fn param_info(
             1.0e6,
             0.0,
         ),
+        3..=5 => {
+            let (id, name) = [
+                (BEATS, "Battements"),
+                (WIDTH, "Largeur"),
+                (DRAWN, "Visible"),
+            ][index as usize - 3];
+            let flags = CLAP_PARAM_IS_STEPPED | CLAP_PARAM_IS_READONLY;
+            (id, name, flags, 1.0e6, 0.0)
+        }
         _ => return false,
     };
     let mut param = clap_param_info {
@@ -522,6 +573,12 @@ unsafe extern "C" fn param_value(plugin: *const clap_plugin, id: clap_id, out: *
             LEVEL => this.level(),
             DELAY => f64::from(this.delay.load(Ordering::Relaxed)),
             FAULTS => f64::from(this.faults.load(Ordering::Relaxed)),
+            BEATS => f64::from(this.beats.get()),
+            WIDTH => f64::from(this.size.get().0),
+            DRAWN => {
+                let view = this.view.borrow();
+                f64::from(u8::from(view.as_ref().is_some_and(gui::View::is_drawn)))
+            }
             _ => return false,
         });
     }
@@ -617,121 +674,6 @@ unsafe extern "C" fn state_load(plugin: *const clap_plugin, stream: *const clap_
     true
 }
 
-#[cfg(windows)]
-mod gui {
-    use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    const WIDTH: u32 = 320;
-    const HEIGHT: u32 = 120;
-
-    unsafe extern "C" fn supported(
-        _plugin: *const clap_plugin,
-        api: *const c_char,
-        floating: bool,
-    ) -> bool {
-        // SAFETY: l'hôte fournit une chaîne valide.
-        !floating && unsafe { CStr::from_ptr(api) } == CLAP_WINDOW_API_WIN32
-    }
-
-    unsafe extern "C" fn create(
-        plugin: *const clap_plugin,
-        api: *const c_char,
-        floating: bool,
-    ) -> bool {
-        // SAFETY: appelé par l'hôte avec notre plugin.
-        unsafe {
-            essai(plugin).on_thread(false);
-            supported(plugin, api, floating)
-        }
-    }
-
-    unsafe extern "C" fn close(plugin: *const clap_plugin) {
-        // SAFETY: appelé par l'hôte avec notre plugin.
-        unsafe {
-            let window = essai(plugin).window.replace(null_mut());
-            if !window.is_null() {
-                DestroyWindow(window);
-            }
-        }
-    }
-
-    unsafe extern "C" fn set_scale(_plugin: *const clap_plugin, _scale: f64) -> bool {
-        false
-    }
-
-    unsafe extern "C" fn get_size(
-        _plugin: *const clap_plugin,
-        width: *mut u32,
-        height: *mut u32,
-    ) -> bool {
-        // SAFETY: l'hôte fournit la place.
-        unsafe {
-            width.write(WIDTH);
-            height.write(HEIGHT);
-        }
-        true
-    }
-
-    unsafe extern "C" fn can_resize(_plugin: *const clap_plugin) -> bool {
-        false
-    }
-
-    unsafe extern "C" fn set_parent(
-        plugin: *const clap_plugin,
-        window: *const clap_window,
-    ) -> bool {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let text: Vec<u16> = "Fenêtre du plugin d'essai\0".encode_utf16().collect();
-        // SAFETY: le parent est une fenêtre valide fournie par l'hôte.
-        unsafe {
-            let child = CreateWindowExW(
-                0,
-                class.as_ptr(),
-                text.as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                0,
-                0,
-                WIDTH as i32,
-                HEIGHT as i32,
-                (*window).specific.win32,
-                null_mut(),
-                null_mut(),
-                null(),
-            );
-            essai(plugin).window.set(child);
-            !child.is_null()
-        }
-    }
-
-    unsafe extern "C" fn show(plugin: *const clap_plugin) -> bool {
-        // SAFETY: appelé par l'hôte avec notre plugin.
-        !unsafe { essai(plugin) }.window.get().is_null()
-    }
-
-    unsafe extern "C" fn hide(_plugin: *const clap_plugin) -> bool {
-        true
-    }
-
-    pub static GUI: clap_plugin_gui = clap_plugin_gui {
-        is_api_supported: Some(supported),
-        get_preferred_api: None,
-        create: Some(create),
-        destroy: Some(close),
-        set_scale: Some(set_scale),
-        get_size: Some(get_size),
-        can_resize: Some(can_resize),
-        get_resize_hints: None,
-        adjust_size: None,
-        set_size: None,
-        set_parent: Some(set_parent),
-        set_transient: None,
-        suggest_title: None,
-        show: Some(show),
-        hide: Some(hide),
-    };
-}
-
 static AUDIO_PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports {
     count: Some(port_count),
     get: Some(port_get),
@@ -759,9 +701,20 @@ static STATE: clap_plugin_state = clap_plugin_state {
 unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
     // SAFETY: l'hôte fournit une chaîne valide et notre plugin.
     let (id, instrument) = unsafe { (CStr::from_ptr(id), essai(plugin).instrument) };
-    #[cfg(windows)]
-    if id == CLAP_EXT_GUI && !instrument {
-        return (&raw const gui::GUI).cast();
+    if !instrument {
+        if id == CLAP_EXT_GUI {
+            return (&raw const gui::GUI).cast();
+        }
+        if id == CLAP_EXT_TIMER_SUPPORT {
+            return (&raw const gui::TIMER).cast();
+        }
+        if id == CLAP_EXT_PRESET_LOAD {
+            return (&raw const presets::LOAD).cast();
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if id == clap_sys::ext::posix_fd_support::CLAP_EXT_POSIX_FD_SUPPORT {
+            return (&raw const gui::FILES).cast();
+        }
     }
     if id == CLAP_EXT_AUDIO_PORTS {
         (&raw const AUDIO_PORTS).cast()
@@ -821,6 +774,7 @@ unsafe extern "C" fn factory_create(
         host,
         instrument: index != GAIN,
         midi: index == MIDI,
+        outputs: if index == MULTIPLE { OUTPUTS } else { 1 },
         level: AtomicU64::new(1.0_f64.to_bits()),
         delay: AtomicU32::new(0),
         latency: AtomicU32::new(0),
@@ -835,8 +789,10 @@ unsafe extern "C" fn factory_create(
             delay: Vec::new(),
             position: 0,
         }),
-        #[cfg(windows)]
-        window: std::cell::Cell::new(null_mut()),
+        view: RefCell::new(None),
+        size: Cell::new((0, 0)),
+        timer: Cell::new(None),
+        beats: Cell::new(0),
     }));
     // SAFETY: `this` vient d'être alloué et n'est pas encore partagé.
     unsafe {
@@ -859,8 +815,11 @@ unsafe extern "C" fn entry_deinit() {}
 
 unsafe extern "C" fn entry_factory(id: *const c_char) -> *const c_void {
     // SAFETY: l'hôte fournit une chaîne valide.
-    if unsafe { CStr::from_ptr(id) } == CLAP_PLUGIN_FACTORY_ID {
+    let id = unsafe { CStr::from_ptr(id) };
+    if id == CLAP_PLUGIN_FACTORY_ID {
         (&raw const FACTORY).cast()
+    } else if id == CLAP_PRESET_DISCOVERY_FACTORY_ID {
+        (&raw const presets::FACTORY).cast()
     } else {
         null()
     }

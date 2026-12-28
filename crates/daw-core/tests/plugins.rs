@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::synth::Note;
 use daw_core::{
-    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Events,
-    MAX_PLUGIN_LATENCY, PlayState, Playlist, Plugin, Region, Strip, create_engine, render_offline,
+    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Events, MAX_BLOCK,
+    MAX_PLUGIN_LATENCY, PlayState, Playlist, Plugin, Region, SideOutputs, Strip, create_engine,
+    render_offline,
 };
 
 #[global_allocator]
@@ -357,6 +358,123 @@ fn closing_the_audio_frees_plugins_still_in_the_queue() {
         &mut handle,
         vec![effect(strip, 0, Fake::boxed(0, 0, &alive))],
     );
+    drop(processor);
+    drop(handle);
+    assert_eq!(alive.load(Ordering::Relaxed), 0);
+}
+
+/// Instrument à trois sorties : chaque départ de note y met une impulsion, de 0,1, 0,2
+/// puis 0,4, `latency` échantillons plus tard.
+struct Multiple {
+    due: Vec<i64>,
+    extras: [[f32; MAX_BLOCK]; 2],
+    latency: usize,
+}
+
+impl Multiple {
+    fn boxed(latency: usize) -> Option<Box<dyn Plugin>> {
+        Some(Box::new(Self {
+            due: Vec::with_capacity(16),
+            extras: [[0.0; MAX_BLOCK]; 2],
+            latency,
+        }))
+    }
+}
+
+impl Plugin for Multiple {
+    fn latency(&self) -> usize {
+        self.latency
+    }
+
+    fn process(&mut self, _state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]) {
+        let starts = events.notes.iter().filter(|note| note.velocity.is_some());
+        self.due
+            .extend(starts.map(|note| i64::from(note.time) + self.latency as i64));
+        self.extras = [[0.0; MAX_BLOCK]; 2];
+        let frames = left.len() as i64;
+        for due in self.due.iter_mut() {
+            if (0..frames).contains(due) {
+                let index = *due as usize;
+                (left[index], right[index]) = (0.1, 0.1);
+                (self.extras[0][index], self.extras[1][index]) = (0.2, 0.4);
+            }
+            *due -= frames;
+        }
+        self.due.retain(|due| *due >= 0);
+    }
+
+    fn extra_outputs(&self) -> usize {
+        2
+    }
+
+    fn extra_output(&self, index: usize) -> [&[f32]; 2] {
+        [&self.extras[index]; 2]
+    }
+}
+
+#[test]
+fn separate_outputs_reach_their_bus_in_time_and_the_others_stay_in_the_track() {
+    let alive = Arc::new(AtomicUsize::new(0));
+    // La piste 0 a en plus un effet lent, la piste 1 est la plus lente de toutes.
+    let setup = |track_gain: f32, muted: bool, routes: Vec<(usize, usize)>| {
+        vec![
+            note(1_000, 100),
+            Command::SetInstrumentPlugin {
+                track: 0,
+                plugin: Multiple::boxed(300),
+            },
+            effect(Strip::Track(0), 0, Fake::boxed(500, 0, &alive)),
+            effect(Strip::Track(1), 0, Fake::boxed(2_000, 0, &alive)),
+            impulse(2),
+            Command::SetSideOutputs {
+                track: 0,
+                outputs: Some(Box::new(SideOutputs::new(routes))),
+            },
+            Command::SetTrackGain {
+                track: 0,
+                gain: track_gain,
+            },
+            Command::SetTrackMute { track: 0, muted },
+            Command::SetBus {
+                bus: 3,
+                gain: 0.5,
+                pan: 0.0,
+                muted: false,
+            },
+        ]
+    };
+    let heard = |setup: Vec<Command>| {
+        let exported = export(setup);
+        for (frame, sample) in exported.iter().enumerate() {
+            assert!(
+                frame == 1_000 || sample.abs() < 1.0e-6,
+                "{frame} : {sample}"
+            );
+        }
+        exported[1_000] - 0.25
+    };
+    let near = |value: f32, expected: f32| assert!((value - expected).abs() < 1.0e-6, "{value}");
+    near(heard(setup(1.0, false, vec![])), 0.7);
+    near(heard(setup(1.0, false, vec![(0, 3)])), 0.5 + 0.1);
+    near(heard(setup(1.0, false, vec![(0, 3), (1, 3)])), 0.1 + 0.3);
+    // Le volume de la piste ne touche pas la sortie séparée ; le mute, si.
+    near(heard(setup(0.0, false, vec![(0, 3)])), 0.1);
+    near(heard(setup(1.0, true, vec![(0, 3)])), 0.0);
+
+    // Même chose en lecture, le chemin changé en route.
+    let (mut handle, mut processor) = create_engine(RATE);
+    send(&mut handle, setup(0.0, false, vec![]));
+    send(&mut handle, vec![Command::Play]);
+    run(&mut processor, 512);
+    let outputs = Some(Box::new(SideOutputs::new([(1, 3)])));
+    send(
+        &mut handle,
+        vec![Command::SetSideOutputs { track: 0, outputs }],
+    );
+    let played = run(&mut processor, 12_000);
+    let peaks: Vec<f32> = played.into_iter().filter(|s| s.abs() > 1.0e-6).collect();
+    assert_eq!(peaks.len(), 1);
+    near(peaks[0], 0.25 + 0.2);
     drop(processor);
     drop(handle);
     assert_eq!(alive.load(Ordering::Relaxed), 0);

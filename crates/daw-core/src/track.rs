@@ -8,6 +8,7 @@ use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
 use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
 use crate::sampler::{Bank, Sampler};
+use crate::side::{SideOutputs, distribute};
 use crate::sidechain::Links;
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
@@ -38,7 +39,7 @@ impl Mix {
         fed: false,
     };
 
-    fn add(&mut self, left: &[f32], right: &[f32], level: &mut Smoother) {
+    pub fn add(&mut self, left: &[f32], right: &[f32], level: &mut Smoother) {
         if level.is_at(0.0) {
             return;
         }
@@ -68,6 +69,9 @@ pub(crate) struct Track {
     uses_synth: bool,
     /// Remplace le synthétiseur.
     instrument: Option<Box<dyn Plugin>>,
+    side: Option<Box<SideOutputs>>,
+    /// Niveau des sorties séparées : elles ne suivent que le mute et le solo.
+    side_level: Smoother,
     sequencer: Sequencer,
     controls: ControlPlayer,
     /// L'instrument externe vient de produire un son.
@@ -100,6 +104,8 @@ impl Track {
             sampler: Sampler::new(sample_rate),
             uses_synth: true,
             instrument: None,
+            side: None,
+            side_level: level(1.0),
             sequencer: Sequencer::new(),
             controls: ControlPlayer::new(),
             sounding: false,
@@ -169,6 +175,24 @@ impl Track {
         std::mem::replace(&mut self.instrument, instrument)
     }
 
+    /// Change le chemin des sorties séparées et rend l'ancien, à ne pas détruire sur le
+    /// thread audio.
+    #[must_use]
+    pub fn replace_side_outputs(
+        &mut self,
+        side: Option<Box<SideOutputs>>,
+    ) -> Option<Box<SideOutputs>> {
+        std::mem::replace(&mut self.side, side)
+    }
+
+    /// `frames` : ce que les sorties séparées doivent attendre pour rester avec la
+    /// piste.
+    pub fn set_side_latency(&mut self, frames: usize) {
+        if let Some(side) = &mut self.side {
+            side.set_latency(frames);
+        }
+    }
+
     /// Retard cumulé de l'instrument et des plugins de la tranche.
     pub fn plugin_latency(&self) -> usize {
         self.instrument_latency() + self.channel.plugin_latency()
@@ -228,7 +252,9 @@ impl Track {
     }
 
     fn update_mute(&mut self) {
-        self.channel.set_muted(self.muted || self.silenced_by_solo);
+        let muted = self.muted || self.silenced_by_solo;
+        self.channel.set_muted(muted);
+        self.side_level.set_target(if muted { 0.0 } else { 1.0 });
     }
 
     /// Un bus inconnu équivaut au mixage général.
@@ -302,6 +328,7 @@ impl Track {
         }
         self.channel.settle();
         if self.channel.is_settled() {
+            self.side_level.snap();
             self.to_master.snap();
             self.to_buses.iter_mut().for_each(Smoother::snap);
         }
@@ -359,8 +386,17 @@ impl Track {
                 params: self.channel.instrument_params(),
             };
             instrument.process(state, events, in_left, in_right);
-            self.sounding = is_audible(in_left, in_right);
-            self.sounding
+            let apart = distribute(
+                &**instrument,
+                self.side.as_deref_mut(),
+                &mut self.side_level,
+                &mut outputs.buses,
+                in_left,
+                in_right,
+            );
+            let played = is_audible(in_left, in_right);
+            self.sounding = played || apart;
+            played
         } else if self.sampler.is_on() || self.sampler.is_active() {
             let timeline = source.map(|source| (notes, source.position, source.fades));
             self.sampler

@@ -33,6 +33,7 @@
 | 27. Étirement et hauteur | Durée de 25 à 400 % sans changer la hauteur, hauteur de ±12 demi-tons sans changer la durée, par le menu du clip ou avec Ctrl en tirant sa fin ; clips audio qui suivent le tempo, d'après celui du fichier. Une boucle amenée de 90 à 120 BPM garde ses coups à moins d'une milliseconde de la grille |
 | 28. Mixage avancé | Effets, plugins et courbes sur le mixage général ; compresseur d'une piste, d'un bus ou du mixage piloté par une autre piste, même muette ; saturation et porte de bruit ; niveau de la sortie en LUFS pendant la lecture. Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
 | 29. Écriture MIDI | Les autres clips en transparence dans l'éditeur, et le clip suivant de la piste ouvert d'un clic ; gamme du projet, accords posés d'un geste, transposition par degré, demi-ton ou octave, renversements, humanisation ; saisie pas à pas depuis un clavier MIDI, l'écran ou les lettres. Un accompagnement s'écrit sans quitter l'éditeur |
+| 30. Plugins partout | Fenêtre du plugin sous Windows, Linux (X11 ou XWayland) et macOS ; préréglages annoncés par les plugins, cherchés dans un processus à part ; sorties d'un instrument envoyées chacune dans un bus, à l'heure avec la piste ; recherche par nom et favoris. Fenêtre macOS écrite mais pas encore essayée |
 
 ## À valider avec du vrai matériel
 
@@ -40,7 +41,10 @@
 
 - une phrase jouée et enregistrée avec un vrai clavier MIDI, molettes comprises (étapes 14
   et 17) ;
-- quelques plugins CLAP du commerce, instruments et effets (étape 13) ;
+- quelques plugins CLAP du commerce, instruments et effets (étape 13), avec leurs fenêtres,
+  leurs préréglages et leurs sorties séparées (étape 30) ;
+- la fenêtre d'un plugin sur un Mac (étape 30) : `cargo test -p daw-plugins --test windows`
+  en ouvre une ;
 - une prise micro d'une heure (étape 9) ;
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
@@ -58,12 +62,7 @@ version 0.2, les étapes 27 à 29 la version 0.3.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.4 : partout** | | |
-| 30. Plugins partout | Fenêtres des plugins sous Linux et macOS, préréglages CLAP, plugins à plusieurs sorties, recherche par nom et favoris | Le même plugin s'ouvre avec sa fenêtre sur les trois systèmes |
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, avis de nouvelle version, paquets signés si les certificats sont achetés | Une mise à jour s'installe par-dessus l'ancienne sans perdre de réglage |
-
-Points délicats connus :
-
-- **30** : il faut intégrer la fenêtre X11 ou Cocoa du plugin, et tester sur un vrai Mac.
 
 Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
 
@@ -113,6 +112,13 @@ Points délicats connus :
   n'est désactivé ou détruit qu'une fois sa moitié audio rendue par le moteur.
 - Lire un fichier `.clap` exécute son code : la recherche passe toujours par
   `probe_in_child`. Un plugin chargé dans un projet tourne en revanche dans Rustudio.
+- La fenêtre d'un plugin a une version par système (`window_*.rs`), à la même interface ;
+  ce qui est propre à CLAP est dans `gui.rs`. Sous Linux, elle a sa propre connexion X11, et
+  le plugin vit des minuteries et descripteurs confiés à l'hôte (`events.rs`), servis par
+  `Rack::update` : `Rack::wait` dit quand le rappeler.
+- Une sortie séparée évite les effets et le volume de sa piste, mais suit le mute et le solo.
+  Elle attend le retard de la piste (`side.rs`). Une piste qui en a ne se gèle pas.
+- La police de l'interface n'a pas de symboles : une icône se dessine.
 - Les notes d'un clavier vont du thread du pilote au thread audio par `LiveInput`, sans
   passer par l'interface. Le verrou de `daw-io/midi.rs` n'est partagé qu'entre claviers et
   interface. Une note commencée a toujours une fin (`Keys`), même clavier débranché.

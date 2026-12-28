@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const DEFAULT_SIZE: (u32, u32) = (640, 480);
+use crate::gui::Gui;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -22,8 +22,7 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Vu par la procédure de fenêtre.
 struct Shared {
-    plugin: *const clap_plugin,
-    gui: *const clap_plugin_gui,
+    gui: Gui,
     closed: Cell<bool>,
     /// L'interface est en place et suit la taille de la fenêtre.
     follows: Cell<bool>,
@@ -42,34 +41,19 @@ impl PluginWindow {
         title: &str,
     ) -> Result<Self, String> {
         register();
-        let api = CLAP_WINDOW_API_WIN32.as_ptr();
-        // SAFETY: l'ordre des appels est celui que CLAP impose ; en cas d'échec,
-        // `Drop` détruit l'interface puis la fenêtre.
+        let gui = Gui::create(plugin, gui, CLAP_WINDOW_API_WIN32)?;
+        let mut style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
+        if gui.resizable {
+            style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+        }
+        let shared = Box::new(Shared {
+            gui,
+            closed: Cell::new(false),
+            follows: Cell::new(false),
+        });
+        // SAFETY: arguments valides ; en cas d'échec, `Drop` détruit l'interface puis la
+        // fenêtre.
         unsafe {
-            let functions = &*gui;
-            if !functions
-                .is_api_supported
-                .is_some_and(|supported| supported(plugin, api, false))
-            {
-                return Err("ce plugin n'a pas de fenêtre pour Windows".to_owned());
-            }
-            if !functions
-                .create
-                .is_some_and(|create| create(plugin, api, false))
-            {
-                return Err("le plugin n'a pas pu créer sa fenêtre".to_owned());
-            }
-            let resizable = functions.can_resize.is_some_and(|can| can(plugin));
-            let mut style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-            if resizable {
-                style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
-            }
-            let shared = Box::new(Shared {
-                plugin,
-                gui,
-                closed: Cell::new(false),
-                follows: Cell::new(false),
-            });
             let handle = CreateWindowExW(
                 0,
                 wide(CLASS).as_ptr(),
@@ -77,8 +61,8 @@ impl PluginWindow {
                 style,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
-                DEFAULT_SIZE.0 as i32,
-                DEFAULT_SIZE.1 as i32,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
                 // La fenêtre de Rustudio, où l'on vient de cliquer : celle du plugin
                 // reste au-dessus.
                 GetActiveWindow(),
@@ -95,32 +79,24 @@ impl PluginWindow {
                 GWLP_USERDATA,
                 std::ptr::from_ref::<Shared>(&window.shared) as isize,
             );
-            if let Some(set_scale) = functions.set_scale {
-                set_scale(plugin, f64::from(GetDpiForWindow(handle)) / 96.0);
-            }
-            let (mut width, mut height) = DEFAULT_SIZE;
-            if let Some(get_size) = functions.get_size {
-                get_size(plugin, &mut width, &mut height);
-            }
+            let gui = &window.shared.gui;
+            gui.set_scale(f64::from(GetDpiForWindow(handle)) / 96.0);
+            let (width, height) = gui.size();
             window.resize(width, height);
-            let parent = clap_window {
-                api,
+            gui.attach(&clap_window {
+                api: CLAP_WINDOW_API_WIN32.as_ptr(),
                 specific: clap_window_handle { win32: handle },
-            };
-            if !functions
-                .set_parent
-                .is_some_and(|set_parent| set_parent(plugin, &parent))
-            {
-                return Err("le plugin n'a pas pu s'afficher".to_owned());
-            }
-            if let Some(show) = functions.show {
-                show(plugin);
-            }
-            window.shared.follows.set(resizable);
+            })?;
+            window.shared.follows.set(gui.resizable);
             ShowWindow(handle, SW_SHOW);
             Ok(window)
         }
     }
+
+    /// Tout arrive par la procédure de fenêtre.
+    pub fn poll(&self) {}
+
+    pub const NEEDS_POLLING: bool = false;
 
     pub fn is_closed(&self) -> bool {
         self.shared.closed.get()
@@ -164,17 +140,10 @@ impl PluginWindow {
 
 impl Drop for PluginWindow {
     fn drop(&mut self) {
-        // SAFETY: l'interface a été créée par `open` et le plugin existe encore. La
-        // procédure ne doit plus toucher à `shared` après.
+        self.shared.gui.close();
+        // SAFETY: la fenêtre est à nous. La procédure ne doit plus toucher à `shared`
+        // après.
         unsafe {
-            if let Some(hide) = (*self.shared.gui).hide
-                && !self.handle.is_null()
-            {
-                hide(self.shared.plugin);
-            }
-            if let Some(destroy) = (*self.shared.gui).destroy {
-                destroy(self.shared.plugin);
-            }
             if !self.handle.is_null() {
                 SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
                 DestroyWindow(self.handle);
@@ -227,14 +196,8 @@ unsafe extern "system" fn procedure(
                     return 0;
                 }
                 WM_SIZE if shared.follows.get() && wide as u32 != SIZE_MINIMIZED => {
-                    let (mut width, mut height) =
-                        ((long & 0xffff) as u32, (long >> 16 & 0xffff) as u32);
-                    if let Some(adjust) = (*shared.gui).adjust_size {
-                        adjust(shared.plugin, &mut width, &mut height);
-                    }
-                    if let Some(set_size) = (*shared.gui).set_size {
-                        set_size(shared.plugin, width, height);
-                    }
+                    let (width, height) = ((long & 0xffff) as u32, (long >> 16 & 0xffff) as u32);
+                    shared.gui.follow(width, height);
                     return 0;
                 }
                 _ => {}

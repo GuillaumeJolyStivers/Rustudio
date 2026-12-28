@@ -5,6 +5,7 @@
 //! résultat est gardé tant que le fichier ne change pas.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,16 +13,21 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::PluginInfo;
 use crate::library::describe;
+use crate::presets::{Preset, describe_presets};
 
-/// Argument qui transforme Rustudio en examinateur d'un fichier.
-pub const PROBE_ARGUMENT: &str = "--examiner-plugin";
+/// Arguments qui transforment Rustudio en examinateur d'un fichier.
+const PRESET_ARGUMENT: &str = "--examiner-prereglages";
+const PROBE_ARGUMENT: &str = "--examiner-plugin";
 /// Repère notre ligne parmi ce qu'un plugin peut écrire.
 const MARK: &str = "RUSTUDIO-PLUGINS:";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Au-delà du temps que la recherche se donne elle-même.
+const PRESET_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEPTH: usize = 6;
 
 type Found = Result<Vec<PluginInfo>, String>;
@@ -202,8 +208,26 @@ pub fn default_folders() -> Vec<PathBuf> {
     folders
 }
 
-/// Corps du processus examinateur : écrit le résultat sur sa sortie.
-pub fn probe_main(path: &Path) {
+/// Corps du processus examinateur : écrit le résultat sur sa sortie. Renvoie faux, sans
+/// rien faire, si `arguments` ne demande pas d'examen. À appeler au tout début du
+/// programme.
+pub fn probe_main(arguments: impl IntoIterator<Item = OsString>) -> bool {
+    let mut arguments = arguments.into_iter().skip(1);
+    let (Some(argument), Some(path)) = (arguments.next(), arguments.next()) else {
+        return false;
+    };
+    let path = Path::new(&path);
+    if argument == PROBE_ARGUMENT {
+        answer(|| describe(path));
+    } else if argument == PRESET_ARGUMENT {
+        answer(|| describe_presets(path));
+    } else {
+        return false;
+    }
+    true
+}
+
+fn answer<T: Serialize>(describe: impl FnOnce() -> Result<T, String>) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Diagnostics::Debug as debug;
@@ -213,18 +237,27 @@ pub fn probe_main(path: &Path) {
             debug::SetErrorMode(debug::SEM_FAILCRITICALERRORS | debug::SEM_NOGPFAULTERRORBOX)
         };
     }
-    match serde_json::to_string(&describe(path)) {
+    match serde_json::to_string(&describe()) {
         Ok(json) => println!("\n{MARK}{json}"),
         Err(error) => eprintln!("{error}"),
     }
 }
 
-/// Examine `path` avec une seconde copie de ce programme, qui doit appeler
-/// [`probe_main`] quand elle reçoit [`PROBE_ARGUMENT`].
+/// Examine `path` avec une seconde copie de ce programme, qui doit commencer par
+/// [`probe_main`].
 pub fn probe_in_child(path: &Path) -> Found {
+    ask(PROBE_ARGUMENT, path, PROBE_TIMEOUT)
+}
+
+/// De même pour les préréglages du fichier.
+pub fn presets_in_child(path: &Path) -> Result<Vec<Preset>, String> {
+    ask(PRESET_ARGUMENT, path, PRESET_TIMEOUT)
+}
+
+fn ask<T: DeserializeOwned>(argument: &str, path: &Path, timeout: Duration) -> Result<T, String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut child = Command::new(program)
-        .arg(PROBE_ARGUMENT)
+        .arg(argument)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -245,7 +278,7 @@ pub fn probe_in_child(path: &Path) -> Found {
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
+            Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             _ => {

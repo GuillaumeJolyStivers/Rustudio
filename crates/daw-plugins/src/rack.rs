@@ -17,6 +17,7 @@ use crate::PluginKey;
 use crate::host::Waker;
 use crate::instance::{Instance, Parameter};
 use crate::library::Loaded;
+use crate::presets::Preset;
 use crate::state::PluginState;
 
 /// Un geste est fini quand plus rien ne bouge aussi longtemps.
@@ -264,6 +265,15 @@ impl Rack {
         !self.retired.is_empty() || self.slots.iter().any(|slot| slot.leaving || slot.restart)
     }
 
+    /// Temps avant le prochain [`Self::update`] dont un plugin a besoin.
+    pub fn wait(&self) -> Option<Duration> {
+        let slots = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.instance.as_ref().ok());
+        slots.filter_map(Instance::wait).min()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -364,6 +374,28 @@ impl Rack {
             instance.set_parameter(parameter, value);
             slot.changed = Some(Instant::now());
         }
+    }
+
+    /// Noms des sorties d'un instrument en plus de la principale, une fois en service.
+    pub fn extra_outputs(&self, id: u64) -> &[String] {
+        self.instance(id).map_or(&[], Instance::extra_outputs)
+    }
+
+    /// Vrai si le plugin sait charger des préréglages.
+    pub fn has_presets(&self, id: u64) -> bool {
+        self.instance(id).is_some_and(Instance::has_presets)
+    }
+
+    pub fn load_preset(&mut self, id: u64, preset: &Preset) -> Result<(), String> {
+        let slot = self.slots.iter_mut().find(|slot| slot.id == id);
+        let slot = slot.ok_or("plugin absent")?;
+        slot.instance
+            .as_mut()
+            .map_err(|error| error.clone())?
+            .load_preset(preset)?;
+        slot.loaded = None;
+        slot.changed = Some(Instant::now());
+        Ok(())
     }
 
     /// Vrai si le plugin peut ouvrir sa propre fenêtre sur ce système.

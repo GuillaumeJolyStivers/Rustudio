@@ -1,15 +1,18 @@
 //! Vrai fichier CLAP, vraie bibliothèque, vrai moteur : seul le périphérique audio
 //! manque. Le plugin d'essai compte lui-même les fautes de l'hôte.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
+use common::{key, library};
 use daw_core::synth::Note;
 use daw_core::{
     AudioClip, AudioProcessor, Automation, AutomationLane, Command, ControlPoint, Controller,
-    EngineHandle, Param, Playlist, Region, Strip, create_engine, render_offline,
+    EngineHandle, Param, Playlist, Region, SideOutputs, Strip, create_engine, render_offline,
 };
 use daw_plugins::{Catalog, Place, PluginKey, PluginState, Rack, Wanted, describe};
 
@@ -20,37 +23,13 @@ const RATE: u32 = 48_000;
 const SYNTH: &str = "rustudio.essai.synthe";
 /// Le même, qui comprend aussi le MIDI.
 const MIDI_SYNTH: &str = "rustudio.essai.midi";
+/// Le même, dont chaque note va dans la sortie de sa hauteur, modulo 3.
+const DRUMS: &str = "rustudio.essai.sorties";
 const GAIN: &str = "rustudio.essai.gain";
 const LEVEL: u32 = 1;
 const DELAY: u32 = 2;
 const FAULTS: usize = 2;
 const TRACK: Strip = Strip::Track(0);
-
-/// Compile le plugin d'essai et renvoie son chemin.
-fn library() -> &'static Path {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let built = std::process::Command::new(env!("CARGO"))
-            .args(["build", "--package", "clap-essai"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status();
-        assert!(built.unwrap().success());
-        let file = format!(
-            "{}clap_essai{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
-        target.join("debug").join(file)
-    })
-}
-
-fn key(id: &str) -> PluginKey {
-    PluginKey {
-        path: library().to_owned(),
-        id: id.to_owned(),
-    }
-}
 
 struct Studio {
     rack: Rack,
@@ -126,7 +105,13 @@ fn a_file_lists_its_plugins() {
         .iter()
         .map(|plugin| (plugin.key.id.as_str(), plugin.instrument))
         .collect();
-    assert_eq!(found, [(SYNTH, true), (GAIN, false), (MIDI_SYNTH, true)]);
+    let expected = [
+        (SYNTH, true),
+        (GAIN, false),
+        (MIDI_SYNTH, true),
+        (DRUMS, true),
+    ];
+    assert_eq!(found, expected);
     assert_eq!(plugins[1].name, "Gain d'essai");
     assert!(describe(Path::new("absent.clap")).is_err());
     let text = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -423,6 +408,74 @@ fn an_instrument_is_played_live_and_exported() {
     studio.assert_no_fault(7);
 }
 
+/// Une note par sortie, l'une après l'autre.
+#[test]
+fn each_output_of_an_instrument_goes_its_own_way() {
+    let mut studio = Studio::new();
+    let key = key(DRUMS);
+    let instrument = [wanted(7, &key, Place::Instrument(0))];
+    studio.settle(&instrument);
+    assert_eq!(studio.rack.extra_outputs(7), ["Caisse claire", "Cymbales"]);
+    let setup = || {
+        let notes = (0..3).map(|index| Note {
+            start: 4_800 * index,
+            length: 4_800,
+            pitch: 60 + index as u8,
+            velocity: 1.0,
+        });
+        let playlist = Playlist::new(Vec::<Region>::new()).with_notes(notes.collect());
+        vec![
+            Command::SetPlaylist {
+                track: 0,
+                playlist: Some(Arc::new(playlist)),
+            },
+            // La première sortie se mêle à la piste, muette ; la seconde a son bus.
+            Command::SetTrackGain {
+                track: 0,
+                gain: 0.0,
+            },
+            Command::SetBus {
+                bus: 2,
+                gain: 0.5,
+                pan: 0.0,
+                muted: false,
+            },
+            Command::SetSideOutputs {
+                track: 0,
+                outputs: Some(Box::new(SideOutputs::new([(1, 2)]))),
+            },
+        ]
+    };
+    for command in setup() {
+        studio.send(command);
+    }
+    studio.settle(&instrument);
+    studio.send(Command::Play);
+    let played = studio.run(14_400);
+    let mut commands = setup();
+    commands.extend(studio.rack.offline(&instrument, RATE).unwrap());
+    let exported = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        render_offline(RATE, commands, 1.0, |left, _| {
+            output.extend_from_slice(left);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        output
+    });
+    for output in [played, exported.join().unwrap()] {
+        let peak = |range: std::ops::Range<usize>| {
+            let samples = output[range].iter();
+            samples.fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert_eq!(peak(0..9_600), 0.0);
+        let heard = peak(9_600..14_400);
+        assert!((heard - 0.125).abs() < 0.001, "{heard}");
+    }
+    studio.settle(&instrument);
+    studio.assert_no_fault(7);
+}
+
 #[test]
 fn a_new_audio_session_takes_the_plugins_back() {
     let mut studio = Studio::new();
@@ -516,7 +569,12 @@ fn the_search_remembers_results_and_failures() {
     let names: Vec<_> = catalog.plugins().iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
         names,
-        ["Gain d'essai", "Synthé d'essai", "Synthé MIDI d'essai"]
+        [
+            "Gain d'essai",
+            "Synthé d'essai",
+            "Synthé MIDI d'essai",
+            "Synthé à trois sorties d'essai"
+        ]
     );
     assert_eq!(catalog.failures().count(), 1);
     assert_eq!(search(false).1, 0, "tout est connu");

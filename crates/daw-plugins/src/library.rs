@@ -1,8 +1,8 @@
 //! Ouverture des fichiers `.clap`.
 
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
+use std::ptr::{NonNull, null};
 use std::rc::Rc;
 
 use clap_sys::entry::clap_plugin_entry;
@@ -59,6 +59,15 @@ impl Loaded {
                 factory,
                 path,
             }))
+        }
+    }
+
+    /// Fabrique d'un autre genre que les plugins, ou un pointeur nul.
+    pub fn other_factory(&self, id: &CStr) -> *const c_void {
+        // SAFETY: la bibliothèque est initialisée ; `id` finit par un zéro.
+        unsafe {
+            let get = self.entry.as_ref().get_factory;
+            get.map_or(null(), |get| get(id.as_ptr()))
         }
     }
 
@@ -159,7 +168,7 @@ fn open_library(path: &Path) -> Result<Library, libloading::Error> {
     unsafe { Library::new(path) }
 }
 
-fn c_path(path: &Path) -> Result<CString, String> {
+pub(crate) fn c_path(path: &Path) -> Result<CString, String> {
     let text = path.to_str().ok_or("nom de fichier non pris en charge")?;
     CString::new(text).map_err(|error| error.to_string())
 }

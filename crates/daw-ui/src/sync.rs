@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use daw_core::effects::EffectSettings;
 use daw_core::{
-    Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS, Playlist, Space,
-    Strip, TempoMap,
+    Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS, Playlist,
+    SideOutputs, Space, Strip, TempoMap,
 };
 
 use crate::automation;
@@ -23,6 +23,7 @@ struct SentTrack {
     ready: Vec<bool>,
     /// L'instrument est un plugin, même absent : le synthétiseur se tait.
     external: bool,
+    outputs: Vec<(usize, usize)>,
     /// Sons du kit prêts lors de l'envoi.
     sounds: Vec<bool>,
     curves: Vec<AutomationLane>,
@@ -135,6 +136,12 @@ impl EngineSync {
                 send(instrument_command(index, track))?;
                 sent.settings.instrument = track.instrument;
                 sent.external = external;
+            }
+            // Comme les clips, un nouveau chemin interrompt brièvement la piste.
+            let outputs: Vec<_> = track.side_outputs().collect();
+            if settled && outputs != sent.outputs {
+                send(side_outputs_command(index, &outputs))?;
+                sent.outputs = outputs;
             }
             let kit = track.kit.as_ref().filter(|_| !external);
             let is_ready = |pad: &Pad| media.sound(&pad.sound).is_some();
@@ -259,6 +266,10 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
             output_command(index, track),
             automation_command(Strip::Track(index), &track_curves(track, sample_rate)),
         ]);
+        let outputs: Vec<_> = track.side_outputs().collect();
+        if !outputs.is_empty() {
+            commands.push(side_outputs_command(index, &outputs));
+        }
         commands.extend((0..project.buses.len()).map(|bus| send_command(index, track, bus)));
     }
     for (index, bus) in project.buses.iter().enumerate() {
@@ -320,6 +331,13 @@ fn instrument_command(track: usize, settings: &Track) -> Command {
             .instrument_plugin
             .is_none()
             .then(|| settings.instrument.unwrap_or_default()),
+    }
+}
+
+fn side_outputs_command(track: usize, outputs: &[(usize, usize)]) -> Command {
+    Command::SetSideOutputs {
+        track,
+        outputs: (!outputs.is_empty()).then(|| Box::new(SideOutputs::new(outputs.iter().copied()))),
     }
 }
 
@@ -422,6 +440,34 @@ mod tests {
         })
         .unwrap();
         sent
+    }
+
+    #[test]
+    fn separate_outputs_are_sent_once_outside_gestures() {
+        let media = Media::default();
+        let mut project = project(vec![vec![]]);
+        project.add_bus();
+        project.tracks[0].instrument_plugin = Some(crate::plugins::missing(1));
+        let mut sync = EngineSync::new(48_000);
+        let mut paths = |project: &Project, settled: bool| {
+            let sent = changes(&mut sync, project, &media, settled).into_iter();
+            sent.filter_map(|command| match command {
+                Command::SetSideOutputs { track: 0, outputs } => Some(format!("{outputs:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(paths(&project, true).is_empty());
+        let slot = project.tracks[0].instrument_plugin.as_mut().unwrap();
+        slot.outputs.insert(1, 0);
+        assert!(paths(&project, false).is_empty());
+        assert_eq!(paths(&project, true), ["Some([(1, 0)])"]);
+        assert!(paths(&project, true).is_empty());
+        let setup = full_setup(&project, &media, 48_000);
+        let is_path = |command: &&Command| matches!(command, Command::SetSideOutputs { .. });
+        assert_eq!(setup.iter().filter(is_path).count(), 1);
+        project.tracks[0].instrument_plugin = None;
+        assert_eq!(paths(&project, true), ["None"]);
     }
 
     #[test]

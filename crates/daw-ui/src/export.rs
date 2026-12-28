@@ -144,6 +144,7 @@ fn feeds(track: &Track, bus: usize) -> bool {
     let mut curves = track.automation.iter();
     track.output == Some(bus)
         || track.send_db(bus) > GAIN_FLOOR_DB
+        || track.side_outputs().any(|(_, output)| output == bus)
         || curves.any(|curve| curve.target == Target::Send(bus))
 }
 
@@ -664,6 +665,28 @@ mod tests {
         let files = parts(&project, &choice, &Selection::new());
         assert_eq!(files.len(), 2);
         assert_same(&sum(&files, &media, mix.len()), &mix);
+    }
+
+    #[test]
+    fn a_separate_output_gives_its_bus_a_file() {
+        let mut project = project(vec![vec![clip(1, 0.0, 1.0)]]);
+        project.add_bus();
+        project.add_bus();
+        let mut slot = crate::plugins::missing(1);
+        slot.outputs.insert(2, 1);
+        project.tracks[0].instrument_plugin = Some(slot);
+        let choice = ExportChoice {
+            division: Division::Buses,
+            ..Default::default()
+        };
+        let files = parts(&project, &choice, &Selection::new());
+        let names: Vec<_> = files.iter().map(|part| &part.name[..3]).collect();
+        assert_eq!(names, ["01 ", "B02"]);
+        // La sortie séparée se perd dans le premier, le son direct dans le second.
+        assert!(files[0].project.buses[1].muted);
+        assert!(!files[1].project.buses[1].muted);
+        assert_eq!(files[1].project.tracks[0].output, Some(0));
+        assert!(files[1].project.buses[0].muted);
     }
 
     #[test]

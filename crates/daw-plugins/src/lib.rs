@@ -6,22 +6,33 @@
 //! avant toute désactivation.
 
 mod catalog;
+mod events;
+mod gui;
 mod host;
 mod instance;
 mod library;
+mod presets;
 mod processor;
 mod rack;
 mod state;
 #[cfg(windows)]
+#[path = "window_windows.rs"]
+mod window;
+#[cfg(target_os = "macos")]
+#[path = "window_macos.rs"]
+mod window;
+#[cfg(not(any(windows, target_os = "macos")))]
+#[path = "window_x11.rs"]
 mod window;
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub use catalog::{Catalog, PROBE_ARGUMENT, Probe, default_folders, probe_in_child, probe_main};
+pub use catalog::{Catalog, Probe, default_folders, presets_in_child, probe_in_child, probe_main};
 pub use instance::Parameter;
 pub use library::describe;
+pub use presets::{Preset, PresetLibrary, PresetSearch, describe_presets};
 pub use rack::{Place, Rack, Wanted};
 pub use state::PluginState;
 

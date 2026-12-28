@@ -1,6 +1,6 @@
 //! Réglages propres à cet ordinateur, hors des projets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use daw_io::AudioChoice;
@@ -17,6 +17,9 @@ pub struct Settings {
     /// Dossiers de plugins ajoutés à ceux du système.
     #[serde(default)]
     pub plugin_folders: Vec<PathBuf>,
+    /// Identifiants des plugins favoris.
+    #[serde(default)]
+    pub favorite_plugins: BTreeSet<String>,
     #[serde(default)]
     pub audio: AudioChoice,
     #[serde(default)]

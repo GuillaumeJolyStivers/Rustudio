@@ -1494,6 +1494,12 @@ impl App {
         if source.tracks[0].clips.is_empty() {
             return Err("Cette piste est vide.".to_owned());
         }
+        if source.tracks[0].side_outputs().next().is_some() {
+            return Err(
+                "Gel refusé : des sorties de l'instrument vont dans des bus. Remettez-les avec la piste."
+                    .to_owned(),
+            );
+        }
         if let Some(path) = source.files().find(|path| self.media.has_failed(path)) {
             let name = file_name(path);
             return Err(format!("Gel refusé : {name} est illisible ou introuvable."));
@@ -2555,6 +2561,11 @@ impl eframe::App for App {
         );
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
+        if self.plugins.write_favorites(&mut self.settings)
+            && let Err(error) = self.settings.save()
+        {
+            self.fail(format!("Favoris non mémorisés : {error}."));
+        }
         self.show_audio_panel(&ctx);
         self.show_about(&ctx);
         self.show_export(&ctx);
@@ -2574,7 +2585,9 @@ impl eframe::App for App {
             // Cadencé par la synchronisation verticale.
             ctx.request_repaint();
         } else if !self.plugins.is_empty() {
-            ctx.request_repaint_after(PLUGIN_REFRESH);
+            // Une fenêtre de plugin ou ses minuteries peuvent demander mieux.
+            let wait = self.plugins.wait().unwrap_or(PLUGIN_REFRESH);
+            ctx.request_repaint_after(wait.min(PLUGIN_REFRESH));
         } else {
             ctx.request_repaint_after(IDLE_REFRESH);
         }

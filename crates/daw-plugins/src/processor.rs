@@ -189,7 +189,9 @@ pub(crate) fn output_events(host: &Host) -> clap_output_events {
     }
 }
 
-/// Tampons de tous les ports d'un côté. Seul le port principal porte du son.
+static SILENCE: [f32; MAX_BLOCK] = [0.0; MAX_BLOCK];
+
+/// Tampons de tous les ports d'un côté.
 struct Ports {
     /// Début des échantillons, `MAX_BLOCK` par canal. Alloué par un `Box<[f32]>`.
     samples: *mut [f32],
@@ -198,6 +200,8 @@ struct Ports {
     buffers: Vec<clap_audio_buffer>,
     /// Canaux du port principal, dans `samples`.
     main: Option<(usize, usize)>,
+    /// De même pour les autres ports, dans l'ordre.
+    others: Box<[(usize, usize)]>,
 }
 
 impl Ports {
@@ -212,10 +216,13 @@ impl Ports {
         let pointers = channels.as_mut_ptr();
         let mut first = 0;
         let mut found = None;
+        let mut others = Vec::new();
         let mut buffers = Vec::with_capacity(counts.len());
         for (index, count) in counts.iter().enumerate() {
             if main == Some(index) && *count > 0 {
                 found = Some((first, *count as usize));
+            } else {
+                others.push((first, *count as usize));
             }
             buffers.push(clap_audio_buffer {
                 // SAFETY: `first` ne dépasse pas la fin du tableau.
@@ -232,12 +239,34 @@ impl Ports {
             _channels: channels,
             buffers,
             main: found,
+            others: others.into(),
         }
     }
 
     fn clear(&mut self) {
         // SAFETY: allocation à nous seuls hors des appels au plugin.
         unsafe { (*self.samples).fill(0.0) };
+    }
+
+    /// Les deux côtés d'un port, le même deux fois s'il est mono.
+    fn sides(&self, (first, count): (usize, usize)) -> [&[f32]; 2] {
+        if count == 0 {
+            return [&SILENCE; 2];
+        }
+        // SAFETY: allocation à nous seuls hors des appels au plugin, et seulement lue.
+        let samples = unsafe { &*self.samples };
+        [first, first + usize::from(count > 1)]
+            .map(|channel| &samples[channel * MAX_BLOCK..][..MAX_BLOCK])
+    }
+
+    /// Un nombre invalide resterait dans la mémoire des effets suivants.
+    fn sanitize(&mut self) {
+        // SAFETY: comme pour `clear`.
+        for sample in unsafe { &mut *self.samples } {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+        }
     }
 
     fn channel(&mut self, index: usize) -> &mut [f32] {
@@ -342,18 +371,12 @@ impl Processor {
     }
 
     fn read_outputs(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.outputs.sanitize();
         let frames = left.len();
-        let Some((first, count)) = self.outputs.main else {
-            return;
-        };
-        left.copy_from_slice(&self.outputs.channel(first)[..frames]);
-        let second = if count > 1 { first + 1 } else { first };
-        right.copy_from_slice(&self.outputs.channel(second)[..frames]);
-        // Un nombre invalide resterait dans la mémoire des effets suivants.
-        for sample in left.iter_mut().chain(right) {
-            if !sample.is_finite() {
-                *sample = 0.0;
-            }
+        if let Some(main) = self.outputs.main {
+            let [out_left, out_right] = self.outputs.sides(main);
+            left.copy_from_slice(&out_left[..frames]);
+            right.copy_from_slice(&out_right[..frames]);
         }
     }
 
@@ -446,11 +469,23 @@ impl Processor {
         };
         if status != CLAP_PROCESS_ERROR {
             self.read_outputs(left, right);
+        } else {
+            // Ce qu'il a pu écrire ne vaut rien.
+            self.outputs.clear();
         }
     }
 }
 
 impl Plugin for Processor {
+    fn extra_outputs(&self) -> usize {
+        self.outputs.others.len()
+    }
+
+    fn extra_output(&self, index: usize) -> [&[f32]; 2] {
+        let port = self.outputs.others.get(index);
+        port.map_or([&SILENCE; 2], |port| self.outputs.sides(*port))
+    }
+
     fn latency(&self) -> usize {
         self.layout.latency
     }

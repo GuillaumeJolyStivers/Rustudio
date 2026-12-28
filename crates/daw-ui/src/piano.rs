@@ -831,9 +831,8 @@ impl PianoRoll {
         self.edit_control(ui, project);
         self.curve_control(ui, &mut project.tracks[track].clips[clip]);
         ui.separator();
-        let next_id = project.next_plugin_id();
+        plugins.instrument(ui, project, track);
         let track = &mut project.tracks[track];
-        plugins.instrument(ui, &mut track.instrument_plugin, &mut track.kit, next_id);
         let mut heard = None;
         match (&track.instrument_plugin, &mut track.kit) {
             (Some(_), _) => {}

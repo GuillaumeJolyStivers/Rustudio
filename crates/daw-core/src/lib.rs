@@ -29,6 +29,7 @@ mod playlist;
 mod plugin;
 mod sampler;
 mod saturation;
+mod side;
 mod sidechain;
 mod space;
 mod streaming;
@@ -59,6 +60,7 @@ pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
 pub use sampler::{Bank, Zone};
+pub use side::SideOutputs;
 pub use space::Space;
 pub use tempo::{
     DEFAULT_TEMPO, GridLine, LineKind, MAX_TEMPO, MAX_TEMPO_MARKS, MIN_TEMPO, MusicalPosition,

@@ -73,6 +73,17 @@ pub trait Plugin: Send {
     /// Traite sur place au plus [`MAX_BLOCK`] échantillons. Temps réel. La sortie ne
     /// contient que des nombres finis.
     fn process(&mut self, state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]);
+
+    /// Nombre de sorties d'un instrument en plus de la principale. Ne change pas.
+    fn extra_outputs(&self) -> usize {
+        0
+    }
+
+    /// Sortie supplémentaire `index`, telle que [`Self::process`] vient de la remplir :
+    /// [`MAX_BLOCK`] échantillons par côté, dont seul le début compte, tous finis.
+    fn extra_output(&self, _index: usize) -> [&[f32]; 2] {
+        [&[0.0; MAX_BLOCK]; 2]
+    }
 }
 
 impl fmt::Debug for dyn Plugin {

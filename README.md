@@ -44,8 +44,9 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
   courbe dessinée sur la timeline, avec le bouton A de la piste, du bus ou du
   mixage général.
-- **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du
-  plugin ne s'ouvre que sous Windows ; ailleurs, Rustudio affiche une liste de réglages.
+- **Plugins** : instruments et effets au format CLAP, retard compensé. Le plugin
+  s'ouvre avec sa fenêtre, ou une liste de réglages s'il n'en a pas. Préréglages, favoris,
+  recherche par nom, et sorties d'un instrument envoyées chacune dans un bus.
 - **Export** : tout le projet, la boucle ou les clips choisis, en WAV ou en FLAC, avec un
   niveau visé en LUFS si on le souhaite ; un seul fichier, un par piste ou un par bus. Les
   notes s'exportent aussi en `.mid`.

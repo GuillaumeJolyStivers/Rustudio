@@ -42,14 +42,7 @@ static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisable
 
 fn main() -> eframe::Result {
     // Second processus chargé d'examiner un plugin, qui peut planter.
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments
-        .next()
-        .is_some_and(|first| first == daw_plugins::PROBE_ARGUMENT)
-    {
-        if let Some(path) = arguments.next() {
-            daw_plugins::probe_main(path.as_ref());
-        }
+    if daw_plugins::probe_main(std::env::args_os()) {
         return Ok(());
     }
     // `rustudio a.wav b.mp3` crée une piste par fichier ; un fichier `.rustudio`

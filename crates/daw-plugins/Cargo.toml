@@ -28,8 +28,44 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSGraphics",
+    "NSResponder",
+    "NSView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb = { workspace = true, features = ["resource_manager"] }
+
 [dev-dependencies]
 assert_no_alloc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSApplication"] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDate",
+    "NSEnumerator",
+    "NSRunLoop",
+] }
+
+# macOS réserve les fenêtres au thread principal, que le cadre de test garde pour lui.
+[[test]]
+name = "windows"
+harness = false
 
 [lints]
 workspace = true
