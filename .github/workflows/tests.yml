@@ -1,4 +1,4 @@
-name: Tests macOS
+name: macOS
 
 # Windows et Linux se testent sur l'ordinateur de développement. macOS n'est testé
 # qu'ici, et seulement pour une version à publier (étiquette « v… ») ou à la main.
@@ -17,7 +17,7 @@ jobs:
   tests:
     runs-on: macos-latest
     # Un blocage ne doit pas épuiser le quota.
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - name: Version de Rust
@@ -28,3 +28,19 @@ jobs:
         # Même si Clippy échoue : un seul lancement montre tous les problèmes.
         if: "!cancelled()"
         run: cargo test --locked --workspace --no-fail-fast
+
+  paquet:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: Licences des dépendances
+        run: node packaging/licences.mjs --verifie
+      - name: Image disque
+        run: sh packaging/macos/macos.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Rustudio-macos
+          path: target/paquets/*.dmg
+          if-no-files-found: error
+          retention-days: 30

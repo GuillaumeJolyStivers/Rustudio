@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rustudio
+GenericName=Station de travail audio
+Comment=Enregistrer, composer et mixer de la musique
+Exec=rustudio %F
+Icon=rustudio
+Terminal=false
+Categories=AudioVideo;Audio;Sequencer;Recorder;
+MimeType=application/x-rustudio;
+StartupWMClass=rustudio

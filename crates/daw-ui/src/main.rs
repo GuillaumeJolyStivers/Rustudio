@@ -48,8 +48,13 @@ fn main() -> eframe::Result {
     // `rustudio a.wav b.mp3` crée une piste par fichier ; un fichier `.rustudio`
     // est ouvert comme projet.
     let initial_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/rustudio.png"))
+        .expect("l'icône est un PNG valide");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            // Nom du fichier `.desktop` : c'est ainsi que Linux trouve l'icône.
+            .with_app_id("rustudio")
             .with_inner_size([1100.0, 640.0])
             .with_min_inner_size([720.0, 360.0]),
         ..Default::default()

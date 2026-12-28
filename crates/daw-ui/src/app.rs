@@ -10,7 +10,7 @@ use daw_io::{
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
     self, Button, CentralPanel, Color32, Context, Event, Id, Key, Modal, Modifiers, Panel,
-    PopupCloseBehavior, Ui, ViewportCommand, vec2,
+    PopupCloseBehavior, Ui, ViewportCommand, Window, vec2,
 };
 
 use crate::audio_panel::AudioPanel;
@@ -131,6 +131,7 @@ enum Action {
     AddTrack,
     AddMidiTrack,
     AudioDevices,
+    About,
 }
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
@@ -188,6 +189,7 @@ pub struct App {
     calibration: Option<Calibration>,
     settings: Settings,
     audio_panel: AudioPanel,
+    about: bool,
     /// Écoute de l'entrée. Éteinte au lancement : sans casque, elle siffle.
     monitoring: bool,
     /// Position à retrouver après un changement de sortie, en secondes.
@@ -241,6 +243,7 @@ impl App {
             calibration: None,
             settings: Settings::load(),
             audio_panel: AudioPanel::default(),
+            about: false,
             monitoring: false,
             resume: None,
             document: Document::default(),
@@ -720,6 +723,20 @@ impl App {
     }
 
     /// Applique les réglages audio modifiés dans leur fenêtre.
+    fn show_about(&mut self, ctx: &Context) {
+        Window::new("À propos de Rustudio")
+            .open(&mut self.about)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.strong(concat!("Rustudio ", env!("CARGO_PKG_VERSION")));
+                ui.label("Logiciel libre, sans aucune garantie, sous GNU GPL 3 ou ultérieure.");
+                ui.label(concat!("Code source : ", env!("CARGO_PKG_REPOSITORY")));
+                ui.label(
+                    "Composants tiers : fichier LICENCES-TIERCES.txt, installé avec Rustudio.",
+                );
+            });
+    }
+
     fn show_audio_panel(&mut self, ctx: &Context) {
         let before = self.settings.audio.clone();
         let rate = self.session.as_ref().map(|s| s.engine.sample_rate());
@@ -1318,6 +1335,7 @@ impl App {
             }
             Action::Delete => project.remove_clips(selected),
             Action::AudioDevices => self.audio_panel.open(ctx),
+            Action::About => self.about = true,
             Action::AddTrack => project.add_track(),
             Action::AddMidiTrack => {
                 let map = project.tempo_map();
@@ -1378,6 +1396,8 @@ impl App {
             );
             ui.separator();
             item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
+            ui.separator();
+            item(ui, true, "À propos de Rustudio…", "", Action::About);
         });
         ui.menu_button("Édition", |ui| {
             item(
@@ -2085,6 +2105,7 @@ impl eframe::App for App {
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
         self.show_audio_panel(&ctx);
+        self.show_about(&ctx);
         self.confirm_dialog(&ctx);
         self.recovery_dialog(&ctx);
 
