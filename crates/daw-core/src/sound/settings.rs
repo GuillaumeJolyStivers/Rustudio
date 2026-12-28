@@ -10,6 +10,7 @@ use serde::de::Error;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::extract::{MAX_WAVES, WAVE_POINTS};
 use super::table::{TableKind, Warp};
 
 pub const SOURCES: usize = 3;
@@ -562,6 +563,9 @@ pub struct SoundSettings {
     /// Une période, pour la table dessinée.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drawn: Vec<f32>,
+    /// Ondes tirées d'un enregistrement, à la suite ; voir [`super::extract_waves`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub imported: Vec<i16>,
 }
 
 /// Points gardés d'une onde dessinée.
@@ -592,7 +596,21 @@ impl SoundSettings {
         for point in &mut self.drawn {
             *point = within(*point, -1.0, 1.0);
         }
+        let waves = (self.imported.len() / WAVE_POINTS).min(MAX_WAVES);
+        self.imported.truncate(waves * WAVE_POINTS);
         self
+    }
+
+    /// Ondes que l'utilisateur a fournies pour cette table.
+    pub(super) fn points(&self, table: TableKind) -> Vec<f32> {
+        match table {
+            TableKind::Drawn => self.drawn.clone(),
+            TableKind::Imported => {
+                let points = self.imported.iter();
+                points.map(|point| f32::from(*point) / 32_767.0).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn get(&self, param: Param) -> f32 {
@@ -664,11 +682,14 @@ mod tests {
     fn a_damaged_sound_is_repaired() {
         let text = r#"{"sources":[{"Fm":{"algorithm":99}},"Off","Off"],
             "lfos":[{"beats":-3.0},{},{},{}],
+            "imported":[POINTS],
             "values":{"level":1e9,"demain":3.0,"filter1.cutoff":1.0}}"#;
-        let sound = serde_json::from_str::<SoundSettings>(text).unwrap();
+        let text = text.replace("POINTS", &vec!["7"; 700].join(","));
+        let sound = serde_json::from_str::<SoundSettings>(&text).unwrap();
         let sound = sound.sanitized();
         assert_eq!(sound.sources[0], SourceKind::Fm { algorithm: 7 });
         assert_eq!(sound.lfos[0].beats, None);
+        assert_eq!(sound.imported.len(), 512);
         assert_eq!(sound.get(Param::Global(GlobalParam::Level)), 8.0);
         assert_eq!(sound.get(Param::Filter(0, FilterParam::Cutoff)), 20.0);
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use daw_core::sound::SOURCES;
 use daw_core::{AudioClip, Drum};
 use daw_io::{Shape, load_shaped};
 use eframe::egui::Context;
@@ -14,6 +15,7 @@ use eframe::egui::Context;
 use crate::detail::{Detail, Window};
 use crate::kit::{Kit, Sound};
 use crate::project::Clip;
+use crate::sounds::SoundSlot;
 use crate::waveform::{BASE_BIN, Extent, Waveform, WaveformBuilder};
 
 /// Décodages simultanés : au-delà, le disque sature.
@@ -187,6 +189,13 @@ impl Media {
         }
     }
 
+    /// De même pour les fichiers d'un son.
+    pub fn prepare_sound(&mut self, slot: &SoundSlot) {
+        for path in slot.files() {
+            self.prepare_file(path);
+        }
+    }
+
     /// Comme `request`, mais ne réessaie pas après un échec : à appeler souvent.
     pub fn prepare_file(&mut self, path: &Path) {
         if !self.sources.contains_key(path) {
@@ -201,6 +210,14 @@ impl Media {
             Sound::Drum(drum) => self.drums.get(drum)?,
         };
         clip.samples().is_some().then(|| Arc::clone(clip))
+    }
+
+    /// Fichiers qu'un son joue, s'ils sont prêts et assez courts.
+    pub fn clips_of(&self, slot: &SoundSlot) -> [Option<Arc<AudioClip>>; SOURCES] {
+        std::array::from_fn(|rank| {
+            let clip = &self.get(slot.played_file(rank)?)?.clip;
+            clip.samples().is_some().then(|| Arc::clone(clip))
+        })
     }
 
     /// Oublie un fichier.

@@ -141,6 +141,8 @@ pub struct PianoRoll {
     pad: usize,
     /// Choisir un son pose aussi ses effets sur la piste.
     dressed: bool,
+    /// Le créateur de sons est demandé pour cette piste.
+    pub create: Option<usize>,
     /// Clip ouvert.
     clip: Option<u64>,
     /// Ses notes n'ont pas pu devenir un motif.
@@ -227,6 +229,7 @@ impl PianoRoll {
             rows: None,
             pad: 0,
             dressed: true,
+            create: None,
         }
     }
 
@@ -940,13 +943,17 @@ impl PianoRoll {
     ) -> Option<u8> {
         let rhythm = self.shows_pattern(project);
         plugins.instrument(ui, project, track);
+        let rank = track;
         let track = &mut project.tracks[track];
         let mut heard = None;
         match (&track.instrument_plugin, &mut track.kit, &mut track.sound) {
             (Some(_), _, _) => {}
             (None, Some(kit), _) => heard = kit::editor(ui, kit, &mut self.pad, media),
             (None, None, Some(slot)) => {
-                sounds::editor(ui, slot, &mut track.effects, &mut self.dressed);
+                let (effects, curves) = (&mut track.effects, &track.automation);
+                if sounds::editor(ui, slot, effects, &mut self.dressed, curves) {
+                    self.create = Some(rank);
+                }
             }
             (None, None, None) => {
                 let settings = track.instrument.get_or_insert_with(Default::default);

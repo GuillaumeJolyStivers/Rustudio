@@ -23,6 +23,9 @@ pub struct Settings {
     /// Identifiants des plugins favoris.
     #[serde(default)]
     pub favorite_plugins: BTreeSet<String>,
+    /// Sons favoris du créateur de sons.
+    #[serde(default)]
+    pub favorite_sounds: BTreeSet<String>,
     /// Dossiers favoris du volet de fichiers.
     #[serde(default)]
     pub sound_folders: Vec<PathBuf>,
@@ -121,6 +124,11 @@ pub fn template_folder() -> Option<PathBuf> {
 /// Préréglages des effets intégrés.
 pub fn preset_folder() -> Option<PathBuf> {
     Some(folder()?.join("Effets"))
+}
+
+/// Sons de l'utilisateur.
+pub fn sound_folder() -> Option<PathBuf> {
+    Some(folder()?.join("Sons"))
 }
 
 /// Copies de secours des projets ouverts.

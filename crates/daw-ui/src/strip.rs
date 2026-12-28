@@ -423,7 +423,7 @@ pub fn format_pan(pan: f64) -> String {
 }
 
 /// Lit ce que `format_pan` écrit, ou un pourcentage signé.
-fn parse_pan(text: &str) -> Option<f64> {
+pub fn parse_pan(text: &str) -> Option<f64> {
     let text = text.trim().to_uppercase();
     let percent = if text == "C" {
         0.0

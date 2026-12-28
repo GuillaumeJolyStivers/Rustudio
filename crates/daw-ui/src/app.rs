@@ -21,6 +21,7 @@ use crate::audio_panel::AudioPanel;
 use crate::audition;
 use crate::browser::{self, Browser, Dragged};
 use crate::collect;
+use crate::creator::{Creator, Sending};
 use crate::cursor;
 use crate::document::Document;
 use crate::effect_presets::EffectPresets;
@@ -32,9 +33,10 @@ use crate::mixer::{self, EffectsView, Live};
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, LoopRange, Project, Track, fader_gain};
+use crate::project::{Clip, Clipboard, LoopRange, Note, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
-use crate::settings::{Settings, preset_folder, recovery_folder, template_folder};
+use crate::settings::{Settings, preset_folder, recovery_folder, sound_folder, template_folder};
+use crate::sound_tools::only_effects;
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
@@ -55,6 +57,8 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
 const FROZEN_FOLDER: &str = "Pistes gelées";
+/// Sons du créateur devenus des échantillons.
+const SAMPLE_FOLDER: &str = "Échantillons";
 pub const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 pub const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
@@ -88,6 +92,15 @@ struct Freezing {
     path: PathBuf,
     /// `None` : rendu fini, le fichier se charge.
     result: Option<Receiver<Result<(), String>>>,
+}
+
+/// Son du créateur en train de devenir un échantillon.
+struct Sampling {
+    path: PathBuf,
+    /// Nom de la piste qui le recevra ; `None` : une nouvelle boîte à rythme.
+    track: Option<String>,
+    key: Option<u8>,
+    result: Receiver<Result<(), String>>,
 }
 
 /// Fichiers en cours de copie dans le dossier du projet.
@@ -174,6 +187,8 @@ enum Action {
     AddTrack,
     AddMidiTrack,
     AddRhythmTrack,
+    /// Fenêtre du créateur de sons, sur la piste qui s'en sert ou une nouvelle.
+    CreateSound,
     /// Projet neuf, d'après le modèle de ce rang.
     NewFrom(usize),
     /// Piste ajoutée d'après le modèle de ce rang.
@@ -288,6 +303,8 @@ pub struct App {
     export: Option<Exporting>,
     export_open: bool,
     freezing: Option<Freezing>,
+    creator: Creator,
+    sampling: Option<Sampling>,
     collecting: Option<Collecting>,
     /// Question « enregistrer avant de… ? » affichée.
     confirm: Option<Leave>,
@@ -346,6 +363,8 @@ impl App {
             export: None,
             export_open: false,
             freezing: None,
+            creator: Creator::new(sound_folder()),
+            sampling: None,
             collecting: None,
             confirm: None,
             recovery: None,
@@ -355,6 +374,7 @@ impl App {
             title: String::new(),
             notice: None,
         };
+        app.creator.favorites = app.settings.favorite_sounds.clone();
         app.open_session(ctx);
         app.plugins.start(ctx, &app.settings);
         app.updates.start(ctx, &app.settings.updates);
@@ -557,7 +577,9 @@ impl App {
                 pointer.any_released(),
             )
         });
-        let Some(at) = at.filter(|_| self.recording.is_none()) else {
+        // Le créateur de sons prend lui-même ce qu'on lâche sur lui.
+        let taken = at.is_some_and(|at| self.creator.covers(at));
+        let Some(at) = at.filter(|_| self.recording.is_none() && !taken) else {
             return;
         };
         let project = &self.document.project;
@@ -905,6 +927,7 @@ impl App {
     fn start_collect(&mut self, ctx: &Context) -> Result<(), String> {
         if self.collecting.is_some()
             || self.freezing.is_some()
+            || self.sampling.is_some()
             || self.export.is_some()
             || self.media.pending() > 0
         {
@@ -1016,6 +1039,7 @@ impl App {
     /// l'éditeur de notes, qui passe devant pendant la saisie pas à pas.
     fn live_track(&self) -> Option<usize> {
         let edited = self.piano.track(&self.document.project);
+        let edited = self.creator.track(&self.document.project).or(edited);
         if self.piano.is_stepping() && self.recording.is_none() {
             return edited;
         }
@@ -1798,6 +1822,137 @@ impl App {
         }
     }
 
+    /// Rend une note du créateur de sons dans un fichier, sur un autre thread.
+    fn start_sampling(&mut self, ctx: &Context, sending: Sending) -> Result<(), String> {
+        let Some(sample_rate) = (self.session.as_ref()).map(|session| session.engine.sample_rate())
+        else {
+            return Err("Il faut une sortie audio pour rendre ce son.".to_owned());
+        };
+        if self.sampling.is_some() {
+            return Err("Attendez la fin de l'envoi en cours.".to_owned());
+        }
+        let clips = self.media.clips_of(&sending.slot);
+        let ready = |rank: usize| sending.slot.played_file(rank).is_none() || clips[rank].is_some();
+        if !(0..clips.len()).all(ready) {
+            return Err("Un fichier audio de ce son n'est pas prêt.".to_owned());
+        }
+        if self.document.path().is_none() && !self.save(false) {
+            return Err("Enregistrez d'abord le projet : le son va à côté.".to_owned());
+        }
+        let effects = sending.effects.as_ref().map(only_effects);
+        let note = Note {
+            start: 0.0,
+            length: sending.seconds,
+            pitch: sending.pitch,
+            velocity: 1.0,
+        };
+        let name = sending.slot.name.clone();
+        let project = &self.document.project;
+        let track = sending.track.and_then(|track| project.tracks.get(track));
+        let track = track.map(|track| track.name.clone());
+        let source = project.to_sample(sending.slot, effects.unwrap_or_default(), note);
+        let setup = full_setup(&source, &self.media, sample_rate);
+        let folder = self.document.path().and_then(Path::parent);
+        let folder = folder.unwrap_or(Path::new("")).join(SAMPLE_FOLDER);
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        let path = take_path(&folder, &name, |_| false);
+        let (sender, result) = channel();
+        let (target, ctx) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = bounce_wav(&target, sample_rate, setup);
+            // Le récepteur a disparu si l'application se ferme.
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+        self.sampling = Some(Sampling {
+            path,
+            track,
+            key: sending.key,
+            result,
+        });
+        Ok(())
+    }
+
+    /// Pose l'échantillon rendu sur sa case.
+    fn finish_sampling(&mut self, playhead: f64) {
+        let Some(sampling) = &self.sampling else {
+            return;
+        };
+        let result = match sampling.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("le rendu s'est arrêté".to_owned()),
+        };
+        let Some(sampling) = self.sampling.take() else {
+            return;
+        };
+        if let Err(error) = result {
+            self.fail(format!("Envoi impossible : {error}."));
+            return;
+        }
+        let name = file_name(&sampling.path);
+        let project = &mut self.document.project;
+        let wanted = sampling.track.as_ref();
+        let known = project
+            .tracks
+            .iter()
+            .position(|track| track.kit.is_some() && Some(&track.name) == wanted);
+        if known.is_none() && project.tracks.len() < MAX_TRACKS {
+            self.timeline.opened = project.add_rhythm_track(playhead);
+        }
+        let last = project.tracks.len().checked_sub(1);
+        let track = known.or(last).and_then(|rank| project.tracks.get_mut(rank));
+        let placed = track.and_then(|track| {
+            let files = vec![sampling.path];
+            let kit = track.kit.as_mut()?;
+            kit.add(files.clone(), sampling.key)?;
+            for pattern in &mut track.patterns {
+                pattern.adopt(kit, &files);
+            }
+            Some(track.name.clone())
+        });
+        match placed {
+            Some(track) => self.notice = Some(Notice::Info(format!("{name} : posé sur {track}."))),
+            None => self.fail(format!("{name} est rendu, mais aucune case n'est libre.")),
+        }
+    }
+
+    /// Fenêtre du créateur de sons, et ce qu'elle demande.
+    fn show_creator(&mut self, ctx: &Context, sample_rate: u32) {
+        if let Some(track) = self.piano.create.take() {
+            self.creator.open(&mut self.document.project, track);
+        }
+        let around = (self.recording.is_none(), sample_rate);
+        let project = &mut self.document.project;
+        let asked = self.creator.show(ctx, project, &mut self.media, around);
+        self.send(asked.commands);
+        let project = &self.document.project;
+        if let Some((param, strip)) = asked.curve.zip(self.creator.strip(project)) {
+            let shown = crate::automation::of_sound(project, strip, param);
+            self.notice = Some(Notice::Info(format!(
+                "La courbe « {} » est sur la timeline.",
+                shown.name
+            )));
+            self.timeline.curves.insert(strip, shown);
+        }
+        match asked.told {
+            Some(Ok(text)) => self.notice = Some(Notice::Info(text)),
+            Some(Err(error)) => self.fail(error),
+            None => {}
+        }
+        if let Some(sending) = asked.sending
+            && let Err(error) = self.start_sampling(ctx, sending)
+        {
+            self.fail(error);
+        }
+        if asked.favorites {
+            self.settings.favorite_sounds = self.creator.favorites.clone();
+            if let Err(error) = self.settings.save() {
+                self.fail(format!("Favoris non mémorisés : {error}."));
+            }
+        }
+    }
+
     /// Demande les fichiers que les clips n'ont pas demandés, et dégèle les pistes
     /// dont le rendu a disparu.
     fn prepare_media(&mut self) {
@@ -1805,6 +1960,9 @@ impl App {
         for track in &mut self.document.project.tracks {
             if let Some(kit) = &track.kit {
                 self.media.prepare(kit);
+            }
+            if let Some(slot) = &track.sound {
+                self.media.prepare_sound(slot);
             }
             if let Some(path) = &track.frozen {
                 self.media.prepare_file(path);
@@ -1987,6 +2145,24 @@ impl App {
             Action::AddRhythmTrack => {
                 self.timeline.opened = project.add_rhythm_track(playhead);
             }
+            Action::CreateSound => {
+                let edited = self.piano.track(project);
+                let plays = |track: &usize| {
+                    let track = &project.tracks[*track];
+                    track.sound.is_some() && track.instrument_plugin.is_none()
+                };
+                let track = edited
+                    .filter(plays)
+                    .or_else(|| (0..project.tracks.len()).find(plays));
+                if track.is_none() {
+                    self.run(ctx, Action::AddMidiTrack, playhead);
+                }
+                let project = &mut self.document.project;
+                let last = project.tracks.len().checked_sub(1);
+                if let Some(track) = track.or(last) {
+                    self.creator.open(project, track);
+                }
+            }
         }
     }
 
@@ -2046,6 +2222,7 @@ impl App {
         let has_selection = notes || !self.timeline.selected.is_empty();
         let can_paste = notes || !self.clipboard.is_empty();
         let has_room = project.tracks.len() < MAX_TRACKS;
+        let has_sound = project.tracks.iter().any(|track| track.sound.is_some());
         ui.menu_button("Fichier", |ui| {
             item(ui, true, "Nouveau", "Ctrl+N", Action::New);
             ui.menu_button("Nouveau depuis un modèle", |ui| {
@@ -2168,6 +2345,13 @@ impl App {
                 "Nouvelle boîte à rythme",
                 "",
                 Action::AddRhythmTrack,
+            );
+            item(
+                ui,
+                has_room || has_sound,
+                "Créateur de sons…",
+                "",
+                Action::CreateSound,
             );
             ui.add_enabled_ui(has_room, |ui| {
                 ui.menu_button("Piste depuis un modèle", |ui| {
@@ -2551,9 +2735,10 @@ impl App {
     /// Fait relever le son de la tranche dont l'égaliseur est affiché.
     fn choose_scope(&mut self) {
         let project = &self.document.project;
-        let wanted = self
+        let created = self.creator.strip(project);
+        let wanted = created.or(self
             .editing
-            .filter(|strip| project.effects(*strip).eq.enabled);
+            .filter(|strip| project.effects(*strip).eq.enabled));
         let Some(session) = &mut self.session else {
             return;
         };
@@ -2561,6 +2746,7 @@ impl App {
         if session.scoped != wanted && session.engine.send(Command::SetScope(wanted)).is_ok() {
             session.scoped = wanted;
             self.effects_view.eq.spectrum.clear();
+            self.creator.spectrum.clear();
         }
     }
 
@@ -2596,7 +2782,16 @@ impl App {
         }
         self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
         let heard = session.engine.drain_scope();
-        self.effects_view.eq.spectrum.feed(heard);
+        if self.creator.strip(&self.document.project).is_some() {
+            let heard: Vec<f32> = heard.collect();
+            // L'égaliseur ouvert sur la même piste voit le même son.
+            if self.editing == session.scoped {
+                self.effects_view.eq.spectrum.feed(heard.iter().copied());
+            }
+            self.creator.spectrum.feed(heard.into_iter());
+        } else {
+            self.effects_view.eq.spectrum.feed(heard);
+        }
         // Une piste armée montre ce que capte son entrée.
         if let Some(input) = &self.input {
             let peaks = input.take_peaks();
@@ -2820,6 +3015,7 @@ impl eframe::App for App {
         self.open_from_finder(&ctx);
 
         let status = self.poll_engine();
+        self.finish_sampling(status.playhead);
         self.follow_recording(status.playhead);
         self.resume_position(status.has_content);
         let shortcut = self.shortcuts(&ctx, status);
@@ -2969,6 +3165,7 @@ impl eframe::App for App {
                 enabled: self.recording.is_none(),
             },
         );
+        self.show_creator(&ctx, sample_rate);
         if let Some(error) = self.effects_view.presets.take_error() {
             self.fail(error);
         }

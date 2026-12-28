@@ -1127,6 +1127,7 @@ impl AudioProcessor {
                     None => player,
                 };
                 self.retire(old.map(Retired::Player));
+                self.update_end();
             }
             Command::SetSound { track, sound } => {
                 let refused = match self.tracks.get_mut(track) {
@@ -1268,6 +1269,7 @@ impl AudioProcessor {
                     Strip::Master => self.master.replace_automation(automation),
                 };
                 self.retire(old.map(Retired::Automation));
+                self.update_end();
                 self.curves_changed = true;
                 let automated = self.channels().any(Channel::is_automated);
                 self.automated = automated;

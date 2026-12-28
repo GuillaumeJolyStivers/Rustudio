@@ -197,10 +197,15 @@ impl Channel {
             Param::Gain | Param::Pan | Param::Send(_) => timing.output,
             Param::Effect(param) => effects[param.kind() as usize],
             Param::Plugin { slot, .. } => plugins.get(slot).copied().unwrap_or(timing.entry),
-            Param::Instrument { .. } => 0,
+            Param::Instrument { .. } | Param::Sound(_) => 0,
         });
         self.automation = Some(automation);
         self.apply_automation();
+    }
+
+    /// Plus grande valeur qu'une courbe donne à ce réglage.
+    pub fn highest(&self, param: Param) -> Option<f64> {
+        self.automation.as_ref()?.highest(param)
     }
 
     /// Valeurs que les courbes donnent en ce moment.
@@ -217,7 +222,10 @@ impl Channel {
                 Param::Pan => pan = Some(value as f32),
                 Param::Effect(param) => param.set(&mut effects, value as f32),
                 // L'instrument et les départs appartiennent à la piste.
-                Param::Plugin { .. } | Param::Instrument { .. } | Param::Send(_) => {}
+                Param::Plugin { .. }
+                | Param::Instrument { .. }
+                | Param::Sound(_)
+                | Param::Send(_) => {}
             }
         }
         let effects = effects.sanitized();
@@ -458,6 +466,13 @@ impl Channel {
         if !checked && !transparent {
             // Le dernier mot est revenu à un plugin.
             clean(left, right);
+        }
+        if transparent
+            && live
+            && let Some(scope) = &mut links.scope
+        {
+            // L'égaliseur, où le son est relevé, est passé d'un trait.
+            scope.record(left, right);
         }
         used |= live;
         if used {

@@ -77,7 +77,7 @@ impl Spectrum {
     }
 
     /// Avance de `seconds`. Renvoie vrai si quelque chose reste à dessiner.
-    fn update(&mut self, seconds: f32, sample_rate: u32) -> bool {
+    pub fn update(&mut self, seconds: f32, sample_rate: u32) -> bool {
         for level in &mut self.levels {
             *level = (*level - FALL_DB_PER_SECOND * seconds).max(SPECTRUM_DB[0]);
         }
@@ -121,7 +121,13 @@ impl Spectrum {
         }
     }
 
-    fn draw(&self, ui: &Ui, rect: Rect, color: Color32) {
+    /// Son relevé, du plus ancien au plus récent.
+    pub fn recent(&self) -> Vec<f32> {
+        let (new, old) = self.recent.split_at(self.next);
+        [old, new].concat()
+    }
+
+    pub fn draw(&self, ui: &Ui, rect: Rect, color: Color32) {
         let mut mesh = Mesh::default();
         let [floor, ceiling] = SPECTRUM_DB;
         for (column, level) in (0..).zip(&self.levels) {

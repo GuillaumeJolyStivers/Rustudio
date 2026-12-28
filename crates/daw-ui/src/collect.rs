@@ -114,6 +114,9 @@ mod tests {
         let mut kit = Kit::default();
         kit.add(vec![root.join("b/caisse.wav")], Some(36));
         document.project.tracks[1].kit = Some(kit);
+        let mut slot = crate::sounds::SoundSlot::default();
+        slot.files[2] = Some(root.join("b/caisse.wav"));
+        document.project.tracks[1].sound = Some(slot);
         document.commit();
 
         let copies = plan(document.project.files(), &home);
@@ -141,6 +144,8 @@ mod tests {
         let contents = opened.clips().map(|clip| std::fs::read(&clip.source));
         let contents: Vec<_> = contents.map(Result::unwrap).collect();
         assert_eq!(contents, [&b"un"[..], b"deux", b"trois", b"un"]);
+        let grains = opened.tracks[1].sound.as_ref().unwrap().files[2].clone();
+        assert_eq!(std::fs::read(grains.unwrap()).unwrap(), b"caisse");
         let others = [
             opened.tracks[0].frozen.as_deref(),
             opened.tracks[1]

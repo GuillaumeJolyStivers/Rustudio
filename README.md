@@ -43,9 +43,12 @@ mixage, effets, plugins CLAP et enregistrement.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
   enregistrés, puis dessinés sous les notes. Quantification, avec swing.
-- **Moteur de sons** : 80 sons à choisir dans une piste MIDI, repris de l'éditeur de Piano
-  Rythme avec leurs effets. Tables d'ondes, ondes classiques, FM, cordes pincées et bruit,
-  joués en accords ou à une voix avec glissé.
+- **Créateur de sons** : Édition, « Créateur de sons… ». 197 sons à choisir par famille ou
+  par nom, puis à façonner avec quelques réglages simples ou dans le détail : tables
+  d'ondes, ondes classiques, FM, cordes pincées, enregistrements et bruit, filtres,
+  enveloppes et LFO. L'onde se dessine à la souris, un mouvement se relie en le tirant sur un
+  bouton. Mélange de deux sons, « Surprise », avant/après, sons personnels à partager, et
+  envoi sur une case de la boîte à rythme.
 - **Écriture** : gammes, accords, transposition, renversements et humanisation dans l'éditeur
   de notes, avec les autres clips en transparence. « Pas à pas » entre les notes une à une,
   au clavier MIDI ou avec les lettres du clavier.
@@ -195,7 +198,7 @@ termes de la licence publique générale GNU (GPL), version 3 ou, à votre choix
 version ultérieure. Il est distribué sans aucune garantie. Le texte complet est dans
 [LICENSE](LICENSE).
 
-La banque de sons vient de [Piano Rythme](https://github.com/GuillaumeJolyStivers/Piano-app),
+80 des sons fournis viennent de [Piano Rythme](https://github.com/GuillaumeJolyStivers/Piano-app),
 du même auteur, sous licence MIT.
 
 Les dépendances gardent leurs propres licences, réunies dans

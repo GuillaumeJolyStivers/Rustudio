@@ -165,7 +165,9 @@ impl Track {
     /// thread audio.
     #[must_use]
     pub fn replace_player(&mut self, player: Option<Box<SoundPlayer>>) -> Option<Box<SoundPlayer>> {
-        std::mem::replace(&mut self.player, player)
+        let old = std::mem::replace(&mut self.player, player);
+        self.drive_sound();
+        old
     }
 
     /// Change le son du moteur de sons, dont l'ancien doit avoir été repris. Rend celui
@@ -264,7 +266,9 @@ impl Track {
 
     fn update_end(&mut self) {
         let tail = match &self.player {
-            Some(player) if player.is_on() => player.tail(),
+            Some(player) if player.is_on() => {
+                player.tail(|param| self.channel.highest(Param::Sound(param)))
+            }
             _ => self.synth.tail(),
         };
         self.end = self
@@ -331,6 +335,9 @@ impl Track {
     ) -> Option<Box<Automation>> {
         let old = self.channel.replace_automation(automation);
         self.apply_automation();
+        // Une courbe retirée rend la main à son bouton.
+        self.drive_sound();
+        self.update_end();
         old
     }
 
@@ -339,6 +346,22 @@ impl Track {
         if self.channel.is_automated() {
             self.channel.follow(clock);
             self.apply_automation();
+            self.drive_sound();
+            if let Some(player) = &mut self.player {
+                player.tick();
+            }
+        }
+    }
+
+    /// Donne au moteur de sons les valeurs de ses courbes.
+    fn drive_sound(&mut self) {
+        let values = self.channel.automated();
+        let values = values.filter_map(|(param, value)| match param {
+            Param::Sound(param) => Some((param, value as f32)),
+            _ => None,
+        });
+        if let Some(player) = &mut self.player {
+            player.drive(values);
         }
     }
 

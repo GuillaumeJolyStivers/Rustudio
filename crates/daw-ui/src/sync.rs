@@ -14,7 +14,7 @@ use crate::automation;
 use crate::kit::Pad;
 use crate::media::Media;
 use crate::project::{Bus, Clip, MasterStrip, Project, Track, fader_gain};
-use daw_core::sound::{Sound, SoundPlayer};
+use daw_core::sound::{SOURCES, Sound, SoundPlayer};
 
 /// Dernier état connu du moteur pour une piste.
 #[derive(Default)]
@@ -27,6 +27,8 @@ struct SentTrack {
     outputs: Vec<(usize, usize)>,
     /// Sons du kit prêts lors de l'envoi.
     sounds: Vec<bool>,
+    /// Fichiers du moteur de sons prêts lors de l'envoi.
+    files: [bool; SOURCES],
     curves: Vec<AutomationLane>,
     /// La mémoire de l'écho et de la réverbération est en place.
     space: bool,
@@ -160,8 +162,12 @@ impl EngineSync {
                 send(sound_player_command(index, self.sample_rate))?;
                 sent.player = true;
             }
-            if sound != sent.settings.sound.as_ref() {
-                send(sound_command(index, track))?;
+            let files = sound.map_or([false; SOURCES], |slot| {
+                media.clips_of(slot).map(|clip| clip.is_some())
+            });
+            if sound != sent.settings.sound.as_ref() || files != sent.files {
+                send(sound_command(index, track, media))?;
+                sent.files = files;
                 sent.settings.sound = sound.cloned();
             }
             if track.gain_db != sent.settings.gain_db {
@@ -295,7 +301,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         if track.sound.is_some() {
             commands.extend([
                 sound_player_command(index, sample_rate),
-                sound_command(index, track),
+                sound_command(index, track, media),
             ]);
         }
         let outputs: Vec<_> = track.side_outputs().collect();
@@ -391,12 +397,15 @@ fn sound_player_command(track: usize, sample_rate: u32) -> Command {
 }
 
 /// Un plugin fait taire le moteur de sons aussi.
-fn sound_command(track: usize, settings: &Track) -> Command {
+fn sound_command(track: usize, settings: &Track, media: &Media) -> Command {
     let slot = settings.sound.as_ref();
     let slot = slot.filter(|_| settings.instrument_plugin.is_none());
     Command::SetSound {
         track,
-        sound: slot.map(|slot| Arc::new(Sound::new(slot.settings.clone(), Default::default()))),
+        sound: slot.map(|slot| {
+            let clips = media.clips_of(slot);
+            Arc::new(Sound::new(slot.settings.clone(), clips))
+        }),
     }
 }
 
@@ -887,6 +896,20 @@ mod tests {
             changes(&mut sync, &project, &media, true)[..],
             [Command::SetSound { sound: None, .. }]
         ));
+        // Un fichier audio arrive après le son qui s'en sert.
+        let mut slot = crate::sounds::SoundSlot::default();
+        slot.settings.sources[1] = crate::sound_params::Family::Sample.kind();
+        slot.files[1] = Some("a.wav".into());
+        project.tracks[0].sound = Some(slot);
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
+        let mut loaded = Media::default();
+        let clip = daw_core::AudioClip::mono(vec![0.5; 100]);
+        let audio = crate::media::LoadedAudio::in_memory(clip, 48_000);
+        loaded.insert(std::path::Path::new("a.wav"), audio);
+        assert_eq!(changes(&mut sync, &project, &loaded, true).len(), 1);
+        assert!(changes(&mut sync, &project, &loaded, true).is_empty());
+        project.tracks[0].sound = None;
+        changes(&mut sync, &project, &media, true);
         // La mémoire des voix reste, pour le prochain son.
         project.tracks[0].sound = Some(Default::default());
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);

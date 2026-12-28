@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::automation::TICK_FRAMES;
 use crate::control::{ControlEvent, Controller};
 use crate::dsp::Smoother;
 use crate::engine::INTERNAL_BLOCK;
@@ -52,7 +53,12 @@ pub struct SoundPlayer {
     duck: f32,
     courses: [f32; Param::COUNT],
     base: [f32; Param::COUNT],
+    /// Course que l'automation impose ; `NAN` : aucune.
+    driven: [f32; Param::COUNT],
     moving: bool,
+    /// Échantillons pendant lesquels les réglages ne bougent pas : avec des courbes, ils ne
+    /// changent qu'à des instants fixes, quelle que soit la taille des blocs.
+    held: usize,
     voices: Vec<Voice>,
     /// Une corde par source et par voix.
     cords: Vec<f32>,
@@ -96,7 +102,9 @@ impl SoundPlayer {
             duck: 1.0,
             courses: std::array::from_fn(|index| specs()[index].course(defaults[index])),
             base: defaults,
+            driven: [f32::NAN; Param::COUNT],
             moving: false,
+            held: 0,
             voices: vec![Voice::new(); VOICES],
             cords: vec![0.0; VOICES * SOURCES * cord_length(rate)],
             wheels: Wheels::new(rate),
@@ -122,10 +130,11 @@ impl SoundPlayer {
     }
 
     /// Durée d'une note après son relâchement, en échantillons.
-    pub(crate) fn tail(&self) -> u64 {
+    /// `highest` : plus grande valeur qu'une courbe donne à un réglage.
+    pub(crate) fn tail(&self, highest: impl Fn(Param) -> Option<f64>) -> u64 {
         let next = self.next.as_ref().and_then(Option::as_ref);
         let sound = next.or(self.sound.as_ref());
-        sound.map_or(0, |sound| (sound.tail() * self.rate) as u64 + 64)
+        sound.map_or(0, |sound| (sound.tail(highest) * self.rate) as u64 + 64)
     }
 
     /// Faux tant que l'ancien son n'a pas été repris.
@@ -136,6 +145,44 @@ impl SoundPlayer {
     /// Rend l'ancien son, à ne pas détruire sur le thread audio.
     pub(crate) fn take_unused(&mut self) -> Option<Arc<Sound>> {
         self.unused.take()
+    }
+
+    /// Valeurs que l'automation impose en ce moment, toutes à la fois. Temps réel.
+    pub(crate) fn drive(&mut self, values: impl Iterator<Item = (Param, f32)>) {
+        let mut driven = [f32::NAN; Param::COUNT];
+        for (param, value) in values {
+            let index = param.index();
+            driven[index] = specs()[index].course(value);
+        }
+        // Bit à bit : `NAN` n'est pas égal à lui-même.
+        if driven.map(f32::to_bits) != self.driven.map(f32::to_bits) {
+            self.driven = driven;
+            self.moving = true;
+        }
+    }
+
+    /// Instant fixe où les courbes viennent d'être lues. Temps réel.
+    pub(crate) fn tick(&mut self) {
+        self.held = 0;
+        self.glide(TICK_FRAMES as usize);
+        self.held = TICK_FRAMES as usize;
+    }
+
+    /// Avance de `frames` échantillons vers les réglages voulus.
+    fn glide(&mut self, frames: usize) {
+        if self.held > 0 {
+            self.held = self.held.saturating_sub(frames);
+        } else if self.moving
+            && let Some(sound) = &self.sound
+        {
+            let part = if self.voices.iter().any(Voice::is_busy) {
+                1.0 - (-(frames as f32) / (GLIDE_SECONDS * self.rate)).exp()
+            } else {
+                1.0
+            };
+            let current = [&mut self.courses, &mut self.base];
+            self.moving = follow(sound, &self.driven, current, part);
+        }
     }
 
     /// Change de son. La place doit être libre (`has_room`). Des réglages différents
@@ -443,16 +490,7 @@ impl SoundPlayer {
             }
             self.snap_hands();
         }
-        if self.moving
-            && let Some(sound) = &self.sound
-        {
-            let part = if resting {
-                1.0
-            } else {
-                1.0 - (-(frames as f32) / (GLIDE_SECONDS * self.rate)).exp()
-            };
-            self.moving = follow(&mut self.courses, &mut self.base, sound, part);
-        }
+        self.glide(frames);
         let mut upcoming = &[][..];
         if let Some(score) = &score {
             let first = score
@@ -564,7 +602,12 @@ impl SoundPlayer {
             self.install(next);
             // Dans le silence, rien n'a à glisser.
             if let Some(sound) = &self.sound {
-                self.moving = follow(&mut self.courses, &mut self.base, sound, 1.0);
+                self.moving = follow(
+                    sound,
+                    &self.driven,
+                    [&mut self.courses, &mut self.base],
+                    1.0,
+                );
             }
         }
     }

@@ -81,7 +81,7 @@ impl Query {
 }
 
 /// En minuscules et sans accents.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let lower = text.chars().flat_map(char::to_lowercase);
     lower
         .map(|letter| match letter {
@@ -98,7 +98,7 @@ fn plain(text: &str) -> String {
 }
 
 /// Étoile à cliquer. Dessinée : la police n'en a pas.
-fn star(ui: &mut Ui, filled: bool) -> Response {
+pub fn star(ui: &mut Ui, filled: bool) -> Response {
     const RADIUS: f32 = 6.5;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
     let tips: Vec<_> = (0..10)

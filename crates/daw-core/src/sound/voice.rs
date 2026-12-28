@@ -668,21 +668,31 @@ impl Voice {
 
 /// Glisse d'un bloc à l'autre vers les réglages du son. Renvoie faux une fois arrivé.
 pub(super) fn follow(
-    courses: &mut [f32; Param::COUNT],
-    values: &mut [f32; Param::COUNT],
     sound: &Sound,
+    driven: &[f32; Param::COUNT],
+    [courses, values]: [&mut [f32; Param::COUNT]; 2],
     part: f32,
 ) -> bool {
     let mut moving = false;
     for index in 0..Param::COUNT {
-        let gap = sound.courses[index] - courses[index];
+        let free = driven[index].is_nan();
+        let target = if free {
+            sound.courses[index]
+        } else {
+            driven[index]
+        };
+        let gap = target - courses[index];
         if gap == 0.0 {
             continue;
         }
         if gap.abs() < 1.0e-5 || part >= 1.0 {
-            courses[index] = sound.courses[index];
+            courses[index] = target;
             // La valeur même du réglage, sans l'arrondi de la course.
-            values[index] = sound.settings.values.at_index(index);
+            values[index] = if free {
+                sound.settings.values.at_index(index)
+            } else {
+                sound.specs[index].value(target)
+            };
         } else {
             courses[index] += gap * part;
             values[index] = sound.specs[index].value(courses[index]);

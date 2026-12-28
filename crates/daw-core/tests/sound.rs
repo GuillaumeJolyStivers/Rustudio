@@ -11,8 +11,8 @@ use daw_core::sound::{
 };
 use daw_core::synth::Note;
 use daw_core::{
-    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Playlist, Strip,
-    create_engine, render_offline,
+    AudioClip, AudioProcessor, Automation, AutomationLane, Command, ControlPoint, Controller,
+    EngineHandle, Playlist, Strip, create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -364,6 +364,83 @@ fn the_block_size_changes_nothing() {
             assert!((a - b).abs() < 1.0e-4, "{play:?} {index} : {a} et {b}");
         }
     }
+}
+
+fn curves(lanes: &[(Param, &[(u64, f64)])]) -> Command {
+    let lanes = lanes.iter().map(|(param, points)| {
+        AutomationLane::new(daw_core::Param::Sound(*param), false, points.to_vec())
+    });
+    Command::SetAutomation {
+        strip: Strip::Track(0),
+        automation: Some(Box::new(Automation::new(lanes))),
+    }
+}
+
+#[test]
+fn a_curve_drives_the_sound_whatever_the_blocks() {
+    let mut sound = plain(SourceKind::Wave(Shape::Saw));
+    sound.filters[0] = FilterKind::Low24;
+    let cutoff = Param::Filter(0, FilterParam::Cutoff);
+    let pitch = Param::Global(GlobalParam::Pitch);
+    let lanes = || curves(&[(cutoff, &[(10_000, 200.0), (20_000, 18_000.0)])]);
+    let render = |block: usize| {
+        let (mut handle, mut processor) = create_engine(RATE);
+        let content = setup(prepared(sound.clone()), vec![note(0, 60_000, 57)], vec![]);
+        send(&mut handle, content);
+        send(&mut handle, vec![lanes(), Command::Play]);
+        let mut output: Vec<f32> = Vec::new();
+        while output.len() < 48_000 {
+            output.extend(run(&mut processor, block)[0].iter());
+        }
+        output
+    };
+    let (whole, small) = (render(512), render(37));
+    for (index, (a, b)) in whole.iter().zip(&small).enumerate() {
+        assert!((a - b).abs() < 1.0e-4, "{index} : {a} et {b}");
+    }
+    let high = |samples: &[f32]| tone(samples, hertz(57.0) * 12.0);
+    let (before, after) = (high(&whole[4_000..9_600]), high(&whole[30_000..40_000]));
+    assert!(before < 1.0e-4 && after > 0.01, "{before} puis {after}");
+
+    // L'export, où la mémoire des voix arrive après les courbes, donne la même hauteur.
+    let mut commands = vec![curves(&[(pitch, &[(0, 12.0)])])];
+    commands.extend(setup(prepared(sine()), vec![note(0, 24_000, 57)], vec![]));
+    let [left, _] = export(commands);
+    let found = tone(&left[4_000..20_000], hertz(69.0));
+    let usual = tone(&play(sine(), 24_000, 69)[4_000..20_000], hertz(69.0));
+    assert!((found - usual).abs() < 1.0e-3, "{found} au lieu de {usual}");
+}
+
+#[test]
+fn a_curve_can_lengthen_the_last_note_and_gives_the_knob_back() {
+    let release = envelope(0, EnvelopeParam::Release);
+    let render = |lanes: Option<Command>| {
+        let mut commands = setup(prepared(sine()), vec![note(0, 4_800, 69)], vec![]);
+        commands.extend(lanes);
+        export(commands)[0].len()
+    };
+    let long = curves(&[(release, &[(0, 1_000.0)])]);
+    assert!(render(None) < 9_600);
+    assert!(render(Some(long)) > 48_000);
+
+    let level = Param::Global(GlobalParam::Level);
+    let (mut handle, mut processor) = create_engine(RATE);
+    let content = setup(prepared(sine()), vec![note(0, 480_000, 69)], vec![]);
+    send(&mut handle, content);
+    send(&mut handle, vec![curves(&[(level, &[(0, 0.0)])])]);
+    handle.send(Command::Play).unwrap();
+    run(&mut processor, 9_600);
+    assert_eq!(peak(&run(&mut processor, 4_800)[0]), 0.0);
+    let none = Command::SetAutomation {
+        strip: Strip::Track(0),
+        automation: None,
+    };
+    handle.send(none).unwrap();
+    let back = run(&mut processor, 14_400);
+    assert!(largest_step(&back[0]) < 0.1);
+    let level = peak(&run(&mut processor, 4_800)[0]);
+    let usual = peak(&play(sine(), 24_000, 69)[9_600..14_400]);
+    assert!((level - usual).abs() < 1.0e-4, "{level} au lieu de {usual}");
 }
 
 fn send(handle: &mut EngineHandle, commands: Vec<Command>) {

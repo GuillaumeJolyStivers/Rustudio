@@ -11,6 +11,7 @@ use realfft::RealFftPlanner;
 use realfft::num_complex::Complex32;
 use serde::{Deserialize, Serialize};
 
+use super::extract::WAVE_POINTS;
 use super::settings::Shape;
 
 /// Points d'une onde avant analyse.
@@ -46,10 +47,12 @@ pub enum TableKind {
     Resonance,
     /// Onde dessinée par l'utilisateur.
     Drawn,
+    /// Ondes tirées d'un enregistrement.
+    Imported,
 }
 
 impl TableKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Analog,
         Self::Harmonics,
         Self::Formant,
@@ -64,6 +67,7 @@ impl TableKind {
         Self::Growl,
         Self::Resonance,
         Self::Drawn,
+        Self::Imported,
     ];
 }
 
@@ -139,10 +143,11 @@ impl Table {
         }
     }
 
-    pub fn new(kind: TableKind, warp: Warp, drawn: &[f32]) -> Arc<Self> {
-        let drawn = if kind == TableKind::Drawn { drawn } else { &[] };
-        let drawn = drawn.iter().map(|point| point.to_bits()).collect();
-        Self::cached(Key::Table(kind, warp, drawn))
+    /// `points` : onde dessinée, ou ondes tirées d'un enregistrement ; vide pour une table
+    /// intégrée.
+    pub fn new(kind: TableKind, warp: Warp, points: &[f32]) -> Arc<Self> {
+        let points = points.iter().map(|point| point.to_bits()).collect();
+        Self::cached(Key::Table(kind, warp, points))
     }
 
     /// Reprend une table déjà calculée : un son change bien plus souvent de réglage que
@@ -403,6 +408,7 @@ fn frames(kind: TableKind, drawn: &[f32]) -> Vec<Vec<f32>> {
             })
             .into(),
         TableKind::Drawn => from_drawing(drawn),
+        TableKind::Imported => from_recording(drawn),
     };
     frames.into_iter().map(normalized).collect()
 }
@@ -459,6 +465,28 @@ fn from_drawing(drawn: &[f32]) -> Vec<Vec<f32>> {
         .into()
 }
 
+/// Ondes de [`WAVE_POINTS`] points, l'une après l'autre. Une seule s'ouvre harmonique
+/// par harmonique, comme un dessin.
+fn from_recording(points: &[f32]) -> Vec<Vec<f32>> {
+    if points.len() < 2 * WAVE_POINTS {
+        return from_drawing(points);
+    }
+    let mut planner = RealFftPlanner::<f32>::new();
+    let analysis = planner.plan_fft_forward(WAVE_POINTS);
+    let synthesis = planner.plan_fft_inverse(POINTS);
+    let waves = points.as_chunks::<WAVE_POINTS>().0.iter().map(|wave| {
+        let mut spectrum = analysis.make_output_vec();
+        let _ = analysis.process(&mut wave.to_vec(), &mut spectrum);
+        let mut kept = synthesis.make_input_vec();
+        let last = WAVE_POINTS / 2;
+        kept[1..last].copy_from_slice(&spectrum[1..last]);
+        let mut wave = synthesis.make_output_vec();
+        let _ = synthesis.process(&mut kept, &mut wave);
+        wave
+    });
+    waves.collect()
+}
+
 fn warped(frame: &[f32], warp: Warp, dose: f32) -> Vec<f32> {
     let read = |x: f32| {
         let place = x.fract() * POINTS as f32;
@@ -481,6 +509,45 @@ fn warped(frame: &[f32], warp: Warp, dose: f32) -> Vec<f32> {
             value
         }
     }))
+}
+
+/// Ondes entre lesquelles glisse une table, à cette dose de déformation, sur `points`
+/// points : de quoi la dessiner.
+pub(super) fn picture(table: &Table, dose: f32, points: usize) -> Vec<Vec<f32>> {
+    let place = dose.clamp(0.0, 1.0) * (table.warps - 1) as f32;
+    let low = place as usize;
+    let high = (low + 1).min(table.warps - 1);
+    let frame = |frame: usize| {
+        let (low, high) = (table.wave(0, frame, low), table.wave(0, frame, high));
+        let point = |index: usize| {
+            let phase = (index as u64 * (1 << 32) / points as u64) as u32;
+            let (a, b) = (low.read(phase), high.read(phase));
+            a + (b - a) * place.fract()
+        };
+        (0..points).map(point).collect()
+    };
+    (0..table.frames).map(frame).collect()
+}
+
+/// De même pour une onde classique.
+pub(super) fn shape_picture(shape: Shape, width: f32, points: usize) -> Vec<f32> {
+    let point = |index: usize| {
+        let x = index as f32 / points as f32;
+        match shape {
+            Shape::Sine => sine(x),
+            Shape::Triangle => triangle(x),
+            Shape::Saw => saw(x),
+            Shape::Pulse => {
+                if x < width {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            Shape::HalfSine => sine(x).max(0.0) * 2.0 - 1.0,
+        }
+    };
+    (0..points).map(point).collect()
 }
 
 #[cfg(test)]
@@ -553,6 +620,18 @@ mod tests {
             &first,
             &Table::new(TableKind::Growl, Warp::Bend, &[])
         ));
+        let waves: Vec<f32> = (0..3 * WAVE_POINTS)
+            .map(|i| (TAU * ((1 + i / WAVE_POINTS) * i) as f32 / WAVE_POINTS as f32).sin())
+            .collect();
+        let recorded = Table::new(TableKind::Imported, Warp::None, &waves);
+        assert_eq!(recorded.frames, 3);
+        for frame in 0..3 {
+            let level = harmonic(recorded.wave(0, frame, 0), frame as u32 + 1);
+            assert!((level - 1.0).abs() < 1.0e-3, "{frame} : {level}");
+        }
+        let picture = picture(&recorded, 0.7, 64);
+        assert_eq!((picture.len(), picture[2].len()), (3, 64));
+        assert!((picture[0][16] - 1.0).abs() < 1.0e-3);
         let drawn = Table::new(TableKind::Drawn, Warp::None, &[0.0, 1.0, -1.0]);
         let other = Table::new(TableKind::Drawn, Warp::None, &[0.0, 1.0, 0.5]);
         assert!(!Arc::ptr_eq(&drawn, &other));

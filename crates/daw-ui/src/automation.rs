@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use daw_core::effects::{BandParam, EffectKind, EffectParam, EffectSettings, saved_param};
+use daw_core::sound::{self, Scale as Progress};
 use daw_core::{AutomationLane, Param, Strip, interpolate};
 use daw_plugins::Parameter;
 use eframe::egui::{Color32, RichText, ScrollArea, Ui};
@@ -13,8 +14,9 @@ use crate::curve::Point;
 use crate::effects;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project};
+use crate::sound_params;
 
-const ACTIVE_COLOR: Color32 = Color32::from_rgb(150, 85, 200);
+pub const ACTIVE_COLOR: Color32 = Color32::from_rgb(150, 85, 200);
 const MENU_ROW_HEIGHT: f32 = 20.0;
 
 /// Réglage d'une tranche, hors plugins.
@@ -25,6 +27,8 @@ pub enum Target {
     /// Départ vers le bus de ce rang.
     Send(usize),
     Effect(#[serde(deserialize_with = "saved_param")] EffectParam),
+    /// Réglage du moteur de sons.
+    Sound(sound::Param),
 }
 
 /// Courbe d'un réglage. Instants comptés depuis le début du projet.
@@ -52,17 +56,19 @@ pub struct PluginAutomation {
 pub struct Scale {
     pub min: f32,
     pub max: f32,
-    pub logarithmic: bool,
+    /// Façon dont la valeur progresse avec la hauteur.
+    pub progress: Progress,
     pub stepped: bool,
 }
 
 impl Scale {
     /// Hauteur de cette valeur, de 0 à 1.
     pub fn height(&self, value: f32) -> f32 {
-        let height = if self.logarithmic {
-            (value / self.min).ln() / (self.max / self.min).ln()
-        } else {
-            (value - self.min) / (self.max - self.min)
+        let straight = || (value - self.min) / (self.max - self.min);
+        let height = match self.progress {
+            Progress::Linear => straight(),
+            Progress::Log => (value / self.min).ln() / (self.max / self.min).ln(),
+            Progress::Power(power) => straight().max(0.0).powf(1.0 / power as f32),
         };
         if height.is_finite() {
             height.clamp(0.0, 1.0)
@@ -74,7 +80,7 @@ impl Scale {
     pub fn value(&self, height: f32) -> f32 {
         let (min, max) = (f64::from(self.min), f64::from(self.max));
         let height = f64::from(height.clamp(0.0, 1.0));
-        self.limit(interpolate(min, max, height, self.logarithmic) as f32)
+        self.limit(interpolate(min, max, height, self.progress) as f32)
     }
 
     pub fn limit(&self, value: f32) -> f32 {
@@ -90,7 +96,7 @@ impl Scale {
             (Some(a), Some(b)) => {
                 let fraction = (time - a.time) / (b.time - a.time);
                 let (from, to) = (f64::from(a.value), f64::from(b.value));
-                interpolate(from, to, fraction, self.logarithmic) as f32
+                interpolate(from, to, fraction, self.progress) as f32
             }
             (Some(point), None) | (None, Some(point)) => point.value,
             (None, None) => return None,
@@ -101,15 +107,16 @@ impl Scale {
 
 impl Target {
     pub fn scale(self) -> Scale {
-        let (range, logarithmic) = match self {
-            Self::Volume | Self::Send(_) => (GAIN_FLOOR_DB..=GAIN_CEILING_DB, false),
-            Self::Pan => (-1.0..=1.0, false),
-            Self::Effect(param) => (param.range(), param.is_logarithmic()),
+        let range = match self {
+            Self::Volume | Self::Send(_) => GAIN_FLOOR_DB..=GAIN_CEILING_DB,
+            Self::Pan => -1.0..=1.0,
+            Self::Effect(param) => param.range(),
+            Self::Sound(param) => param.spec().min..=param.spec().max,
         };
         Scale {
             min: *range.start(),
             max: *range.end(),
-            logarithmic,
+            progress: self.param().progress(),
             stepped: false,
         }
     }
@@ -120,6 +127,7 @@ impl Target {
             Self::Pan => Param::Pan,
             Self::Send(bus) => Param::Send(bus),
             Self::Effect(param) => Param::Effect(param),
+            Self::Sound(param) => Param::Sound(param),
         }
     }
 }
@@ -129,7 +137,7 @@ impl PluginAutomation {
         Scale {
             min: self.min,
             max: self.max,
-            logarithmic: false,
+            progress: Progress::Linear,
             stepped: self.stepped,
         }
     }
@@ -340,6 +348,7 @@ pub fn format(shown: &Shown, value: f32) -> String {
         }
         Key::Strip(Target::Volume | Target::Send(_)) => format!("{value:+.1} dB"),
         Key::Strip(Target::Pan) => crate::strip::format_pan(f64::from(value)),
+        Key::Strip(Target::Sound(param)) => sound_params::text(param, value),
         Key::Strip(Target::Effect(param)) => match param {
             EffectParam::Band(_, BandParam::Frequency)
             | EffectParam::EchoTone
@@ -370,6 +379,17 @@ pub fn format(shown: &Shown, value: f32) -> String {
         },
         Key::Plugin(..) if shown.scale.stepped => format!("{value:.0}"),
         Key::Plugin(..) => format!("{value:.2}"),
+    }
+}
+
+/// Courbe d'un réglage du moteur de sons d'une piste, prête à montrer.
+pub fn of_sound(project: &Project, strip: Strip, param: sound::Param) -> Shown {
+    let target = Target::Sound(param);
+    Shown {
+        key: Key::Strip(target),
+        name: sound_params::full_name(param),
+        scale: target.scale(),
+        rest: project.setting(strip, target),
     }
 }
 
@@ -435,6 +455,26 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
             own(ui, Target::Send(bus), &name, name.clone());
         }
     }
+    if let Some(slot) = project.sound(strip) {
+        let params = sound_params::useful(&slot.settings);
+        ui.menu_button("Moteur de sons", |ui| {
+            for params in
+                params.chunk_by(|a, b| sound_params::section(*a) == sound_params::section(*b))
+            {
+                ui.menu_button(sound_params::section(params[0]), |ui| {
+                    for param in params.iter().copied() {
+                        let label = sound_params::label(param).0;
+                        own(
+                            ui,
+                            Target::Sound(param),
+                            label,
+                            sound_params::full_name(param),
+                        );
+                    }
+                });
+            }
+        });
+    }
     let effects: EffectSettings = project.effects(strip);
     for kind in EffectKind::ALL {
         let title = effects::title(kind);
@@ -474,7 +514,7 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
                     scale: Scale {
                         min: parameter.min as f32,
                         max: parameter.max as f32,
-                        logarithmic: false,
+                        progress: Progress::Linear,
                         stepped: parameter.stepped,
                     },
                     rest: parameter.value as f32,
@@ -564,6 +604,18 @@ mod tests {
             assert!((scale.height(scale.value(height)) - height).abs() < 1.0e-4);
         }
         assert_eq!(Target::Pan.scale().at(&[], 0.0), None);
+        // De même pour les trois façons dont progressent les réglages d'un son.
+        for param in sound::Param::all() {
+            let (spec, scale) = (param.spec(), Target::Sound(param).scale());
+            let points = [point(0.0, spec.min), point(4.0, spec.max)];
+            for quarter in 0..=4 {
+                let course = quarter as f32 / 4.0;
+                let read = scale.at(&points, f64::from(quarter)).unwrap();
+                let close = (scale.max - scale.min) * 1.0e-4;
+                assert!((read - spec.value(course)).abs() <= close, "{param:?}");
+                assert!((scale.height(read) - course).abs() < 1.0e-3, "{param:?}");
+            }
+        }
     }
 
     #[test]
@@ -577,6 +629,10 @@ mod tests {
             let read: Target = serde_json::from_str(&json).unwrap();
             assert_eq!(read, Target::Effect(param));
         }
+        let cutoff = Target::Sound(sound::Param::Filter(1, sound::FilterParam::Cutoff));
+        let saved = serde_json::to_string(&cutoff).unwrap();
+        assert_eq!(saved, r#"{"Sound":"filter2.cutoff"}"#);
+        assert_eq!(serde_json::from_str::<Target>(&saved).unwrap(), cutoff);
         for param in EffectParam::all() {
             let saved = serde_json::to_string(&Target::Effect(param)).unwrap();
             assert_eq!(

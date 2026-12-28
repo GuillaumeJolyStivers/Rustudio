@@ -4,6 +4,7 @@
 //! [`Sound::new`] prépare tout hors du thread audio ; [`SoundPlayer`] porte la mémoire des
 //! voix, installée seulement sur les pistes qui s'en servent.
 
+mod extract;
 mod player;
 mod settings;
 mod source;
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use crate::clip::AudioClip;
 
+pub use extract::{MAX_WAVES, WAVE_POINTS, extract_waves};
 pub(crate) use player::Score;
 pub use player::SoundPlayer;
 pub use settings::{
@@ -25,6 +27,26 @@ pub use table::{TableKind, Warp};
 
 use settings::specs;
 use table::Table;
+
+/// Ondes que joue une source, sur `points` points chacune : de quoi les dessiner. Vide si
+/// elle ne répète pas une onde. Alloue et peut calculer la table.
+pub fn picture(settings: &SoundSettings, rank: usize, points: usize) -> Vec<Vec<f32>> {
+    let value = |param| settings.get(Param::Source(rank as u8, param));
+    match settings.sources.get(rank) {
+        Some(SourceKind::Wave(shape)) => {
+            vec![table::shape_picture(
+                *shape,
+                value(SourceParam::PulseWidth),
+                points,
+            )]
+        }
+        Some(SourceKind::Table { table, warp }) => {
+            let table = Table::new(*table, *warp, &settings.points(*table));
+            table::picture(&table, value(SourceParam::Warp), points)
+        }
+        _ => Vec::new(),
+    }
+}
 
 /// Liaison prête à calculer.
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +83,9 @@ impl Sound {
         let specs = specs();
         let tables = settings.sources.map(|source| match source {
             SourceKind::Wave(_) => Some(Table::shapes()),
-            SourceKind::Table { table, warp } => Some(Table::new(table, warp, &settings.drawn)),
+            SourceKind::Table { table, warp } => {
+                Some(Table::new(table, warp, &settings.points(table)))
+            }
             _ => None,
         });
         let mut targets = Vec::new();
@@ -138,13 +162,16 @@ impl Sound {
     }
 
     /// Plus longue durée d'une note après son relâchement, en secondes.
-    fn tail(&self) -> f32 {
+    /// `highest` : plus grande valeur qu'une courbe donne à un réglage.
+    fn tail(&self, highest: impl Fn(Param) -> Option<f64>) -> f32 {
         let longest = |param| {
-            let index = Param::Envelope(0, param).index();
+            let param = Param::Envelope(0, param);
+            let index = param.index();
+            let highest = highest(param).map_or(0.0, |value| param.spec().course(value as f32));
             let moves = self.wires.iter();
             let moves = moves.filter(|wire| self.targets[wire.slot] == index);
             let moves: f32 = moves.map(|wire| wire.amount.abs()).sum();
-            self.specs[index].value(self.courses[index] + moves) / 1_000.0
+            self.specs[index].value(self.courses[index].max(highest) + moves) / 1_000.0
         };
         use EnvelopeParam::{Attack, Decay, Delay, Hold, Release};
         let whole = if self.settings.one_shot[0] {

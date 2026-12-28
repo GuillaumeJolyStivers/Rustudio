@@ -55,8 +55,8 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
 /// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
-/// modulations. 21 : moteur de sons.
-const FILE_VERSION: u32 = 21;
+/// modulations. 21 : moteur de sons. 22 : ses fichiers audio et ses courbes.
+const FILE_VERSION: u32 = 22;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -467,7 +467,7 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
 fn is_after_freeze(curve: &Automation) -> bool {
     match curve.target {
         Target::Volume | Target::Pan | Target::Send(_) => true,
-        Target::Effect(_) => false,
+        Target::Effect(_) | Target::Sound(_) => false,
     }
 }
 
@@ -883,6 +883,7 @@ impl Project {
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         let clips = self.clips().filter(|clip| !clip.is_midi());
         let kits = self.tracks.iter().filter_map(|track| track.kit.as_ref());
+        let sounds = self.tracks.iter().filter_map(|track| track.sound.as_ref());
         let frozen = self
             .tracks
             .iter()
@@ -890,6 +891,7 @@ impl Project {
         clips
             .flat_map(Clip::sources)
             .chain(kits.flat_map(Kit::files))
+            .chain(sounds.flat_map(SoundSlot::files))
             .chain(frozen)
     }
 
@@ -897,12 +899,13 @@ impl Project {
         self.tracks.iter_mut().flat_map(|track| {
             let clips = track.clips.iter_mut().filter(|clip| !clip.is_midi());
             let kit = track.kit.iter_mut().flat_map(Kit::files_mut);
+            let sound = track.sound.iter_mut().flat_map(SoundSlot::files_mut);
             let frozen = track.frozen.iter_mut();
             let sources = clips.flat_map(|clip| {
                 let takes = clip.takes.iter_mut().map(|take| &mut take.source);
                 std::iter::once(&mut clip.source).chain(takes)
             });
-            sources.chain(kit).chain(frozen)
+            sources.chain(kit).chain(sound).chain(frozen)
         })
     }
 
@@ -1076,6 +1079,30 @@ impl Project {
             },
             ..source
         })
+    }
+
+    /// Projet qui ne joue qu'une note d'un son, au tempo de celui-ci.
+    pub fn to_sample(&self, slot: SoundSlot, effects: EffectSettings, note: Note) -> Self {
+        let mut source = Self {
+            tracks: Vec::new(),
+            buses: Vec::new(),
+            master: MasterStrip::default(),
+            master_db: 0.0,
+            limiter: LimiterSettings {
+                enabled: false,
+                ..self.limiter
+            },
+            ..self.clone()
+        };
+        source.add_midi_track();
+        if let Some(clip) = source.add_midi_clip(0, 0.0, note.end().max(1.0)) {
+            source.tracks[0].sound = Some(slot);
+            source.tracks[0].effects = effects;
+            if let Some(clip) = source.clip_mut(clip) {
+                clip.notes = Some(vec![note]);
+            }
+        }
+        source
     }
 
     /// Adopte le rendu `path` de `source`, venu de `to_freeze`. Renvoie faux si la
@@ -1277,6 +1304,16 @@ impl Project {
         .unwrap_or_default()
     }
 
+    /// Son du moteur de sons d'une piste, s'il est son instrument.
+    pub fn sound(&self, strip: Strip) -> Option<&SoundSlot> {
+        let Strip::Track(index) = strip else {
+            return None;
+        };
+        let track = self.tracks.get(index)?;
+        let slot = track.sound.as_ref();
+        slot.filter(|_| track.instrument_plugin.is_none() && track.kit.is_none())
+    }
+
     /// Valeur d'un réglage quand aucune courbe ne le conduit.
     pub fn setting(&self, strip: Strip, target: Target) -> f32 {
         let (gain_db, pan) = match strip {
@@ -1301,6 +1338,9 @@ impl Project {
                 Strip::Bus(_) | Strip::Master => GAIN_FLOOR_DB,
             },
             Target::Effect(param) => param.get(&self.effects(strip)),
+            Target::Sound(param) => self
+                .sound(strip)
+                .map_or(param.spec().default, |slot| slot.settings.get(param)),
         }
     }
 
@@ -1929,6 +1969,9 @@ impl Project {
             track.sanitize_patterns();
             if let Some(slot) = &mut track.sound {
                 slot.settings = std::mem::take(&mut slot.settings).sanitized();
+                for path in slot.files_mut() {
+                    *path = folder.join(&*path);
+                }
             }
             if let Some(path) = &mut track.frozen {
                 *path = folder.join(&*path);

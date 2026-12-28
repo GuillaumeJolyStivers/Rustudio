@@ -6,6 +6,7 @@
 //! de la tranche suppriment les marches.
 
 use crate::effects::EffectParam;
+use crate::sound::{self, Scale};
 
 /// Écart entre deux lectures d'une courbe.
 pub(crate) const TICK_FRAMES: u64 = 64;
@@ -20,6 +21,8 @@ pub enum Param {
     /// Départ d'une piste vers un bus, en dB.
     Send(usize),
     Effect(EffectParam),
+    /// Réglage du moteur de sons d'une piste.
+    Sound(sound::Param),
     /// Réglage d'un plugin de la chaîne, dans l'unité du plugin.
     Plugin {
         slot: usize,
@@ -31,13 +34,29 @@ pub enum Param {
     },
 }
 
-/// Valeur entre `from` et `to`. Une fréquence ou une durée progresse en proportion,
-/// comme sur son curseur : `logarithmic`.
-pub fn interpolate(from: f64, to: f64, fraction: f64, logarithmic: bool) -> f64 {
-    if logarithmic && from > 0.0 && to > 0.0 {
-        from * (to / from).powf(fraction)
-    } else {
-        from + (to - from) * fraction
+impl Param {
+    /// Façon dont la valeur progresse, la même que sur son bouton.
+    pub fn progress(self) -> Scale {
+        match self {
+            Self::Effect(param) if param.is_logarithmic() => Scale::Log,
+            Self::Sound(param) => param.spec().scale,
+            _ => Scale::Linear,
+        }
+    }
+}
+
+/// Valeur entre `from` et `to`. Une fréquence ou une durée progresse comme sur son
+/// curseur.
+pub fn interpolate(from: f64, to: f64, fraction: f64, progress: Scale) -> f64 {
+    let straight = |from: f64, to: f64| from + (to - from) * fraction;
+    match progress {
+        Scale::Log if from > 0.0 && to > 0.0 => from * (to / from).powf(fraction),
+        // Ces réglages partent tous de zéro.
+        Scale::Power(power) if from >= 0.0 && to >= 0.0 => {
+            let root = 1.0 / f64::from(power);
+            straight(from.powf(root), to.powf(root)).powi(power)
+        }
+        _ => straight(from, to),
     }
 }
 
@@ -50,6 +69,8 @@ pub struct AutomationLane {
     stepped: bool,
     /// Instants en échantillons, triés.
     points: Vec<(u64, f64)>,
+    /// Plus grande valeur atteinte.
+    highest: f64,
 }
 
 impl AutomationLane {
@@ -59,7 +80,9 @@ impl AutomationLane {
         points.retain(|(_, value)| value.is_finite());
         // Stable : deux points au même instant font une marche, dans l'ordre donné.
         points.sort_by_key(|(time, _)| *time);
+        let values = points.iter().map(|(_, value)| *value);
         Self {
+            highest: values.fold(f64::NEG_INFINITY, f64::max),
             param,
             stepped,
             points,
@@ -73,9 +96,7 @@ impl AutomationLane {
         let value = match (before, self.points.get(next)) {
             (Some(&(start, from)), Some(&(end, to))) => {
                 let fraction = (position - start) as f64 / (end - start) as f64;
-                let logarithmic =
-                    matches!(self.param, Param::Effect(param) if param.is_logarithmic());
-                interpolate(from, to, fraction, logarithmic)
+                interpolate(from, to, fraction, self.param.progress())
             }
             (Some(&(_, value)), None) | (None, Some(&(_, value))) => value,
             (None, None) => return None,
@@ -191,6 +212,14 @@ impl Automation {
         followers.filter_map(|follower| Some((follower.lane.param, follower.value?)))
     }
 
+    /// Plus grande valeur que ce réglage atteint.
+    pub(crate) fn highest(&self, param: Param) -> Option<f64> {
+        let mut lanes = self.followers.iter().map(|follower| &follower.lane);
+        lanes
+            .find(|lane| lane.param == param)
+            .map(|lane| lane.highest)
+    }
+
     /// Le plugin vient de changer : tout est à lui redire.
     pub(crate) fn forget_sent(&mut self) {
         for follower in &mut self.followers {
@@ -272,6 +301,10 @@ mod tests {
         let lane =
             AutomationLane::new(Param::Instrument { id: 1 }, true, vec![(0, 0.0), (10, 3.0)]);
         assert_eq!(lane.value_at(4), Some(1.0));
+        // Une durée du moteur de sons suit la course de son bouton.
+        let attack = sound::Param::Envelope(0, sound::EnvelopeParam::Attack);
+        let lane = AutomationLane::new(Param::Sound(attack), false, vec![(0, 0.0), (10, 8.0)]);
+        assert!((lane.value_at(5).unwrap() - 1.0).abs() < 1.0e-9);
     }
 
     #[test]
