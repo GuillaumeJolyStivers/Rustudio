@@ -79,9 +79,20 @@ mod system {
 
     fn window(title: &str) -> Retained<NSWindow> {
         let windows = application().windows();
+        for window in &windows {
+            let size = window.frame().size;
+            println!(
+                "  {} : {} × {}, visible : {}",
+                window.title(),
+                size.width,
+                size.height,
+                window.isVisible()
+            );
+        }
+        // macOS garde un moment dans cette liste une fenêtre fermée.
         let found = windows
             .iter()
-            .find(|window| window.title().to_string() == title);
+            .find(|window| window.isVisible() && window.title().to_string() == title);
         found.expect("fenêtre introuvable")
     }
 
@@ -187,7 +198,8 @@ fn main() {
 
     wait(&mut rack, "chargement", &|rack| rack.has_window(1));
     assert_eq!(rack.wait(), None, "rien à faire sans fenêtre");
-    for _ in 0..2 {
+    for pass in 1..=2 {
+        println!("Ouverture {pass}");
         rack.open_window(1, TITLE).unwrap();
         assert!(rack.is_window_open(1));
         assert!(
