@@ -29,6 +29,8 @@ const MAX_EVENTS: usize = 2 * HELD_NOTES + STARTS_PER_BLOCK;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlayState {
     pub playing: bool,
+    /// La lecture s'est arrêtée d'elle-même, à la fin du contenu.
+    pub ended: bool,
     /// En échantillons.
     pub position: u64,
     /// Constants pendant tout le bloc.

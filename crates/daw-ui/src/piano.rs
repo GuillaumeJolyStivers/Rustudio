@@ -10,8 +10,10 @@ use eframe::egui::{
 };
 
 use crate::curve::{Point, controller_name};
+use crate::kit::{self, key_name};
+use crate::media::Media;
 use crate::plugins::Plugins;
-use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project};
+use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
 
 const CONTROLS_WIDTH: f32 = 230.0;
 const KEYS_WIDTH: f32 = 44.0;
@@ -89,6 +91,11 @@ pub struct Request {
 }
 
 pub struct PianoRoll {
+    /// Place de l'éditeur, puis des rangées de notes, à la dernière image.
+    area: Option<Rect>,
+    rows: Option<Rect>,
+    /// Son choisi dans le kit.
+    pad: usize,
     /// Clip ouvert.
     clip: Option<u64>,
     selected: BTreeSet<usize>,
@@ -141,6 +148,9 @@ impl PianoRoll {
             clipboard: Vec::new(),
             curve: None,
             stroke: None,
+            area: None,
+            rows: None,
+            pad: 0,
         }
     }
 
@@ -149,6 +159,7 @@ impl PianoRoll {
             self.clip = Some(clip);
             self.selected.clear();
             self.fit = true;
+            self.pad = 0;
         }
         self.active = true;
     }
@@ -313,6 +324,7 @@ impl PianoRoll {
         ui: &mut Ui,
         project: &mut Project,
         plugins: &mut Plugins,
+        media: &Media,
         playhead: f64,
     ) -> Request {
         let mut request = Request::default();
@@ -330,15 +342,22 @@ impl PianoRoll {
         self.selected.retain(|index| *index < count);
 
         let area = ui.available_rect_before_wrap();
+        self.area = Some(area);
+        let mut heard = None;
         let (controls, roll) = area.split_left_right_at_x(area.left() + CONTROLS_WIDTH);
         ui.scope_builder(
             eframe::egui::UiBuilder::new().max_rect(controls.shrink2(vec2(6.0, 2.0))),
             |ui| {
                 eframe::egui::ScrollArea::vertical()
                     .id_salt("instrument")
-                    .show(ui, |ui| self.controls(ui, project, plugins, track, clip));
+                    .show(ui, |ui| {
+                        heard = self.controls(ui, project, plugins, media, (track, clip));
+                    });
             },
         );
+        if let Some(pitch) = heard {
+            self.sound(track, pitch, &mut request);
+        }
         ui.allocate_rect(area, Sense::hover());
         if self.is_open() && roll.width() > KEYS_WIDTH + 40.0 {
             self.roll(ui, roll, project, (track, clip), playhead, &mut request);
@@ -359,14 +378,15 @@ impl PianoRoll {
         request
     }
 
+    /// Renvoie la touche à faire entendre.
     fn controls(
         &mut self,
         ui: &mut Ui,
         project: &mut Project,
         plugins: &mut Plugins,
-        track: usize,
-        clip: usize,
-    ) {
+        media: &Media,
+        (track, clip): (usize, usize),
+    ) -> Option<u8> {
         ui.horizontal(|ui| {
             ui.strong(&project.tracks[track].name);
             if ui
@@ -404,13 +424,76 @@ impl PianoRoll {
         ui.separator();
         let next_id = project.next_plugin_id();
         let track = &mut project.tracks[track];
-        plugins.instrument(ui, &mut track.instrument_plugin, next_id);
-        if track.instrument_plugin.is_none() {
-            let settings = track.instrument.get_or_insert_with(Default::default);
-            instrument(ui, settings);
+        plugins.instrument(ui, &mut track.instrument_plugin, &mut track.kit, next_id);
+        let mut heard = None;
+        match (&track.instrument_plugin, &mut track.kit) {
+            (Some(_), _) => {}
+            (None, Some(kit)) => heard = kit::editor(ui, kit, &mut self.pad, media),
+            (None, None) => {
+                let settings = track.instrument.get_or_insert_with(Default::default);
+                instrument(ui, settings);
+            }
         }
         ui.separator();
         ui.weak(HELP);
+        heard
+    }
+
+    /// Où ranger des fichiers audio lâchés en `at` : la piste et, au-dessus du
+    /// clavier ou de la grille, la touche. `None` si le kit n'est pas visé. Sans
+    /// position connue, le kit ouvert est toujours visé.
+    pub fn drop_target(&self, project: &Project, at: Option<Pos2>) -> Option<(usize, Option<u8>)> {
+        let track = self.track(project)?;
+        let shown = &project.tracks[track];
+        if shown.kit.is_none() || shown.instrument_plugin.is_some() {
+            return None;
+        }
+        let Some(at) = at else {
+            return Some((track, None));
+        };
+        if !self.area?.contains(at) {
+            return None;
+        }
+        let key = self
+            .rows
+            .filter(|rows| rows.contains(at))
+            .and_then(|rows| u8::try_from(self.pitch(rows, at.y)).ok());
+        Some((track, key.map(|key| key.min(MAX_PITCH))))
+    }
+
+    /// Montre un son du kit.
+    pub fn show_pad(&mut self, pad: usize) {
+        self.pad = pad;
+    }
+
+    /// Noms des sons au début des rangées.
+    fn paint_pads(&self, ui: &Ui, grid: Rect, track: &Track) {
+        let Some(kit) = track
+            .kit
+            .as_ref()
+            .filter(|_| track.instrument_plugin.is_none())
+        else {
+            return;
+        };
+        let painter = ui.painter_at(grid);
+        for pitch in self.visible_pitches(grid) {
+            let Some(pad) = kit.pad_at(pitch).map(|index| &kit.pads[index]) else {
+                continue;
+            };
+            // Une seule fois sur une étendue de touches.
+            if pad.low == pad.high || pad.root == pitch {
+                painter.text(
+                    pos2(
+                        grid.left() + 4.0,
+                        self.row_top(grid, pitch) + ROW_HEIGHT * 0.5,
+                    ),
+                    Align2::LEFT_CENTER,
+                    pad.sound.name(),
+                    FontId::proportional(9.0),
+                    kit::name_color(ui),
+                );
+            }
+        }
     }
 
     /// Vélocité des notes choisies, ou de la prochaine note.
@@ -493,6 +576,7 @@ impl PianoRoll {
         }
         let (grid, lane) = grid.split_top_bottom_at_y(grid.bottom() - self.curve_height(grid));
         let keys = keys.with_min_y(grid.top()).with_max_y(grid.bottom());
+        self.rows = Some(grid.union(keys));
         let map = project.tempo_map();
         if let Some(old) = self.map.take_if(|old| *old != map) {
             // Les notes gardent leur place en mesures : la vue aussi.
@@ -559,6 +643,8 @@ impl PianoRoll {
         }
 
         self.paint_grid(ui, grid, ruler, content, &map);
+        self.paint_pads(ui, grid, &project.tracks[track]);
+        let content = &mut project.tracks[track].clips[clip];
         self.paint_notes(ui, grid, content);
         self.marquee(ui, grid, content, &input);
         self.keyboard(ui, keys, track, request);
@@ -1059,8 +1145,7 @@ impl PianoRoll {
             painter.text(
                 key.right_center() - vec2(3.0, 0.0),
                 Align2::RIGHT_CENTER,
-                // Le do central, 60, est le do 3 des claviers français.
-                format!("Do{}", i32::from(pitch) / 12 - 2),
+                key_name(pitch),
                 FontId::proportional(9.0),
                 Color32::BLACK,
             );
@@ -1209,9 +1294,13 @@ mod tests {
             let mut commands = Vec::new();
             self.ctx
                 .run_ui(input, |ui| {
-                    let request = self
-                        .roll
-                        .show(ui, &mut self.project, &mut self.plugins, 0.0);
+                    let request = self.roll.show(
+                        ui,
+                        &mut self.project,
+                        &mut self.plugins,
+                        &Media::default(),
+                        0.0,
+                    );
                     commands.extend(request.commands);
                 })
                 .drop_without_applying_deltas();
@@ -1266,6 +1355,25 @@ mod tests {
                 .map(|note| (round(note.start), round(note.length), note.pitch))
                 .collect()
         }
+    }
+
+    #[test]
+    fn files_are_dropped_on_the_key_under_the_pointer() {
+        let mut harness = Harness::new();
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let y = harness.roll.row_top(GRID, 62) + ROW_HEIGHT / 2.0;
+        let on_key = Some(pos2(GRID.left() - 5.0, y));
+        assert_eq!(
+            harness.roll.drop_target(&harness.project, on_key),
+            None,
+            "synthétiseur"
+        );
+        harness.project.tracks[0].kit = Some(Default::default());
+        let target = |at| harness.roll.drop_target(&harness.project, at);
+        assert_eq!(target(on_key), Some((0, Some(62))));
+        assert_eq!(target(Some(pos2(20.0, 100.0))), Some((0, None)));
+        assert_eq!(target(Some(pos2(20.0, -50.0))), None);
+        assert_eq!(target(None), Some((0, None)));
     }
 
     #[test]

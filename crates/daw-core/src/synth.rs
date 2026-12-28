@@ -258,14 +258,14 @@ fn oscillator(wave: Wave, phase: f32, step: f32) -> f32 {
 }
 
 /// Effet des molettes sur chaque échantillon d'un bloc, commun à toutes les voix.
-struct Expression {
+pub(crate) struct Expression {
     /// Facteur appliqué à la fréquence.
-    pitch: [f32; INTERNAL_BLOCK],
-    level: [f32; INTERNAL_BLOCK],
+    pub pitch: [f32; INTERNAL_BLOCK],
+    pub level: [f32; INTERNAL_BLOCK],
 }
 
 /// Position lissée des molettes.
-struct Wheels {
+pub(crate) struct Wheels {
     /// En demi-tons.
     bend: Smoother,
     modulation: Smoother,
@@ -278,7 +278,7 @@ struct Wheels {
 }
 
 impl Wheels {
-    fn new(sample_rate: f32) -> Self {
+    pub fn new(sample_rate: f32) -> Self {
         let smoother = |value| Smoother::new(value, CONTROL_SECONDS, sample_rate);
         Self {
             bend: smoother(0.0),
@@ -291,7 +291,7 @@ impl Wheels {
         }
     }
 
-    fn receive(&mut self, controller: Controller, value: f32) {
+    pub fn receive(&mut self, controller: Controller, value: f32) {
         // Courbe habituelle des contrôleurs de volume, sans effet au repos.
         let gain = |value: f32| (value / controller.rest()).powi(2);
         match controller {
@@ -304,13 +304,13 @@ impl Wheels {
         self.level.set_target(self.volume * self.expression);
     }
 
-    fn snap(&mut self) {
+    pub fn snap(&mut self) {
         self.bend.snap();
         self.modulation.snap();
         self.level.snap();
     }
 
-    fn advance(&mut self, events: &[ControlEvent], frames: usize) -> Expression {
+    pub fn advance(&mut self, events: &[ControlEvent], frames: usize) -> Expression {
         let mut output = Expression {
             pitch: [1.0; INTERNAL_BLOCK],
             level: [1.0; INTERNAL_BLOCK],

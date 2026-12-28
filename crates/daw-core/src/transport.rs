@@ -55,6 +55,8 @@ struct CountIn {
 /// signal, sans quitter l'état « lecture ».
 pub(crate) struct Transport {
     playing: bool,
+    /// Arrêtée d'elle-même, à la fin du contenu.
+    ended: bool,
     ducked: bool,
     /// Les données à venir ne sont pas encore arrivées du disque.
     starved: bool,
@@ -73,6 +75,7 @@ impl Transport {
     pub fn new(fade_length: usize, sample_rate: u32) -> Self {
         Self {
             playing: false,
+            ended: false,
             ducked: false,
             starved: false,
             playhead: 0,
@@ -104,12 +107,18 @@ impl Transport {
         std::mem::replace(&mut self.tempo, tempo)
     }
 
+    pub fn has_ended(&self) -> bool {
+        self.ended
+    }
+
     pub fn play(&mut self) {
         self.playing = true;
+        self.ended = false;
     }
 
     pub fn pause(&mut self) {
         self.playing = false;
+        self.ended = false;
         self.count_in = CountIn::default();
     }
 
@@ -267,6 +276,7 @@ impl Transport {
         if self.playing && !self.recording && position >= content_end {
             self.playhead = content_end.max(self.loop_end());
             self.playing = false;
+            self.ended = true;
             self.fade_position = 0;
         }
     }

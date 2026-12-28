@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 
 use crate::audio_panel::AudioPanel;
+use crate::cursor;
 use crate::document::Document;
 use crate::media::{Media, file_name};
 use crate::mixer;
@@ -38,7 +39,7 @@ const PROJECT_EXTENSION: &str = "rustudio";
 const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
-const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
+pub const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
 /// Flux audio ouvert et accès à son moteur.
@@ -434,6 +435,25 @@ impl App {
             self.imports.extend(audio);
             self.import_midi(&midi);
         }
+    }
+
+    /// Ajoute au kit ouvert les sons lâchés sur lui. Renvoie les autres fichiers.
+    fn drop_on_kit(&mut self, ctx: &Context, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let project = &mut self.document.project;
+        let target = self.piano.drop_target(project, cursor::position(ctx));
+        let Some((track, key)) = target else {
+            return paths;
+        };
+        let (sounds, others): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .map(|path| std::path::absolute(&path).unwrap_or(path))
+            .partition(|path| has_extension(path, &AUDIO_EXTENSIONS));
+        if let Some(kit) = &mut project.tracks[track].kit
+            && let Some(first) = kit.add(sounds, key)
+        {
+            self.piano.show_pad(first);
+        }
+        others
     }
 
     /// Ajoute une piste par instrument de chaque fichier MIDI.
@@ -1027,9 +1047,9 @@ impl App {
         let project = &self.document.project;
         // Un export où il manque des sons doit être refusé, pas incomplet.
         let missing = project
-            .clips()
-            .find(|clip| self.media.has_failed(&clip.source))
-            .map(|clip| file_name(&clip.source));
+            .files()
+            .find(|path| self.media.has_failed(path))
+            .map(file_name);
         if let Some(name) = missing {
             self.fail(format!(
                 "Export refusé : {name} est illisible ou introuvable."
@@ -1050,10 +1070,7 @@ impl App {
         else {
             return;
         };
-        if project
-            .clips()
-            .any(|clip| !clip.is_midi() && clip.source == path)
-        {
+        if project.files().any(|used| used == path) {
             self.fail("Export refusé : ce fichier est utilisé par le projet.");
             return;
         }
@@ -1797,6 +1814,11 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.session.is_some() {
+            for track in &self.document.project.tracks {
+                if let Some(kit) = &track.kit {
+                    self.media.prepare(kit);
+                }
+            }
             let errors = self.media.poll(&ctx);
             if !errors.is_empty() {
                 self.fail(errors.join(" · "));
@@ -1820,7 +1842,8 @@ impl eframe::App for App {
             if self.recording.is_some() {
                 self.fail("Arrêtez d'abord l'enregistrement.");
             } else {
-                self.receive_files(&ctx, dropped);
+                let others = self.drop_on_kit(&ctx, dropped);
+                self.receive_files(&ctx, others);
             }
         }
 
@@ -1858,6 +1881,7 @@ impl eframe::App for App {
                         ui,
                         &mut self.document.project,
                         &mut self.plugins,
+                        &self.media,
                         status.playhead,
                     )
                 })

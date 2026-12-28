@@ -18,6 +18,7 @@ use crate::metronome::Metronome;
 use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
+use crate::sampler::Bank;
 use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
@@ -78,6 +79,12 @@ pub enum Command {
     SetInstrument {
         track: usize,
         settings: Option<SynthSettings>,
+    },
+    /// Contenu de l'échantillonneur, qui joue à la place du synthétiseur. `None` : le
+    /// synthétiseur revient.
+    SetBank {
+        track: usize,
+        bank: Option<Arc<Bank>>,
     },
     /// Installe ou retire l'instrument externe d'une piste.
     SetInstrumentPlugin {
@@ -183,6 +190,7 @@ impl Command {
 enum Retired {
     Playlist(Arc<Playlist>),
     Tempo(Arc<TempoMap>),
+    Bank(Arc<Bank>),
     Plugin(Box<dyn Plugin>),
     Monitor(Box<MonitorSource>),
     Automation(Box<Automation>),
@@ -381,6 +389,7 @@ impl EngineHandle {
             match retired {
                 Retired::Playlist(playlist) => drop(playlist),
                 Retired::Tempo(tempo) => drop(tempo),
+                Retired::Bank(bank) => drop(bank),
                 Retired::Plugin(plugin) => drop(plugin),
                 Retired::Monitor(source) => drop(source),
                 Retired::Automation(automation) => drop(automation),
@@ -525,7 +534,19 @@ impl AudioProcessor {
             .set_starved(lacking && (silent || !self.transport.is_recording()));
     }
 
+    /// Rend à l'UI les contenus d'échantillonneur que plus rien ne joue.
+    fn collect_banks(&mut self) {
+        for index in 0..self.tracks.len() {
+            if self.garbage.is_full() {
+                return;
+            }
+            let unused = self.tracks[index].sampler.take_unused();
+            self.retire(unused.map(Retired::Bank));
+        }
+    }
+
     fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        self.collect_banks();
         self.run_commands();
         self.play_live();
         self.check_disk();
@@ -681,6 +702,7 @@ impl AudioProcessor {
         let (bar_start, bar) = section.bar_at(quarters);
         let state = PlayState {
             playing: source.is_some(),
+            ended: self.transport.has_ended(),
             position,
             tempo: section.tempo,
             signature: section.signature,
@@ -815,10 +837,18 @@ impl AudioProcessor {
                 self.monitor_leaving = true;
                 return;
             }
+            if let Command::SetBank { track, .. } = next {
+                let track = self.tracks.get_mut(*track);
+                if track.is_some_and(|track| !track.sampler.make_room()) {
+                    // Le temps que l'ancien contenu se taise et soit repris.
+                    return;
+                }
+            }
             let replaces = matches!(
                 next,
                 Command::SetPlaylist { .. }
                     | Command::SetTempo(_)
+                    | Command::SetBank { .. }
                     | Command::SetMonitor(_)
                     | Command::SetAutomation { .. }
                     | Command::SetSpace { .. }
@@ -934,6 +964,13 @@ impl AudioProcessor {
                 }
                 self.update_end();
             }
+            Command::SetBank { track, bank } => match self.tracks.get_mut(track) {
+                Some(track) => {
+                    track.set_bank(bank);
+                    self.collect_banks();
+                }
+                None => self.retire(bank.map(Retired::Bank)),
+            },
             Command::SetInstrumentPlugin { track, plugin } => {
                 let before = self.stage_latencies(None);
                 let retired = match self.tracks.get_mut(track) {

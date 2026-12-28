@@ -7,6 +7,7 @@ use crate::dsp::{Smoother, fader_gain};
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
 use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
+use crate::sampler::{Bank, Sampler};
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
@@ -54,6 +55,8 @@ impl Mix {
 pub(crate) struct Track {
     playlist: Option<Arc<Playlist>>,
     synth: Synth,
+    /// Remplace le synthétiseur quand il a un contenu.
+    pub sampler: Sampler,
     /// Faux : la piste attend un instrument externe et ne joue pas sans lui.
     uses_synth: bool,
     /// Remplace le synthétiseur.
@@ -87,6 +90,7 @@ impl Track {
         Self {
             playlist: None,
             synth: Synth::new(sample_rate),
+            sampler: Sampler::new(sample_rate),
             uses_synth: true,
             instrument: None,
             sequencer: Sequencer::new(),
@@ -129,6 +133,17 @@ impl Track {
         self.update_end();
     }
 
+    /// Change le contenu de l'échantillonneur, dont l'ancien doit avoir été repris.
+    pub fn set_bank(&mut self, bank: Option<Arc<Bank>>) {
+        if self.sampler.is_on() != bank.is_some() {
+            self.synth.silence();
+            self.synth.rest();
+            self.sampler.rest();
+            self.controls.reset();
+        }
+        self.sampler.set_bank(bank);
+    }
+
     /// Installe ou retire un instrument externe et rend l'ancien, à ne pas détruire
     /// sur le thread audio.
     #[must_use]
@@ -139,6 +154,8 @@ impl Track {
         self.sequencer.reset();
         self.synth.silence();
         self.synth.rest();
+        self.sampler.silence();
+        self.sampler.rest();
         self.controls.reset();
         self.sounding = false;
         self.channel.forget_params();
@@ -153,6 +170,8 @@ impl Track {
     pub fn play_note(&mut self, pitch: u8, velocity: f32) {
         if self.instrument.is_some() {
             self.sequencer.play(pitch, velocity);
+        } else if self.sampler.is_on() {
+            self.sampler.play(pitch, velocity);
         } else if self.uses_synth {
             self.synth.play(pitch, velocity);
         }
@@ -160,6 +179,7 @@ impl Track {
 
     pub fn stop_note(&mut self, pitch: u8) {
         self.sequencer.stop(pitch);
+        self.sampler.stop(pitch);
         self.synth.stop(pitch);
     }
 
@@ -270,7 +290,7 @@ impl Track {
 
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
-        if self.synth.is_active() || self.sounding || self.monitored {
+        if self.synth.is_active() || self.sampler.is_active() || self.sounding || self.monitored {
             return;
         }
         self.channel.settle();
@@ -283,6 +303,7 @@ impl Track {
     /// Vrai si une note, un effet ou un plugin peut s'entendre sans la timeline.
     pub fn is_ringing(&self) -> bool {
         self.synth.is_active()
+            || self.sampler.is_active()
             || self.monitored
             || self.instrument.is_some()
             || self.channel.is_ringing()
@@ -333,6 +354,10 @@ impl Track {
             instrument.process(state, events, in_left, in_right);
             self.sounding = is_audible(in_left, in_right);
             self.sounding
+        } else if self.sampler.is_on() || self.sampler.is_active() {
+            let timeline = source.map(|source| (notes, source.position, source.fades));
+            self.sampler
+                .render(timeline, state.ended, controls, in_left, in_right)
         } else if self.uses_synth {
             let timeline = source.map(|source| (notes, source.position, source.fades));
             let played = self.synth.render(timeline, controls, in_left);

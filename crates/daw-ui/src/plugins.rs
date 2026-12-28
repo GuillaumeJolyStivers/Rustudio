@@ -8,6 +8,7 @@ use eframe::egui::{
     Align, Button, ComboBox, Context, Id, Layout, RichText, ScrollArea, Slider, Ui, Window, vec2,
 };
 
+use crate::kit::Kit;
 use crate::project::{PluginSlot, Project};
 use crate::settings::{Settings, plugin_cache};
 
@@ -289,17 +290,31 @@ impl Plugins {
         });
     }
 
-    /// Choix de l'instrument d'une piste MIDI ; `None` : le synthétiseur intégré.
-    pub fn instrument(&mut self, ui: &mut Ui, slot: &mut Option<PluginSlot>, next_id: u64) {
-        const BUILT_IN: &str = "Synthé intégré";
-        let current = slot.as_ref().map_or(BUILT_IN, |slot| slot.name.as_str());
+    /// Choix de l'instrument d'une piste MIDI. Sans plugin ni kit : le synthétiseur
+    /// intégré.
+    pub fn instrument(
+        &mut self,
+        ui: &mut Ui,
+        slot: &mut Option<PluginSlot>,
+        kit: &mut Option<Kit>,
+        next_id: u64,
+    ) {
+        const SYNTH: &str = "Synthé intégré";
+        const SAMPLER: &str = "Échantillonneur";
+        let built_in = if kit.is_some() { SAMPLER } else { SYNTH };
+        let current = slot.as_ref().map_or(built_in, |slot| slot.name.as_str());
         let mut chosen = None;
         ComboBox::from_id_salt("instrument-plugin")
             .selected_text(current)
             .width(130.0)
             .truncate()
             .show_ui(ui, |ui| {
-                if ui.selectable_label(slot.is_none(), BUILT_IN).clicked() {
+                if ui.selectable_label(current == SYNTH, SYNTH).clicked() {
+                    *kit = None;
+                    chosen = Some(None);
+                }
+                if ui.selectable_label(current == SAMPLER, SAMPLER).clicked() {
+                    kit.get_or_insert_default();
                     chosen = Some(None);
                 }
                 ui.separator();

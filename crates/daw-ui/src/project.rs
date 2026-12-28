@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
+use crate::kit::Kit;
 use crate::media::{LoadedAudio, file_name};
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
@@ -36,7 +37,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
 /// 6 : contrôleurs MIDI. 7 : automation.
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
-const FILE_VERSION: u32 = 9;
+/// 10 : échantillonneur.
+const FILE_VERSION: u32 = 10;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -277,7 +279,10 @@ pub struct Track {
     /// Présent seulement pour une piste MIDI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument: Option<SynthSettings>,
-    /// Joue les notes à la place du synthétiseur intégré.
+    /// Échantillonneur, à la place du synthétiseur intégré.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<Kit>,
+    /// Joue les notes à la place des instruments intégrés.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_plugin: Option<PluginSlot>,
     /// Avant les effets intégrés, dans l'ordre.
@@ -547,6 +552,23 @@ impl Placement<'_> {
 impl Project {
     pub fn clips(&self) -> impl Iterator<Item = &Clip> {
         self.tracks.iter().flat_map(|track| &track.clips)
+    }
+
+    /// Fichiers audio du projet, avec répétitions.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        let clips = self.clips().filter(|clip| !clip.is_midi());
+        let kits = self.tracks.iter().filter_map(|track| track.kit.as_ref());
+        clips
+            .map(|clip| clip.source.as_path())
+            .chain(kits.flat_map(Kit::files))
+    }
+
+    fn files_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        self.tracks.iter_mut().flat_map(|track| {
+            let clips = track.clips.iter_mut().filter(|clip| !clip.is_midi());
+            let kit = track.kit.iter_mut().flat_map(Kit::files_mut);
+            clips.map(|clip| &mut clip.source).chain(kit)
+        })
     }
 
     pub fn end(&self) -> f64 {
@@ -974,6 +996,7 @@ impl Project {
                 track.name = source.name.clone().unwrap_or_else(|| name.to_owned());
                 if source.drums {
                     track.name.push_str(" (percussions)");
+                    track.kit = Some(Kit::drums());
                 }
                 track.clips.push(clip);
             }
@@ -1139,11 +1162,11 @@ impl Project {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let folder = path.parent().unwrap_or(Path::new(""));
         let mut project = self.clone();
-        for clip in project.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-            if let Ok(relative) = clip.source.strip_prefix(folder)
+        for source in project.files_mut() {
+            if let Ok(relative) = source.strip_prefix(folder)
                 && let Some(relative) = relative.to_str()
             {
-                clip.source = relative.replace('\\', "/").into();
+                *source = relative.replace('\\', "/").into();
             }
         }
         let file = ProjectFile {
@@ -1218,6 +1241,13 @@ impl Project {
             track.instrument = track.instrument.map(SynthSettings::sanitized);
             if track.instrument.is_none() {
                 track.instrument_plugin = None;
+                track.kit = None;
+            }
+            if let Some(kit) = &mut track.kit {
+                kit.sanitize();
+                for path in kit.files_mut() {
+                    *path = folder.join(&*path);
+                }
             }
             track.plugins.truncate(MAX_PLUGINS);
             track.output = track.output.filter(|bus| *bus < bus_count);
@@ -1943,6 +1973,10 @@ pub mod tests {
         original.tracks[0].clips[0].source = before.join("audio").join("voix.wav");
         let elsewhere = std::env::temp_dir().join("ailleurs.wav");
         original.tracks[0].clips[1].source = elsewhere.clone();
+        original.add_midi_track();
+        let mut kit = Kit::drums();
+        kit.add(vec![before.join("audio").join("kick.wav")], Some(36));
+        original.tracks[1].kit = Some(kit);
         original.save(&before.join("a.rustudio")).unwrap();
         // Une seconde sauvegarde remplace la première.
         original.save(&before.join("a.rustudio")).unwrap();
@@ -1955,6 +1989,9 @@ pub mod tests {
         assert_eq!(files, 1, "aucun fichier partiel");
         let sources: Vec<_> = loaded.clips().map(|clip| clip.source.clone()).collect();
         assert_eq!(sources, [after.join("audio/voix.wav"), elsewhere]);
+        let kit = loaded.tracks[1].kit.as_ref().unwrap();
+        assert!(kit.files().eq([after.join("audio/kick.wav")]));
+        assert_eq!(kit.pads.len(), Kit::drums().pads.len());
         assert_eq!((loaded.tempo, loaded.tracks[0].pan), (98.5, -0.25));
     }
 

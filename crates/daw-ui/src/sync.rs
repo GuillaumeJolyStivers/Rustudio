@@ -11,6 +11,7 @@ use daw_core::{
 };
 
 use crate::automation;
+use crate::kit::Pad;
 use crate::media::Media;
 use crate::project::{Bus, Clip, Project, Track, fader_gain};
 
@@ -22,6 +23,8 @@ struct SentTrack {
     ready: Vec<bool>,
     /// L'instrument est un plugin, même absent : le synthétiseur se tait.
     external: bool,
+    /// Sons du kit prêts lors de l'envoi.
+    sounds: Vec<bool>,
     curves: Vec<AutomationLane>,
     /// La mémoire de l'écho et de la réverbération est en place.
     space: bool,
@@ -99,6 +102,14 @@ impl EngineSync {
                 send(instrument_command(index, track))?;
                 sent.settings.instrument = track.instrument;
                 sent.external = external;
+            }
+            let kit = track.kit.as_ref().filter(|_| !external);
+            let is_ready = |pad: &Pad| media.sound(&pad.sound).is_some();
+            let ready = kit.iter().flat_map(|kit| kit.pads.iter().map(is_ready));
+            if kit != sent.settings.kit.as_ref() || !ready.clone().eq(sent.sounds.iter().copied()) {
+                send(bank_command(index, track, media))?;
+                sent.sounds = ready.collect();
+                sent.settings.kit = kit.cloned();
             }
             if track.gain_db != sent.settings.gain_db {
                 send(gain_command(index, track))?;
@@ -186,6 +197,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         commands.extend([
             playlist_command(index, track, media, sample_rate),
             instrument_command(index, track),
+            bank_command(index, track, media),
             gain_command(index, track),
             pan_command(index, track),
             mute_command(index, track),
@@ -251,6 +263,16 @@ fn instrument_command(track: usize, settings: &Track) -> Command {
             .instrument_plugin
             .is_none()
             .then(|| settings.instrument.unwrap_or_default()),
+    }
+}
+
+/// Un plugin, même absent, fait taire l'échantillonneur.
+fn bank_command(track: usize, settings: &Track, media: &Media) -> Command {
+    let kit = settings.kit.as_ref();
+    let kit = kit.filter(|_| settings.instrument_plugin.is_none());
+    Command::SetBank {
+        track,
+        bank: kit.map(|kit| kit.bank(media)),
     }
 }
 
@@ -322,6 +344,7 @@ mod tests {
     use super::*;
     use crate::automation::Target;
     use crate::curve::Point;
+    use crate::kit::Kit;
     use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
     use crate::project::{GAIN_FLOOR_DB, LoopRange, Note};
@@ -474,6 +497,29 @@ mod tests {
         let first = output.iter().position(|sample| sample.abs() > 0.01);
         assert!((36_000..36_010).contains(&first.unwrap()));
         assert!(output.iter().all(|sample| sample.abs() < 0.9), "limité");
+    }
+
+    #[test]
+    fn a_kit_waits_for_its_sounds_and_yields_to_a_plugin() {
+        let mut media = Media::default();
+        media.set_sample_rate(48_000);
+        let mut project = Project::default();
+        project.add_midi_track();
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        let mut kit = Kit::default();
+        kit.add(vec!["kick.wav".into()], Some(36));
+        project.tracks[0].kit = Some(kit);
+        let is_bank = |sent: &[Command], full: bool| matches!(sent, [Command::SetBank { bank, .. }] if bank.is_some() == full);
+        assert!(is_bank(&changes(&mut sync, &project, &media, true), true));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 480]), 48_000);
+        media.insert(Path::new("kick.wav"), audio);
+        assert!(is_bank(&changes(&mut sync, &project, &media, true), true));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+        project.tracks[0].kit = None;
+        assert!(is_bank(&changes(&mut sync, &project, &media, true), false));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
     }
 
     #[test]

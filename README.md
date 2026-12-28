@@ -21,6 +21,8 @@ mixage, effets, plugins CLAP et enregistrement.
   enregistrés, puis dessinés sous les notes. Quantification.
 - **Tempo** : toutes les mesures, changements de tempo et de mesure en cours de route, avec
   un clic droit sur la règle.
+- **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
+  intégrée.
 - **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs. Égaliseur,
   compresseur, écho et réverbération par tranche ; limiteur sur le mixage général.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une

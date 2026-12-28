@@ -13,6 +13,7 @@ mod channel;
 mod clip;
 mod control;
 mod disk;
+mod drums;
 pub mod dsp;
 pub mod effects;
 mod engine;
@@ -24,6 +25,7 @@ mod monitor;
 mod offline;
 mod playlist;
 mod plugin;
+mod sampler;
 mod space;
 mod streaming;
 pub mod synth;
@@ -37,6 +39,7 @@ pub use control::{
     BEND_SEMITONES, ControlEvent, ControlPoint, ControlValues, Controller, controls_at_rest,
 };
 pub use disk::SampleSource;
+pub use drums::Drum;
 pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
     MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine,
@@ -50,6 +53,7 @@ pub use playlist::{Playlist, Region, fade_curve};
 pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
+pub use sampler::{Bank, Zone};
 pub use space::Space;
 pub use tempo::{
     DEFAULT_TEMPO, GridLine, LineKind, MAX_TEMPO, MAX_TEMPO_MARKS, MIN_TEMPO, MusicalPosition,

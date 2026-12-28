@@ -3,9 +3,11 @@
 mod app;
 mod audio_panel;
 mod automation;
+mod cursor;
 mod curve;
 mod detail;
 mod document;
+mod kit;
 mod media;
 mod mixer;
 mod peak_meter;

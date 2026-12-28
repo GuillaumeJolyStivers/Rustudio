@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use daw_core::AudioClip;
+use daw_core::{AudioClip, Drum};
 use daw_io::load_clip;
 use eframe::egui::Context;
 
 use crate::detail::{Detail, Window};
+use crate::kit::{Kit, Sound};
 use crate::waveform::{BASE_BIN, Extent, Waveform, WaveformBuilder};
 
 /// Décodages simultanés : au-delà, le disque sature.
@@ -105,6 +106,8 @@ enum Source {
 pub struct Media {
     sample_rate: u32,
     sources: HashMap<PathBuf, Source>,
+    /// Sons calculés de la batterie intégrée.
+    drums: HashMap<Drum, Arc<AudioClip>>,
 }
 
 impl Media {
@@ -116,6 +119,7 @@ impl Media {
             for source in self.sources.values_mut() {
                 *source = Source::Queued;
             }
+            self.drums.clear();
         }
     }
 
@@ -128,6 +132,34 @@ impl Media {
         if matches!(source, Source::Failed) {
             *source = Source::Queued;
         }
+    }
+
+    /// Prépare les sons d'un kit. Sans effet sur ceux qui sont déjà là ou qui ont
+    /// échoué ; à appeler souvent.
+    pub fn prepare(&mut self, kit: &Kit) {
+        for pad in &kit.pads {
+            match &pad.sound {
+                Sound::File(path) => {
+                    if !self.sources.contains_key(path) {
+                        self.request(path);
+                    }
+                }
+                Sound::Drum(drum) => {
+                    let rate = self.sample_rate;
+                    let sound = self.drums.entry(*drum);
+                    sound.or_insert_with(|| Arc::new(drum.render(rate)));
+                }
+            }
+        }
+    }
+
+    /// Son d'un kit, s'il est prêt et assez court pour être joué ainsi.
+    pub fn sound(&self, sound: &Sound) -> Option<Arc<AudioClip>> {
+        let clip = match sound {
+            Sound::File(path) => &self.get(path)?.clip,
+            Sound::Drum(drum) => self.drums.get(drum)?,
+        };
+        clip.samples().is_some().then(|| Arc::clone(clip))
     }
 
     /// Oublie tous les fichiers.
