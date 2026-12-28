@@ -143,6 +143,15 @@ pub struct Waveform {
 }
 
 impl Waveform {
+    /// Crête sur `frames`, à une case de [`BASE_BIN`] près. Parcourt tout.
+    pub fn peak(&self, frames: Range<usize>) -> f32 {
+        let bins = &self.levels[0];
+        let end = frames.end.div_ceil(BASE_BIN).min(bins.len());
+        let start = (frames.start / BASE_BIN).min(end);
+        let extents = bins[start..end].iter().copied().map(Extent::from);
+        extents.fold(0.0, |peak, extent| peak.max(extent.max).max(-extent.min))
+    }
+
     /// Extrêmes sur `frames`, arrondi aux cases qui le recouvrent : sous
     /// [`BASE_BIN`], mieux vaut lire les échantillons. `None` hors du clip.
     pub fn extent(&self, frames: Range<usize>) -> Option<Extent> {

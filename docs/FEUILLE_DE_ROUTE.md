@@ -27,6 +27,7 @@
 | 21. Échantillonneur | Un fichier audio par touche, ou transposé sur une étendue ; dépôt sur la touche voulue, groupes qui se coupent, batterie intégrée calculée et choisie d'office pour les percussions des `.mid`. Reste à valider : un vrai dépôt à la souris |
 | 22. Grands projets | 128 pistes et 16 bus ; pistes déplacées en tirant leur nom ; gel d'une piste, remplacée par son rendu audio et dégelée dès qu'on la modifie. 64 pistes égalisées et compressées, dont 40 lues sur le disque, jouent sans coupure |
 | 23. Distribution | Installateur Windows sans droits d'administrateur, projets ouverts par un double-clic ; paquet Debian et archive Linux (glibc 2.35) ; image disque macOS pour puces Apple et Intel ; icône et licences des dépendances. Paquets non signés |
+| 24. Confort quotidien | Dix projets récents ; repères nommés au-dessus de la règle, qui suivent les mesures ; gain, normalisation à -1 dB et inversion par clip ; fichiers rassemblés à côté du projet, sons des kits et rendus gelés compris. Un projet rassemblé, déplacé sans ses originaux, s'ouvre complet |
 
 ## À valider avec du vrai matériel
 
@@ -50,7 +51,6 @@ autres systèmes. Chaque groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.2 : finir un morceau** | | |
-| 24. Confort quotidien | Projets récents, repères nommés sur la règle, gain par clip, normaliser et inverser un clip, rassembler tous les fichiers d'un projet dans son dossier | Un projet rassemblé puis déplacé sur un autre PC s'ouvre complet |
 | 25. Export complet | Tout, la boucle ou la sélection ; une piste ou un bus par fichier ; WAV 16, 24 et 32 bits, FLAC ; niveau visé en LUFS ; export en `.mid` | Les fichiers séparés, additionnés, redonnent un mixage sans effet de bus ni limiteur |
 | 26. Prises | Enregistrer en boucle en gardant chaque passage, choisir le meilleur par morceaux, n'enregistrer qu'entre deux points, plusieurs pistes à la fois | Quatre passages en boucle donnent quatre prises calées, et un montage sans clic |
 | **Version 0.3 : façonner le son** | | |
@@ -63,8 +63,6 @@ autres systèmes. Chaque groupe donne une version publiée.
 
 Points délicats connus :
 
-- **24** : rassembler copie aussi les sons des kits et les rendus gelés, sans jamais toucher
-  aux originaux ; deux fichiers de même nom doivent rester distincts.
 - **25** : les départs vers un bus commun sont à répartir. Chaque piste exportée emporte sa
   part de réverbération ou non : c'est un choix à montrer à l'utilisateur.
 - **26** : `AudioInput` écrit aujourd'hui un seul fichier, pour une seule piste armée. Une
@@ -98,6 +96,9 @@ Points délicats connus :
 - Une piste gelée garde tout son contenu ; `Track::played` donne au moteur ce qu'il joue à
   la place. `Project::thaw_changed` la dégèle si son rendu ne vaut plus : un nouveau
   réglage placé avant le volume doit entrer dans `Track::renders_like`.
+- Rassembler (`collect.rs`) ne touche jamais aux originaux. Le projet n'adopte les copies
+  qu'une fois chargées, et `Document::relocate` les adopte aussi dans l'historique. Tout
+  nouveau type de fichier doit figurer dans `Project::files` et `files_mut`.
 - Un kit joue des sons entièrement en mémoire (30 secondes au plus). Changer un `Bank` ne
   coupe pas les sons communs aux deux ; l'ancien revient à l'interface une fois muet.
 - Pendant un dépôt, seul Windows donne la place de la souris (`cursor.rs`) ; ailleurs, les

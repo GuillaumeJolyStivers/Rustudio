@@ -3,6 +3,7 @@
 mod app;
 mod audio_panel;
 mod automation;
+mod collect;
 mod cursor;
 mod curve;
 mod detail;

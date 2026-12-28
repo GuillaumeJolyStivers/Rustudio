@@ -10,7 +10,10 @@ mixage, effets, plugins CLAP et enregistrement.
 ## Fonctions
 
 - **Timeline** : 128 pistes à réordonner ou à geler, déplacer, rogner, couper, dupliquer, fondus, boucle,
-  annulation sur 200 étapes.
+  annulation sur 200 étapes. Clic droit sur un clip audio : gain, normalisation, phase.
+- **Repères** : endroits nommés au-dessus de la règle, à cliquer, tirer ou renommer.
+- **Projet** : projets récents ; « Rassembler les fichiers » copie à côté du projet tous les
+  sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
 - **Enregistrement** : micro, avec mesure et compensation de la latence, écoute à travers
   la piste armée, et décompte d'une mesure.
@@ -82,6 +85,8 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | R | Enregistrer sur la piste armée |
 | L / Ctrl+L | Activer la boucle / boucler sur la sélection |
 | M | Métronome |
+| Maj+M | Poser un repère à la tête de lecture |
+| Ctrl+← / Ctrl+→ | Repère précédent / suivant |
 | Q | Quantifier les notes sur la grille |
 | S | Scinder à la tête de lecture |
 | Ctrl+D | Dupliquer |

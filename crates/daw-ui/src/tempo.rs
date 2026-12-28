@@ -66,6 +66,10 @@ pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64) {
         }
         ui.end_row();
     });
+    if ui.button("Poser un repère ici").clicked() {
+        project.add_marker(map.seconds(at));
+        ui.close();
+    }
     if project.changes.iter().any(|mark| mark.is_at(at))
         && ui.button("Supprimer ce changement").clicked()
     {

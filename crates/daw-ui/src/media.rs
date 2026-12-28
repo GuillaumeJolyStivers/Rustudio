@@ -55,6 +55,17 @@ impl LoadedAudio {
         }
     }
 
+    /// Crête de `frames`, tous canaux confondus.
+    pub fn peak(&self, frames: Range<usize>) -> f32 {
+        let Some((left, right)) = self.clip.samples() else {
+            return self.waveform.peak(frames);
+        };
+        let end = frames.end.min(left.len());
+        let range = frames.start.min(end)..end;
+        let samples = left[range.clone()].iter().chain(&right[range]);
+        samples.fold(0.0, |peak, sample| peak.max(sample.abs()))
+    }
+
     pub fn duration(&self) -> f64 {
         self.clip.frames() as f64 / f64::from(self.sample_rate)
     }
@@ -163,6 +174,11 @@ impl Media {
             Sound::Drum(drum) => self.drums.get(drum)?,
         };
         clip.samples().is_some().then(|| Arc::clone(clip))
+    }
+
+    /// Oublie un fichier.
+    pub fn forget(&mut self, path: &Path) {
+        self.sources.remove(path);
     }
 
     /// Oublie tous les fichiers.

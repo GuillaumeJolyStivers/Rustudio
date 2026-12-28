@@ -17,7 +17,12 @@ pub struct Settings {
     pub plugin_folders: Vec<PathBuf>,
     #[serde(default)]
     pub audio: AudioChoice,
+    /// Projets ouverts ou enregistrés, du plus récent au plus ancien.
+    #[serde(default)]
+    pub recent: Vec<PathBuf>,
 }
+
+const MAX_RECENT: usize = 10;
 
 impl Settings {
     /// Réglages enregistrés, ou ceux par défaut s'ils manquent ou sont illisibles.
@@ -28,6 +33,13 @@ impl Settings {
     pub fn save(&self) -> Result<(), String> {
         let path = file().ok_or("dossier des réglages introuvable")?;
         self.write(&path)
+    }
+
+    /// Met un projet en tête des récents.
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|known| known != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(MAX_RECENT);
     }
 
     fn read(path: &Path) -> Self {
@@ -93,6 +105,19 @@ fn folder() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_projects_are_listed_once() {
+        let mut settings = Settings::default();
+        for number in 0..12 {
+            settings.remember(Path::new(&format!("{number}.rustudio")));
+        }
+        settings.remember(Path::new("5.rustudio"));
+        let names: Vec<_> = settings.recent.iter().map(|path| path.to_str()).collect();
+        assert_eq!(names.len(), MAX_RECENT);
+        assert_eq!(names[..2], [Some("5.rustudio"), Some("11.rustudio")]);
+        assert_eq!(names.iter().filter(|name| **name == names[0]).count(), 1);
+    }
 
     #[test]
     fn latencies_are_kept_per_device_pair() {

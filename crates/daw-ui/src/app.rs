@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 
 use crate::audio_panel::AudioPanel;
+use crate::collect;
 use crate::cursor;
 use crate::document::Document;
 use crate::media::{Media, file_name};
@@ -68,6 +69,13 @@ struct Freezing {
     source: Box<Project>,
     path: PathBuf,
     /// `None` : rendu fini, le fichier se charge.
+    result: Option<Receiver<Result<(), String>>>,
+}
+
+/// Fichiers en cours de copie dans le dossier du projet.
+struct Collecting {
+    copies: Vec<collect::Copy>,
+    /// `None` : copies finies, elles se chargent.
     result: Option<Receiver<Result<(), String>>>,
 }
 
@@ -132,11 +140,17 @@ enum Action {
     AddMidiTrack,
     AudioDevices,
     About,
+    OpenRecent(usize),
+    ForgetRecent,
+    Collect,
+    AddMarker,
+    PreviousMarker,
+    NextMarker,
 }
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 17] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 20] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -147,6 +161,9 @@ const SHORTCUTS: [(Modifiers, Key, Action); 17] = [
         Key::Z,
         Action::Redo,
     ),
+    (Modifiers::SHIFT, Key::M, Action::AddMarker),
+    (Modifiers::COMMAND, Key::ArrowLeft, Action::PreviousMarker),
+    (Modifiers::COMMAND, Key::ArrowRight, Action::NextMarker),
     (Modifiers::COMMAND, Key::S, Action::Save),
     (Modifiers::COMMAND, Key::O, Action::Open),
     (Modifiers::COMMAND, Key::N, Action::New),
@@ -219,6 +236,7 @@ pub struct App {
     master_meter: PeakMeter,
     export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
     freezing: Option<Freezing>,
+    collecting: Option<Collecting>,
     /// Question « enregistrer avant de… ? » affichée.
     confirm: Option<Leave>,
     /// `None` : aucun dossier où écrire.
@@ -265,6 +283,7 @@ impl App {
             master_meter: PeakMeter::new(now),
             export: None,
             freezing: None,
+            collecting: None,
             confirm: None,
             recovery: None,
             orphans: Vec::new(),
@@ -531,6 +550,8 @@ impl App {
                 length: audio.duration(),
                 fade_in: 0.0,
                 fade_out: 0.0,
+                gain_db: 0.0,
+                inverted: false,
                 source: path.clone(),
                 notes: None,
                 curves: Vec::new(),
@@ -568,8 +589,16 @@ impl App {
                     return;
                 };
                 match Document::open(path.clone()) {
-                    Ok(document) => self.replace_document(document),
-                    Err(error) => self.fail(format!("{} : {error}", file_name(&path))),
+                    Ok(document) => {
+                        self.replace_document(document);
+                        self.remember(&path);
+                    }
+                    Err(error) => {
+                        self.fail(format!("{} : {error}", file_name(&path)));
+                        if !path.exists() {
+                            self.settings.recent.retain(|known| *known != path);
+                        }
+                    }
                 }
             }
             Leave::Quit => {
@@ -587,6 +616,7 @@ impl App {
         self.plugins.relocate(&mut self.document.project);
         self.imports.clear();
         self.freezing = None;
+        self.collecting = None;
         self.media.clear();
         for clip in self.document.project.clips() {
             if !clip.is_midi() {
@@ -621,11 +651,97 @@ impl App {
         match self.document.save(path.clone()) {
             Ok(()) => {
                 self.notice = Some(Notice::Info(format!("Enregistré : {}", path.display())));
+                self.remember(&path);
                 true
             }
             Err(error) => {
                 self.fail(format!("Enregistrement impossible : {error}"));
                 false
+            }
+        }
+    }
+
+    fn remember(&mut self, path: &Path) {
+        self.settings.remember(path);
+        // Sans conséquence sur le projet : la liste sera seulement moins à jour.
+        let _ = self.settings.save();
+    }
+
+    /// Copie dans le dossier du projet, sur un thread de travail, les fichiers qu'il
+    /// va chercher ailleurs.
+    fn start_collect(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.collecting.is_some() || self.freezing.is_some() || self.media.pending() > 0 {
+            return Err("Attendez la fin du gel, de la copie ou du chargement.".to_owned());
+        }
+        let project = &self.document.project;
+        if let Some(path) = project.files().find(|path| self.media.has_failed(path)) {
+            let name = file_name(path);
+            return Err(format!("{name} est illisible ou introuvable."));
+        }
+        if self.document.path().is_none() && !self.save(false) {
+            return Err("Enregistrez d'abord le projet : les fichiers vont à côté.".to_owned());
+        }
+        let folder = self.document.path().and_then(Path::parent);
+        let folder = folder.unwrap_or(Path::new("")).to_owned();
+        let copies = collect::plan(self.document.project.files(), &folder);
+        if copies.is_empty() {
+            let text = "Tous les fichiers sont déjà dans le dossier du projet.";
+            self.notice = Some(Notice::Info(text.to_owned()));
+            return Ok(());
+        }
+        let (sender, receiver) = channel();
+        let (work, ctx) = (copies.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // Le récepteur a disparu si le projet a été fermé.
+            let _ = sender.send(collect::copy(&work));
+            ctx.request_repaint();
+        });
+        self.collecting = Some(Collecting {
+            copies,
+            result: Some(receiver),
+        });
+        self.notice = None;
+        Ok(())
+    }
+
+    /// Adopte les copies une fois toutes chargées : le son ne s'arrête pas.
+    fn finish_collect(&mut self) {
+        let Some(collecting) = &mut self.collecting else {
+            return;
+        };
+        if let Some(receiver) = &collecting.result {
+            let error = match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(TryRecvError::Disconnected) => Some("la copie s'est arrêtée".to_owned()),
+            };
+            if let Some(error) = error {
+                self.collecting = None;
+                self.fail(format!("Rien n'est rassemblé. {error}."));
+                return;
+            }
+            collecting.result = None;
+            for (_, copy) in &collecting.copies {
+                self.media.request(copy);
+            }
+        }
+        let mut copies = collecting.copies.iter().map(|(_, copy)| copy);
+        if copies.clone().any(|copy| self.media.has_failed(copy)) {
+            // L'erreur est déjà affichée ; le projet garde ses originaux.
+            self.collecting = None;
+        } else if copies.all(|copy| self.media.get(copy).is_some())
+            && let Some(Collecting { copies, .. }) = self.collecting.take()
+        {
+            self.document.relocate(&copies);
+            for (original, _) in &copies {
+                self.media.forget(original);
+            }
+            if self.save(false) {
+                let (count, folder) = (copies.len(), collect::FOLDER);
+                self.notice = Some(Notice::Info(format!(
+                    "Projet rassemblé : {count} fichier(s) copié(s) dans « {folder} »."
+                )));
             }
         }
     }
@@ -1336,6 +1452,34 @@ impl App {
             Action::Delete => project.remove_clips(selected),
             Action::AudioDevices => self.audio_panel.open(ctx),
             Action::About => self.about = true,
+            Action::OpenRecent(index) => {
+                if let Some(path) = self.settings.recent.get(index).cloned() {
+                    self.leave(ctx, Leave::Open(Some(path)));
+                }
+            }
+            Action::ForgetRecent => {
+                self.settings.recent.clear();
+                if let Err(error) = self.settings.save() {
+                    self.fail(format!("Réglages non enregistrés : {error}"));
+                }
+            }
+            Action::Collect => {
+                if let Err(error) = self.start_collect(ctx) {
+                    self.fail(error);
+                }
+            }
+            Action::AddMarker => project.add_marker(playhead),
+            // Un peu avant la tête de lecture : deux appuis de suite reculent de deux
+            // repères, même pendant la lecture.
+            Action::PreviousMarker => {
+                let time = project.marker_before(playhead - 0.3);
+                self.seek(time);
+            }
+            Action::NextMarker => {
+                if let Some(time) = project.marker_after(playhead + 1.0e-3) {
+                    self.seek(time);
+                }
+            }
             Action::AddTrack => project.add_track(),
             Action::AddMidiTrack => {
                 let map = project.tempo_map();
@@ -1346,6 +1490,13 @@ impl App {
                 // Prêt à recevoir des notes : quatre mesures, ouvertes.
                 self.timeline.opened = project.add_midi_clip(track, start, length);
             }
+        }
+    }
+
+    fn seek(&mut self, time: f64) {
+        if let Some(session) = &self.session {
+            let frame = time * f64::from(session.engine.sample_rate());
+            self.send([Command::Seek(frame.round() as u64)]);
         }
     }
 
@@ -1374,6 +1525,7 @@ impl App {
                 ui.close();
             }
         };
+        let mut recent = None;
         let project = &self.document.project;
         let has_clips = project.clips().next().is_some();
         // L'éditeur de notes sait s'il a quelque chose à faire.
@@ -1384,6 +1536,20 @@ impl App {
         ui.menu_button("Fichier", |ui| {
             item(ui, true, "Nouveau", "Ctrl+N", Action::New);
             item(ui, true, "Ouvrir…", "Ctrl+O", Action::Open);
+            ui.add_enabled_ui(!self.settings.recent.is_empty(), |ui| {
+                ui.menu_button("Projets récents", |ui| {
+                    for (index, path) in self.settings.recent.iter().enumerate() {
+                        let name = file_name(path);
+                        let button = ui.button(name).on_hover_text(path.to_string_lossy());
+                        if button.clicked() {
+                            recent = Some(Action::OpenRecent(index));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    item(ui, true, "Vider la liste", "", Action::ForgetRecent);
+                });
+            });
             item(ui, true, "Enregistrer", "Ctrl+S", Action::Save);
             item(ui, true, "Enregistrer sous…", "Ctrl+Maj+S", Action::SaveAs);
             ui.separator();
@@ -1394,6 +1560,9 @@ impl App {
                 "",
                 Action::Export,
             );
+            ui.separator();
+            let files = project.files().next().is_some();
+            item(ui, files, "Rassembler les fichiers", "", Action::Collect);
             ui.separator();
             item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
             ui.separator();
@@ -1455,6 +1624,7 @@ impl App {
                 "S",
                 Action::Split,
             );
+            item(ui, true, "Poser un repère", "Maj+M", Action::AddMarker);
             ui.separator();
             item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
             item(
@@ -1471,7 +1641,7 @@ impl App {
         if let Err(error) = result {
             self.fail(error);
         }
-        chosen
+        chosen.or(recent)
     }
 
     fn toolbar(&mut self, ui: &mut Ui, status: Status) -> Option<Action> {
@@ -1722,6 +1892,10 @@ impl App {
             if self.export.is_some() {
                 ui.spinner();
                 ui.label("Export en cours");
+            }
+            if self.collecting.is_some() {
+                ui.spinner();
+                ui.label("Copie des fichiers");
             }
             if let Some(freezing) = &self.freezing {
                 ui.spinner();
@@ -1977,6 +2151,7 @@ impl eframe::App for App {
         self.finish_imports();
         self.finish_export();
         self.finish_freeze();
+        self.finish_collect();
         if self.fit_when_loaded && self.media.pending() == 0 {
             self.fit_when_loaded = false;
             self.timeline.fit(self.document.project.end());
@@ -2078,9 +2253,8 @@ impl eframe::App for App {
             None => {}
         }
         self.send(request.commands);
-        if let (Some(time), Some(session)) = (seek.or(request.seek), &self.session) {
-            let frame = time * f64::from(session.engine.sample_rate());
-            self.send([Command::Seek(frame as u64)]);
+        if let Some(time) = seek.or(request.seek) {
+            self.seek(time);
         }
         if let Some(action) = shortcut.or(clicked) {
             self.run(&ctx, action, status.playhead);
@@ -2182,6 +2356,8 @@ fn take_clip(take: &RecordedTake, from: f64, id: u64) -> Option<Clip> {
         length,
         fade_in: 0.0,
         fade_out: 0.0,
+        gain_db: 0.0,
+        inverted: false,
     })
 }
 

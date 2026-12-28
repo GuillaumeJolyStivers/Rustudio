@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
+    Align2, Color32, CornerRadius, CursorIcon, DragValue, FontId, Id, InputState, Mesh, Painter,
     PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense, Shape,
     Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
@@ -15,7 +15,10 @@ use crate::curve::Point;
 use crate::media::{LoadedAudio, Media};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
-use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
+use crate::project::{
+    CLIP_GAIN_DB, Clip, LevelEdit, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project,
+    Selection,
+};
 use crate::strip::{self, Panel, TrackAction};
 use crate::tempo;
 
@@ -23,6 +26,10 @@ const STRIP_WIDTH: f32 = 230.0;
 /// Bande de la boucle, au-dessus des graduations.
 const LOOP_HEIGHT: f32 = 14.0;
 const RULER_HEIGHT: f32 = LOOP_HEIGHT + 24.0;
+const MARKER_HEIGHT: f32 = 17.0;
+/// Place d'un nom de repère, si le suivant est loin.
+const MARKER_WIDTH: f32 = 160.0;
+const MARKER: Color32 = Color32::from_rgb(80, 150, 200);
 const LANE_HEIGHT: f32 = 96.0;
 const FROZEN: Color32 = Color32::from_rgb(120, 190, 235);
 const CLIP_HEADER: f32 = 16.0;
@@ -247,6 +254,9 @@ pub struct Timeline {
     blank: Option<(usize, f64)>,
     /// Piste tirée par son nom.
     moving: Option<usize>,
+    /// Repère tiré, et l'écart entre la souris et lui.
+    marker_drag: Option<(usize, f64)>,
+    level_edit: Option<LevelEdit>,
     /// Piste à geler ou à dégeler.
     pub freeze: Option<(usize, bool)>,
 }
@@ -271,6 +281,8 @@ impl Timeline {
             opened: None,
             blank: None,
             moving: None,
+            marker_drag: None,
+            level_edit: None,
             freeze: None,
         }
     }
@@ -349,6 +361,12 @@ impl Timeline {
         self.selected.retain(|id| project.find(*id).is_some());
         automation::forget_missing(&mut self.curves, project);
 
+        if !project.markers.is_empty() {
+            let size = vec2(area.width(), MARKER_HEIGHT);
+            let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+            let bar = row.with_min_x(lanes.left());
+            seek = self.edit_markers(ui, bar, project);
+        }
         let (row, _) = ui.allocate_exact_size(vec2(area.width(), RULER_HEIGHT), Sense::hover());
         let header = row.with_min_x(lanes.left());
         let (loop_bar, ruler) = header.split_top_bottom_at_y(header.top() + LOOP_HEIGHT);
@@ -445,6 +463,14 @@ impl Timeline {
         let rows = lanes.with_min_y(ruler.bottom());
         self.apply_marquee(ui, rows, project);
         self.paint_loop_region(ui, rows, project.loop_range);
+        for marker in &project.markers {
+            let line = Stroke::new(1.0, MARKER.gamma_multiply(0.6));
+            ui.painter_at(rows)
+                .vline(self.x(rows, marker.time), rows.y_range(), line);
+        }
+        if let Some(edit) = self.level_edit.take() {
+            project.edit_levels(&self.selected, edit, media);
+        }
         if let Some((track, time)) = self.blank.take() {
             // Une mesure, celle où l'on a cliqué.
             let start = map.bar_before(time);
@@ -582,6 +608,76 @@ impl Timeline {
         if !down {
             self.drag = None;
         }
+    }
+
+    /// Bande des repères : cliquer y saute, glisser déplace, double-cliquer renomme.
+    fn edit_markers(&mut self, ui: &mut Ui, bar: Rect, project: &mut Project) -> Option<f64> {
+        ui.painter()
+            .rect_filled(bar, CornerRadius::ZERO, ui.visuals().faint_bg_color);
+        let (pointer, free, down) = ui.input(|input| {
+            (
+                input.pointer.latest_pos(),
+                input.modifiers.alt,
+                input.pointer.primary_down(),
+            )
+        });
+        if let (Some((index, offset)), Some(pointer)) = (self.marker_drag, pointer) {
+            let map = project.tempo_map();
+            let time = self.raw_time(bar, pointer.x) - offset;
+            if let Some(marker) = project.markers.get_mut(index) {
+                marker.time = if free { time } else { map.snap(time, None) }.max(0.0);
+            }
+        }
+        if !down {
+            self.marker_drag = None;
+        }
+        let times: Vec<_> = project.markers.iter().map(|marker| marker.time).collect();
+        let mut seek = None;
+        let mut removed = None;
+        for (index, marker) in project.markers.iter_mut().enumerate() {
+            // Le nom s'arrête au repère suivant.
+            let later = times.iter().filter(|time| **time > marker.time);
+            let next = later.map(|time| self.x(bar, *time));
+            let left = self.x(bar, marker.time);
+            let right = next.fold(left + MARKER_WIDTH, f32::min);
+            if right < bar.left() || left > bar.right() {
+                continue;
+            }
+            let place = bar.with_min_x(left).with_max_x(right);
+            let painter = ui.painter_at(bar);
+            painter.rect_filled(
+                place.with_max_x(right - 1.0),
+                2,
+                MARKER.gamma_multiply(0.35),
+            );
+            painter.vline(left, bar.y_range(), Stroke::new(2.0, MARKER));
+            let builder = UiBuilder::new()
+                .id_salt(("marker", index))
+                .max_rect(place.with_min_x((left + 4.0).min(right)));
+            let inner = &mut ui.new_child(builder);
+            inner.set_clip_rect(bar.intersect(ui.clip_rect()));
+            let hint = "Clic pour y aller, glisser pour déplacer, clic droit pour supprimer";
+            let Some(response) = strip::name(inner, &mut marker.name, hint) else {
+                continue;
+            };
+            if response.clicked() {
+                seek = Some(marker.time);
+            }
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+            {
+                self.marker_drag = Some((index, self.raw_time(bar, origin.x) - marker.time));
+            }
+            Popup::context_menu(&response).show(|ui| {
+                if ui.button("Supprimer le repère").clicked() {
+                    removed = Some(index);
+                }
+            });
+        }
+        if let Some(index) = removed {
+            project.markers.remove(index);
+        }
+        seek
     }
 
     /// Bande de la boucle : glisser dans le vide la trace, glisser la région la
@@ -1107,6 +1203,15 @@ impl Timeline {
                 DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
         }
+        if !clip.is_midi() {
+            if response.secondary_clicked() && !self.selected.contains(&clip.id) {
+                self.select(clip.id, false);
+            }
+            // Un réglage du gain ne ferme pas le menu.
+            Popup::context_menu(&response)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.level_edit = level_menu(ui, clip).or(self.level_edit));
+        }
         if response.dragged_by(PointerButton::Middle) {
             self.pan(f64::from(response.drag_delta().x));
         }
@@ -1174,6 +1279,12 @@ impl Timeline {
             StrokeKind::Inside,
         );
         let mut label = clip.label();
+        if clip.gain_db != 0.0 {
+            label.push_str(&format!("  {:+.1} dB", clip.gain_db));
+        }
+        if clip.inverted {
+            label.push_str("  inversé");
+        }
         let mut label_color = ui.visuals().strong_text_color();
         let audio = media.get(&clip.source);
         if audio.is_none() && !clip.is_midi() {
@@ -1286,8 +1397,9 @@ impl Timeline {
             let from = frame_at(x);
             let to = frame_at(x + 1.0).max(from + 1);
             if let Some(extent) = view.extent(from..to) {
-                let gain = clip.fade_gain(time_at(x + 0.5));
-                let (top, bottom) = (y(extent.max * gain), y(extent.min * gain));
+                let gain = clip.fade_gain(time_at(x + 0.5)) * clip.gain();
+                let (high, low) = (y(extent.max * gain), y(extent.min * gain));
+                let (top, bottom) = (high.min(low), high.max(low));
                 let bar = Rect::from_x_y_ranges(x..=x + 1.0, top..=bottom.max(top + 1.0));
                 mesh.add_colored_rect(bar, color);
             }
@@ -1367,6 +1479,42 @@ impl Timeline {
             .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
             .unwrap_or_else(|| tempo::nearest_bar(&map, self.raw_time(ruler, x)))
     }
+}
+
+/// Niveau d'un clip audio. Le réglage vaut pour tous les clips choisis.
+fn level_menu(ui: &mut Ui, clip: &Clip) -> Option<LevelEdit> {
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        ui.label("Gain");
+        let mut db = clip.gain_db;
+        let value = DragValue::new(&mut db)
+            .range(-CLIP_GAIN_DB..=CLIP_GAIN_DB)
+            .speed(0.1)
+            .fixed_decimals(1)
+            .suffix(" dB");
+        if ui.add(value).changed() {
+            edit = Some(LevelEdit::Shift(db - clip.gain_db));
+        }
+        if ui.button("0 dB").clicked() {
+            edit = Some(LevelEdit::Reset);
+        }
+    });
+    if ui
+        .button("Normaliser")
+        .on_hover_text("Amène la crête du clip à -1 dB")
+        .clicked()
+    {
+        edit = Some(LevelEdit::Normalize);
+    }
+    let mut inverted = clip.inverted;
+    if ui
+        .checkbox(&mut inverted, "Inverser la phase")
+        .on_hover_text("Pour deux micros qui s'annulent")
+        .clicked()
+    {
+        edit = Some(LevelEdit::Invert);
+    }
+    edit
 }
 
 fn loop_color(range: LoopRange) -> Color32 {
@@ -1511,6 +1659,25 @@ mod tests {
         assert_eq!((timeline.armed, editing), (Some(3), Some(Strip::Track(2))));
         timeline.renumber(&mut editing, |track| (track != 3).then_some(track));
         assert_eq!(timeline.armed, None);
+    }
+
+    #[test]
+    fn markers_are_clicked_and_dragged() {
+        let mut harness = Harness::new();
+        harness.project.add_marker(2.0);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        // La bande des repères passe au-dessus de la règle.
+        let y = 8.0 - RULER_HEIGHT;
+        assert_eq!(harness.gesture((2.1, y), (2.1, y), Modifiers::NONE), [2.0]);
+        assert!(
+            harness
+                .gesture((2.1, y), (4.2, y), Modifiers::NONE)
+                .is_empty()
+        );
+        close(harness.project.markers[0].time, 4.0);
+        harness.gesture((4.1, y), (4.22, y), Modifiers::ALT);
+        close(harness.project.markers[0].time, 4.12);
+        assert!(harness.timeline.marker_drag.is_none());
     }
 
     #[test]

@@ -49,6 +49,15 @@ impl Document {
         Ok(())
     }
 
+    /// Remplace des fichiers par leur copie. Le son ne change pas : ce n'est pas une
+    /// étape d'annulation, et tout l'historique suit.
+    pub fn relocate(&mut self, copies: &[(PathBuf, PathBuf)]) {
+        let states = [&mut self.project, &mut self.committed].into_iter();
+        for project in states.chain(&mut self.undo).chain(&mut self.redo) {
+            project.relocate(copies);
+        }
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

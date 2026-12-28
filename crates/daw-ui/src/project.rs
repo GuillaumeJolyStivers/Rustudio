@@ -24,8 +24,13 @@ use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
+use daw_core::dsp::{db_to_gain, gain_to_db};
 
 pub const GAIN_CEILING_DB: f32 = 6.0;
+/// Gain extrême d'un clip, dans les deux sens.
+pub const CLIP_GAIN_DB: f32 = 40.0;
+/// Crête visée par la normalisation d'un clip.
+const NORMAL_PEAK_DB: f32 = -1.0;
 /// Durée minimale d'un clip après rognage ou découpe.
 pub const MIN_CLIP_SECONDS: f64 = 0.01;
 /// Durée minimale d'une boucle, au-dessus de ce qu'exige le moteur.
@@ -39,7 +44,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 6 : contrôleurs MIDI. 7 : automation.
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
-const FILE_VERSION: u32 = 11;
+/// 12 : gain des clips et repères.
+const FILE_VERSION: u32 = 12;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -103,6 +109,29 @@ pub struct Clip {
     pub fade_in: f64,
     #[serde(default)]
     pub fade_out: f64,
+    /// Avant l'instrument, les effets et le volume de la piste.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// Signal retourné, pour remettre deux micros en phase.
+    #[serde(default)]
+    pub inverted: bool,
+}
+
+/// Réglage du niveau des clips audio choisis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LevelEdit {
+    /// Ajoute des dB.
+    Shift(f32),
+    Reset,
+    Normalize,
+    Invert,
+}
+
+/// Endroit nommé sur la règle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub name: String,
+    pub time: f64,
 }
 
 impl Clip {
@@ -158,6 +187,8 @@ impl Clip {
             length: 0.0,
             fade_in: 0.0,
             fade_out: 0.0,
+            gain_db: 0.0,
+            inverted: false,
         }
     }
 
@@ -247,6 +278,12 @@ impl Clip {
         edge(time, self.fade_in) * edge(self.length - time, self.fade_out)
     }
 
+    /// Gain du clip, hors fondus ; négatif s'il est inversé.
+    pub fn gain(&self) -> f32 {
+        let gain = db_to_gain(self.gain_db);
+        if self.inverted { -gain } else { gain }
+    }
+
     pub fn region(&self, audio: &LoadedAudio) -> Region {
         let frames = |seconds: f64| (seconds * f64::from(audio.sample_rate)).round() as u64;
         let start = frames(self.start);
@@ -258,6 +295,7 @@ impl Clip {
             length: (frames(self.end()) - start) as usize,
             fade_in: frames(self.fade_in) as usize,
             fade_out: frames(self.fade_out) as usize,
+            gain: self.gain(),
         }
     }
 }
@@ -520,6 +558,9 @@ pub struct Project {
     pub changes: Vec<TempoMark>,
     #[serde(default)]
     pub loop_range: LoopRange,
+    /// Dans l'ordre de leur création.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     pub master_db: f32,
     /// Un fichier d'avant l'étape 19 n'en a pas : son mixage reste tel quel.
     #[serde(default)]
@@ -536,6 +577,7 @@ impl Default for Project {
             signature: Signature::default(),
             changes: Vec::new(),
             loop_range: LoopRange::default(),
+            markers: Vec::new(),
             master_db: 0.0,
             limiter: LimiterSettings {
                 enabled: true,
@@ -668,6 +710,59 @@ impl Project {
             let frozen = track.frozen.iter_mut();
             clips.map(|clip| &mut clip.source).chain(kit).chain(frozen)
         })
+    }
+
+    /// Remplace des fichiers par leur copie.
+    pub fn relocate(&mut self, copies: &[(PathBuf, PathBuf)]) {
+        for file in self.files_mut() {
+            if let Some((_, copy)) = copies.iter().find(|(original, _)| original == file) {
+                file.clone_from(copy);
+            }
+        }
+    }
+
+    /// Règle le niveau des clips audio choisis. Normaliser laisse tel quel un clip
+    /// muet ou pas encore chargé.
+    pub fn edit_levels(&mut self, selection: &Selection, edit: LevelEdit, media: &Media) {
+        let clips = self.tracks.iter_mut().flat_map(|track| &mut track.clips);
+        for clip in clips.filter(|clip| selection.contains(&clip.id) && !clip.is_midi()) {
+            match edit {
+                LevelEdit::Shift(db) => clip.gain_db += db,
+                LevelEdit::Reset => clip.gain_db = 0.0,
+                LevelEdit::Invert => clip.inverted = !clip.inverted,
+                LevelEdit::Normalize => {
+                    let heard = media.get(&clip.source).map_or(0.0, |audio| {
+                        let region = clip.region(audio);
+                        audio.peak(region.offset..region.offset + region.length)
+                    });
+                    if heard > 1.0e-4 {
+                        clip.gain_db = NORMAL_PEAK_DB - gain_to_db(heard);
+                    }
+                }
+            }
+            clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+        }
+    }
+
+    /// Pose un repère, sauf s'il y en a déjà un là.
+    pub fn add_marker(&mut self, time: f64) {
+        let known = |marker: &Marker| (marker.time - time).abs() < 1.0e-3;
+        if !self.markers.iter().any(known) {
+            let name = format!("Repère {}", self.markers.len() + 1);
+            self.markers.push(Marker { name, time });
+        }
+    }
+
+    /// Dernier repère avant `time`, sinon le début.
+    pub fn marker_before(&self, time: f64) -> f64 {
+        let times = self.markers.iter().map(|marker| marker.time);
+        times.filter(|other| *other < time).fold(0.0, f64::max)
+    }
+
+    pub fn marker_after(&self, time: f64) -> Option<f64> {
+        let times = self.markers.iter().map(|marker| marker.time);
+        let next = times.filter(|other| *other > time);
+        next.min_by(f64::total_cmp)
     }
 
     /// Déplace une piste ; `to` est son rang d'arrivée.
@@ -1173,7 +1268,7 @@ impl Project {
     }
 
     /// Change les tempos. Les clips MIDI gardent leur place en mesures, donc bougent
-    /// en secondes, avec les courbes de leur piste ; l'audio reste où il est.
+    /// en secondes, avec les courbes de leur piste et les repères ; l'audio reste où il est.
     fn retime(&mut self, change: impl FnOnce(&mut Self)) {
         let old = self.tempo_map();
         change(self);
@@ -1182,6 +1277,9 @@ impl Project {
             return;
         }
         let moved = |time: f64| new.seconds(old.quarters(time));
+        for marker in &mut self.markers {
+            marker.time = moved(marker.time);
+        }
         for track in self.tracks.iter_mut().filter(|track| track.is_midi()) {
             let own = track.automation.iter_mut().map(|curve| &mut curve.points);
             let slots = track.instrument_plugin.iter_mut().chain(&mut track.plugins);
@@ -1396,6 +1494,9 @@ impl Project {
         if !range.is_set() {
             *range = LoopRange::default();
         }
+        for marker in &mut self.markers {
+            marker.time = marker.time.clamp(0.0, MAX_START_SECONDS);
+        }
         let mut id = 0;
         for track in &mut self.tracks {
             track.gain_db = track.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
@@ -1429,6 +1530,7 @@ impl Project {
                 if clip.is_midi() {
                     clip.source = PathBuf::new();
                     (clip.fade_in, clip.fade_out) = (0.0, 0.0);
+                    (clip.gain_db, clip.inverted) = (0.0, false);
                 } else {
                     clip.source = folder.join(&clip.source);
                     clip.curves.clear();
@@ -1447,6 +1549,7 @@ impl Project {
                 }
                 clip.start = clip.start.clamp(0.0, MAX_START_SECONDS);
                 clip.offset = clip.offset.max(0.0);
+                clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
             }
@@ -1473,6 +1576,8 @@ pub mod tests {
             length,
             fade_in: 0.0,
             fade_out: 0.0,
+            gain_db: 0.0,
+            inverted: false,
         }
     }
 
@@ -2209,6 +2314,58 @@ pub mod tests {
         assert_eq!(project.thaw_changed(&before), ["Basse"]);
         // Un rendu arrivé trop tard est refusé.
         assert!(!project.freeze(&source, "gel.wav".into()));
+    }
+
+    #[test]
+    fn levels_apply_to_the_audio_of_the_selection() {
+        let mut media = Media::default();
+        // La partie forte est rognée : elle ne compte pas.
+        let mut samples = vec![0.25; 96_000];
+        samples[80_000] = 1.0;
+        let audio = LoadedAudio::in_memory(daw_core::AudioClip::mono(samples), 48_000);
+        media.insert(Path::new("clip.wav"), audio);
+        let mut project = project(vec![vec![clip(1, 0.0, 1.0), clip(2, 3.0, 2.0)]]);
+        let mut absent = clip(3, 6.0, 1.0);
+        absent.source = "absent.wav".into();
+        project.tracks[0].clips.push(absent);
+
+        let all = Selection::from([1, 2, 3]);
+        project.edit_levels(&all, LevelEdit::Shift(2.0), &media);
+        project.edit_levels(&all, LevelEdit::Normalize, &media);
+        let gains: Vec<_> = project.clips().map(|clip| clip.gain_db).collect();
+        assert!((gains[0] - 11.04).abs() < 0.01, "{gains:?}");
+        assert!(
+            (gains[1] + 1.0).abs() < 0.01 && gains[2] == 2.0,
+            "{gains:?}"
+        );
+
+        project.edit_levels(&Selection::from([2]), LevelEdit::Invert, &media);
+        project.edit_levels(&Selection::from([2]), LevelEdit::Reset, &media);
+        let clip = &project.tracks[0].clips[1];
+        let region = clip.region(media.get(&clip.source).unwrap());
+        assert_eq!(region.gain, -1.0);
+        project.edit_levels(&all, LevelEdit::Shift(100.0), &media);
+        assert_eq!(project.tracks[0].clips[0].gain_db, CLIP_GAIN_DB);
+    }
+
+    #[test]
+    fn markers_follow_the_bars_and_guide_the_playhead() {
+        let mut project = Project::default();
+        for time in [8.0, 2.0, 8.0] {
+            project.add_marker(time);
+        }
+        assert_eq!(project.markers.len(), 2);
+        assert_eq!(project.markers[1].name, "Repère 2");
+        assert_eq!(project.marker_after(2.0), Some(8.0));
+        assert_eq!(project.marker_after(8.0), None);
+        assert_eq!(
+            (project.marker_before(8.0), project.marker_before(2.0)),
+            (2.0, 0.0)
+        );
+        project.set_tempo_at(0.0, 60.0);
+        assert_eq!(project.markers[0].time, 16.0);
+        let json = project.to_json().unwrap();
+        assert_eq!(Project::from_json(json).unwrap(), project);
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub struct Region {
     /// Durée des fondus choisis par l'utilisateur ; 0 : aucun.
     pub fade_in: usize,
     pub fade_out: usize,
+    /// Négatif : le signal est aussi inversé.
+    pub gain: f32,
 }
 
 /// Gain d'un fondu selon son avancement, de 0 à 1. Puissance constante : deux
@@ -46,6 +48,7 @@ impl Region {
     /// Un échantillon d'écart est toléré : il vient des arrondis.
     fn continues_into(&self, next: &Region) -> bool {
         Arc::ptr_eq(&self.clip, &next.clip)
+            && self.gain == next.gain
             && next.start.abs_diff(self.end()) <= 1
             && next.offset.abs_diff(self.offset + self.length) <= 1
     }
@@ -141,6 +144,7 @@ impl Playlist {
             length,
             fade_in: 0,
             fade_out: 0,
+            gain: 1.0,
         }])
     }
 
@@ -302,7 +306,8 @@ impl PlacedRegion {
             }
         };
         let region = &self.region;
-        edge(frame, region.fade_in, self.soft_start)
+        region.gain
+            * edge(frame, region.fade_in, self.soft_start)
             * edge(region.length - 1 - frame, region.fade_out, self.soft_end)
     }
 }
@@ -319,6 +324,7 @@ mod tests {
             length,
             fade_in: 0,
             fade_out: 0,
+            gain: 1.0,
         }
     }
 
@@ -327,6 +333,22 @@ mod tests {
         playlist.render(0, &mut left, &mut right);
         assert_eq!(left, right);
         left
+    }
+
+    #[test]
+    fn a_region_has_its_own_gain_and_joins_another_without_a_click() {
+        let clip = Arc::new(AudioClip::mono(vec![0.5; 2_000]));
+        let louder = Region {
+            gain: -2.0,
+            ..region(&clip, 1_000, 1_000, 1_000)
+        };
+        let output = render(
+            &Playlist::new(vec![region(&clip, 0, 0, 1_000), louder]),
+            2_000,
+        );
+        assert_eq!((output[0], output[1_500], output[1_999]), (0.5, -1.0, -1.0));
+        let steps = output.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        assert!(steps.fold(0.0, f32::max) < 0.01);
     }
 
     #[test]
