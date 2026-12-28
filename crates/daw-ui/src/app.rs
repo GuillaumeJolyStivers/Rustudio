@@ -23,16 +23,18 @@ use crate::browser::{self, Browser, Dragged};
 use crate::collect;
 use crate::cursor;
 use crate::document::Document;
+use crate::effect_presets::EffectPresets;
+use crate::equalizer::EqView;
 use crate::export::{self, Division, Exporting, Span};
 use crate::loudness_meter::LoudnessMeter;
 use crate::media::{Media, file_name, safe_name};
-use crate::mixer;
+use crate::mixer::{self, EffectsView, Live};
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, LoopRange, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
-use crate::settings::{Settings, recovery_folder, template_folder};
+use crate::settings::{Settings, preset_folder, recovery_folder, template_folder};
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
@@ -66,6 +68,8 @@ struct Session {
     live: Option<usize>,
     /// Piste à travers laquelle le moteur fait entendre l'entrée.
     monitored: Option<usize>,
+    /// Tranche dont le moteur relève le son, pour en dessiner le spectre.
+    scoped: Option<Strip>,
     /// Sortie ouverte ; `None` : celle du système.
     device: Option<DeviceRef>,
 }
@@ -278,6 +282,7 @@ pub struct App {
     taps: Taps,
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
+    effects_view: EffectsView,
     master_meter: PeakMeter,
     loudness: LoudnessMeter,
     export: Option<Exporting>,
@@ -332,6 +337,10 @@ impl App {
             tempo_held: None,
             taps: Taps::default(),
             editing: None,
+            effects_view: EffectsView {
+                eq: EqView::default(),
+                presets: EffectPresets::new(preset_folder()),
+            },
             master_meter: PeakMeter::new(now),
             loudness: LoudnessMeter::default(),
             export: None,
@@ -487,6 +496,7 @@ impl App {
                     keyboards,
                     live: None,
                     monitored: None,
+                    scoped: None,
                     device,
                 });
             }
@@ -2538,6 +2548,22 @@ impl App {
         }
     }
 
+    /// Fait relever le son de la tranche dont l'égaliseur est affiché.
+    fn choose_scope(&mut self) {
+        let project = &self.document.project;
+        let wanted = self
+            .editing
+            .filter(|strip| project.effects(*strip).eq.enabled);
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        // File pleine : nouvel essai à la prochaine image.
+        if session.scoped != wanted && session.engine.send(Command::SetScope(wanted)).is_ok() {
+            session.scoped = wanted;
+            self.effects_view.eq.spectrum.clear();
+        }
+    }
+
     /// Relève ce que le moteur a publié depuis la dernière image.
     fn poll_engine(&mut self) -> Status {
         let Some(session) = &mut self.session else {
@@ -2569,6 +2595,8 @@ impl App {
             shown.compressor = measured.compressor.max(shown.compressor * 0.9);
         }
         self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
+        let heard = session.engine.drain_scope();
+        self.effects_view.eq.spectrum.feed(heard);
         // Une piste armée montre ce que capte son entrée.
         if let Some(input) = &self.input {
             let peaks = input.take_peaks();
@@ -2660,6 +2688,7 @@ impl App {
             || ctx.text_edit_focused()
             // Une série de coups ne s'annule qu'en une fois.
             || ctx.input(|input| self.taps.is_running(input.time))
+            || ctx.input(|input| self.effects_view.eq.is_turning(input.time))
             // Rien ne doit interrompre la lecture pendant une prise.
             || self.recording.is_some();
         if !busy {
@@ -2917,8 +2946,13 @@ impl eframe::App for App {
                 self.templates.ask(Kind::Track, &name, content);
             }
         }
-        let (tracks, buses) = (self.track_reductions, self.bus_reductions);
-        let master = self.master_reduction;
+        let reduction = match self.editing {
+            Some(Strip::Track(index)) => self.track_reductions.get(index).copied(),
+            Some(Strip::Bus(index)) => self.bus_reductions.get(index).copied(),
+            Some(Strip::Master) => Some(self.master_reduction),
+            None => None,
+        };
+        let reduction = reduction.unwrap_or_default();
         let sample_rate = self
             .session
             .as_ref()
@@ -2928,14 +2962,17 @@ impl eframe::App for App {
             &mut self.document.project,
             &mut self.plugins,
             &mut self.editing,
-            |strip| match strip {
-                Strip::Track(index) => tracks[index],
-                Strip::Bus(index) => buses[index],
-                Strip::Master => master,
+            &mut self.effects_view,
+            Live {
+                reduction,
+                sample_rate,
+                enabled: self.recording.is_none(),
             },
-            sample_rate,
-            self.recording.is_none(),
         );
+        if let Some(error) = self.effects_view.presets.take_error() {
+            self.fail(error);
+        }
+        self.choose_scope();
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
         if self.plugins.write_favorites(&mut self.settings)

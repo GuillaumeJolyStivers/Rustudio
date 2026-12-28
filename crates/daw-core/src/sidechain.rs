@@ -7,6 +7,7 @@
 use crate::effects::Delay;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES, MAX_TRACKS};
 use crate::plugin::is_audible;
+use crate::scope::Scope;
 
 /// Rang du mixage général après les bus.
 pub(crate) const MASTER: usize = MAX_BUSES;
@@ -63,6 +64,8 @@ impl Tap {
 pub(crate) struct Links<'a> {
     pub key: Option<Key<'a>>,
     pub tap: Option<&'a mut Tap>,
+    /// Où copier le son qui sort de l'égaliseur.
+    pub scope: Option<&'a mut Scope>,
 }
 
 /// Pilote d'un bus ou du mixage général.
@@ -138,8 +141,7 @@ impl Sidechains {
             let driver = late(rank).filter(known);
             if driver != slot.driver {
                 slot.driver = driver;
-                let length = slot.delay.length();
-                slot.delay.set_length(length);
+                slot.delay.clear();
             }
         }
         self.driving.fill(false);
@@ -188,11 +190,13 @@ impl Sidechains {
                 Links {
                     key: Some(driver.key(frames)),
                     tap: driving.then_some(own),
+                    scope: None,
                 }
             }
             None => Links {
                 key: None,
                 tap: driving.then(|| &mut self.taps[track]),
+                scope: None,
             },
         }
     }
@@ -213,6 +217,7 @@ impl Sidechains {
         Links {
             key: Some(slot.delayed.key(frames)),
             tap: None,
+            scope: None,
         }
     }
 }

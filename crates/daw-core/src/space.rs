@@ -28,14 +28,14 @@ const DIFFUSION: f32 = 0.6;
 
 /// Mémoire circulaire. Ce qui précède le dernier effacement se lit comme du silence,
 /// ce qui rend l'effacement immédiat.
-struct Line {
+pub(crate) struct Line {
     buffer: Box<[f32]>,
     position: usize,
     filled: usize,
 }
 
 impl Line {
-    fn new(length: usize) -> Self {
+    pub fn new(length: usize) -> Self {
         Self {
             buffer: vec![0.0; length.max(1)].into_boxed_slice(),
             position: 0,
@@ -43,7 +43,7 @@ impl Line {
         }
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.filled = 0;
     }
 
@@ -61,7 +61,20 @@ impl Line {
         }]
     }
 
-    fn write(&mut self, sample: f32) {
+    /// Valeur entre deux échantillons, sans perdre d'aigus. `delay` : au moins 2.
+    pub fn read_between(&self, delay: f32) -> f32 {
+        let whole = delay as usize;
+        let part = delay - whole as f32;
+        let [a, b, c, d] =
+            [whole.saturating_sub(1), whole, whole + 1, whole + 2].map(|delay| self.read(delay));
+        // Courbe d'Hermite passant par `b` et `c`.
+        let slope = (c - a) * 0.5;
+        let bend = a - 2.5 * b + 2.0 * c - 0.5 * d;
+        let twist = (d - a) * 0.5 + 1.5 * (b - c);
+        ((twist * part + bend) * part + slope) * part + b
+    }
+
+    pub fn write(&mut self, sample: f32) {
         self.buffer[self.position] = sample;
         self.position += 1;
         if self.position == self.buffer.len() {
@@ -440,12 +453,14 @@ fn prime_from(start: usize) -> usize {
     (start.max(2)..).find(is_prime).unwrap_or(start)
 }
 
-/// Écho puis réverbération d'une tranche.
+/// Écho et réverbération d'une tranche.
 pub struct Space {
     echo: Echo,
     reverb: Reverb,
     /// Échantillons écoulés depuis le dernier son, à l'entrée ou dans les effets.
     quiet: usize,
+    /// Crête du morceau en cours.
+    peak: f32,
     /// Quelque chose est entré depuis le dernier effacement.
     used: bool,
     /// Durée de la plus longue boucle de la réverbération.
@@ -466,6 +481,7 @@ impl Space {
         Self {
             echo: Echo::new(rate),
             quiet: 0,
+            peak: 0.0,
             used: false,
             longest_line: reverb.lengths[LINES - 1],
             reverb,
@@ -481,6 +497,14 @@ impl Space {
         self.echo.is_idle() && self.reverb.is_idle()
     }
 
+    pub(crate) fn echo_is_idle(&self) -> bool {
+        self.echo.is_idle()
+    }
+
+    pub(crate) fn reverb_is_idle(&self) -> bool {
+        self.reverb.is_idle()
+    }
+
     /// Vrai si une répétition ou la réverbération reste à entendre. Un écho peut
     /// suivre un long silence.
     pub(crate) fn is_ringing(&self) -> bool {
@@ -493,33 +517,55 @@ impl Space {
         self.reverb.reset();
         self.used = false;
         self.quiet = 0;
+        self.peak = 0.0;
     }
 
-    pub(crate) fn process(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) {
-        let input = left.iter().chain(right.iter());
-        let mut peak = input.fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+    fn hear(&mut self, left: &[f32], right: &[f32]) {
+        let input = left.iter().chain(right);
+        self.peak = input.fold(self.peak, |peak, sample| peak.max(sample.abs()));
+    }
+
+    pub(crate) fn echo(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) {
         if self.echo.is_idle() {
             self.echo.reset();
-        } else {
-            peak = peak.max(self.echo.process(tempo, left, right));
+            return;
         }
+        self.hear(left, right);
+        self.peak = self.peak.max(self.echo.process(tempo, left, right));
+    }
+
+    pub(crate) fn reverb(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) {
         if self.reverb.is_idle() {
             self.reverb.reset();
-        } else {
-            peak = peak.max(self.reverb.process(tempo, left, right));
+            return;
         }
-        if peak > QUIET {
+        self.hear(left, right);
+        self.peak = self.peak.max(self.reverb.process(tempo, left, right));
+    }
+
+    /// À appeler après les deux effets, une fois par morceau.
+    pub(crate) fn finish(&mut self, frames: usize) {
+        if self.peak > QUIET {
             self.used = true;
             self.quiet = 0;
         } else {
-            self.quiet = self.quiet.saturating_add(left.len());
+            self.quiet = self.quiet.saturating_add(frames);
         }
+        self.peak = 0.0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Space {
+        fn process(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) {
+            self.echo(tempo, left, right);
+            self.reverb(tempo, left, right);
+            self.finish(left.len());
+        }
+    }
     use crate::effects::{EchoTime, PreDelay};
 
     const RATE: u32 = 48_000;

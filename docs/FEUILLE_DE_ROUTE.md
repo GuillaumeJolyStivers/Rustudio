@@ -39,6 +39,7 @@
 | 33. Boîte à rythme | Un même motif en grille ou en cercle : une ligne ou un anneau par son, chacun avec son nombre de pas ; frappes posées d'un clic ou en glissant, réparties régulièrement, décalées en tournant. Force, chance et roulement par frappe, swing, plusieurs motifs par piste et leurs variantes, retouche pendant la lecture. Le clip se cale sur le cycle complet, se répète en s'allongeant et peut redevenir un clip de notes. Faite avant l'étape 32 |
 | 34. Arrangement | Mesures insérées ou retirées depuis la règle ; partie entre deux repères, ou région tracée, à répéter, copier, déplacer ou retirer d'un clic droit ; clip répété en tirant son coin ; fondu enchaîné entre deux clips audio voisins, réglable en tirant. Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
 | 35. Sons et rythme | Volet de fichiers avec dossiers favoris et recherche dans les sous-dossiers ; un clic fait entendre un fichier, en mesure et au tempo du projet si c'est une boucle, et le glisser le dépose sur une piste, dans un kit ou sur une nouvelle piste. Tempo d'une boucle lu dans son nom ou déduit de sa durée, à corriger au besoin. Swing dans la quantification, avec la même échelle que la boîte à rythme ; tempo battu au clavier ou à la souris |
+| 36. Effets à la carte | Effets intégrés et plugins dans l'ordre voulu, en les tirant par leur poignée ; égaliseur à huit bandes de six types, réglé en tirant ses points sur le spectre du son ; chorus, phaser et trémolo, libres ou calés sur le tempo ; préréglages fournis et personnels par effet. Un projet d'avant sonne à l'identique, et déplacer un effet pendant la lecture passe par un fondu de 5 ms. Corrige aussi un claquement en tournant un bouton quand « Anticiper les attaques » était coché |
 
 ## À valider avec du vrai matériel
 
@@ -66,7 +67,6 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.6 : sculpter le son** | | |
-| 36. Effets à la carte | Ordre des effets au choix, plugins compris ; égaliseur à huit bandes dessiné sur le spectre ; chorus, phaser et trémolo ; préréglages pour les effets intégrés | Les projets d'avant sonnent à l'identique, et déplacer un effet pendant la lecture ne claque pas |
 | 37. Moteur de sons | Trois sources mélangées au choix : table d'ondes avec position et déformations, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, son enregistré joué normalement ou en grains, bruit. Deux filtres en série ou en parallèle. Quatre enveloppes, quatre LFO calés sur le tempo, et une grille qui relie toute source de mouvement à tout réglage, molettes, vélocité et toucher compris. Jeu à une voix avec glissé | Tous les sons de la banque de Piano Rythme s'y refont, et 16 notes d'un son chargé jouent sans coupure à côté d'un projet de 40 pistes |
 | 38. Créateur de sons | Fenêtre à deux niveaux : quelques réglages simples aux noms parlants, ou le détail complet. Onde dessinée à la souris ou tirée d'un fichier audio, table en relief, forme et spectre en direct, mouvement relié en tirant d'une source vers un réglage. Banque d'au moins 150 sons par familles, recherche, favoris ; sons personnels, partagés en fichier et repris de Piano Rythme. Mélange de deux sons, « Surprise » dosable, comparaison avant/après. Tout réglage s'automatise ; un son s'envoie sur une case de la boîte à rythme | Une personne qui n'a jamais fait de synthèse obtient une basse, une nappe et un kick à son goût en partant d'un modèle, sans ouvrir le détail |
 | 39. Échantillonneur et arpégiateur | Couches par vélocité, boucle et enveloppe par son ; arpégiateur calé sur le tempo, pour tout instrument | Un piano à plusieurs couches se joue sans coupure |
@@ -87,8 +87,6 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 
 ### Points délicats
 
-- **Étape 36** : l'ordre des effets est aujourd'hui fixe dans `Effects`, et l'anticipation du
-  compresseur en dépend. L'ordre libre se fait avant les nouveaux effets.
 - **Étapes 37 et 38** : le synthétiseur actuel (une onde, une enveloppe, un filtre) reste tel
   quel pour les anciens projets. Le créateur part de l'éditeur de sons de
   [Piano Rythme](https://github.com/GuillaumeJolyStivers/Piano-app), sous licence MIT :
@@ -161,6 +159,19 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 - Toutes les pistes ont le même retard, tous les bus aussi : un effet qui retarde le son
   passe par `Effects::set_latency`, et le reste du mixeur s'aligne. Ce retard ne change
   que dans le silence.
+- L'ordre d'une tranche (`Order`) contient toujours toutes ses étapes, même coupées ou sans
+  plugin. Déplacer un plugin change son étape, jamais son rang dans la liste. Un nouvel effet
+  entre dans `EffectKind::ALL` : les anciens projets le reçoivent à sa place habituelle.
+- L'attente qui aligne les tranches suit leur dernier plugin ; l'anticipation reste à l'étape du
+  compresseur. Limite connue : un plugin à retard placé après un compresseur piloté fait agir
+  celui-ci en retard d'autant.
+- `tests/old_chain.rs` compare le son d'un ancien projet à celui relevé dans la version 0.5 : il
+  ne se corrige pas pour faire passer un changement.
+- Les filtres de l'égaliseur sont à variables d'état : la forme directe, prise dans les versions
+  0.1 à 0.5, ajoutait une forte bosse de grave quand la fréquence d'un coupe-bas sautait. À réglage
+  fixe, le son est le même ; sous une courbe rapide, il diffère d'au moins 50 dB sous la crête.
+- Afficher un réglage ne doit pas le modifier : un curseur au nombre de décimales fixe arrondit
+  la valeur qu'on lui montre.
 - Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
   en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo_at`, qui
   déplace les clips MIDI et les courbes de leur piste.

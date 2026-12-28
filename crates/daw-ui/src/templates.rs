@@ -468,7 +468,7 @@ fn song() -> Project {
             ..Default::default()
         };
         track.effects.eq.enabled = true;
-        track.effects.eq.low_cut_hz = 90.0;
+        track.effects.eq.bands[0].hz = 90.0;
         track.set_send(0, send);
         project.tracks.push(track);
     }

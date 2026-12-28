@@ -21,6 +21,7 @@ use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin, is_audible};
 use crate::preview::{Beat, Preview, PreviewVoice};
 use crate::sampler::Bank;
+use crate::scope::{Scope, scope};
 use crate::side::SideOutputs;
 use crate::sidechain::{MASTER, Sidechains};
 use crate::space::Space;
@@ -65,6 +66,10 @@ pub enum Strip {
 
 /// Ordres discrets, transmis dans l'ordre par la file SPSC.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "en boîte, les effets rendraient de la mémoire au thread audio"
+)]
 pub enum Command {
     Play,
     Pause,
@@ -184,6 +189,8 @@ pub enum Command {
     SetLimiter(LimiterSettings),
     /// Fait entendre un son hors du projet, à la place du précédent. `None` : silence.
     SetPreview(Option<Preview>),
+    /// Tranche dont le son est relevé pour [`EngineHandle::drain_scope`].
+    SetScope(Option<Strip>),
 }
 
 impl Command {
@@ -292,6 +299,7 @@ pub(crate) fn build(
     let rate = sample_rate as f32;
     let stage = lookahead_frames(rate) + MAX_PLUGIN_LATENCY;
     let (live_input, live_output) = live();
+    let (scope, scoped) = scope();
 
     let handle = EngineHandle {
         sample_rate,
@@ -299,6 +307,7 @@ pub(crate) fn build(
         garbage: garbage_rx,
         meters: meter_rx,
         loudness: loudness_rx,
+        scoped,
         shared: Arc::clone(&shared),
         streamer: Streamer::new(),
         live: Some(live_input),
@@ -334,6 +343,7 @@ pub(crate) fn build(
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
         preview: PreviewVoice::new(sample_rate),
+        scope,
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
         weighting: Weighting::new(sample_rate),
         loudness: loudness_tx,
@@ -348,6 +358,7 @@ pub struct EngineHandle {
     garbage: Consumer<Retired>,
     meters: Consumer<MeterFrame>,
     loudness: Consumer<f64>,
+    scoped: Consumer<f32>,
     shared: Arc<Shared>,
     streamer: Streamer,
     live: Option<LiveInput>,
@@ -420,6 +431,11 @@ impl EngineHandle {
     /// dans un [`crate::LoudnessHistory`].
     pub fn drain_loudness(&mut self) -> impl Iterator<Item = f64> {
         (0..self.loudness.slots()).map_while(|_| self.loudness.pop().ok())
+    }
+
+    /// Son relevé depuis le dernier appel, en mono, à la sortie de l'égaliseur.
+    pub fn drain_scope(&mut self) -> impl Iterator<Item = f32> {
+        (0..self.scoped.slots()).map_while(|_| self.scoped.pop().ok())
     }
 
     /// Détruit ici, hors temps réel, les contenus que le thread audio a rendus.
@@ -498,6 +514,7 @@ pub struct AudioProcessor {
     master_gain: Smoother,
     metronome: Metronome,
     preview: PreviewVoice,
+    scope: Scope,
     meter: MeterTap,
     weighting: Weighting,
     loudness: Producer<f64>,
@@ -780,7 +797,9 @@ impl AudioProcessor {
             // Un pilote passe avant ce qu'il pilote.
             let index = self.sidechains.at(rank);
             let input = input.filter(|_| index == self.monitor_track);
-            let links = self.sidechains.track(index, frames);
+            let mut links = self.sidechains.track(index, frames);
+            let scoped = self.scope.strip == Some(Strip::Track(index));
+            links.scope = scoped.then_some(&mut self.scope);
             let track = &mut self.tracks[index];
             let activity = track.mix_into(&state, source, input, frames, links, &mut outputs);
             self.meter.observe(Strip::Track(index), activity);
@@ -790,7 +809,9 @@ impl AudioProcessor {
         self.direct_delay.process(mix_left, mix_right);
         for (index, (channel, bus)) in self.buses.iter_mut().zip(buses).enumerate() {
             let (bus_left, bus_right) = (&mut bus.left[..frames], &mut bus.right[..frames]);
-            let links = self.sidechains.late(index, frames);
+            let mut links = self.sidechains.late(index, frames);
+            let scoped = self.scope.strip == Some(Strip::Bus(index));
+            links.scope = scoped.then_some(&mut self.scope);
             let Some(activity) = channel.process(&state, bus.fed, links, bus_left, bus_right)
             else {
                 continue;
@@ -807,7 +828,9 @@ impl AudioProcessor {
 
         // L'attente des pistes directes a pu déplacer le son : lui seul compte ici.
         let fed = is_audible(mix_left, mix_right);
-        let links = self.sidechains.late(MASTER, frames);
+        let mut links = self.sidechains.late(MASTER, frames);
+        let scoped = self.scope.strip == Some(Strip::Master);
+        links.scope = scoped.then_some(&mut self.scope);
         if let Some(activity) = self.master.process(&state, fed, links, mix_left, mix_right) {
             self.meter.observe(Strip::Master, activity);
         }
@@ -1177,6 +1200,7 @@ impl AudioProcessor {
                 let old = self.preview.replace(preview);
                 self.retire(old.map(Retired::Preview));
             }
+            Command::SetScope(strip) => self.scope.strip = strip,
             Command::SetSpace { strip, space } => {
                 let old = match self.channel_mut(strip) {
                     Some(channel) => channel.replace_space(space),
@@ -1238,7 +1262,6 @@ impl AudioProcessor {
             let wait = tracks.plugins.saturating_sub(track.plugin_latency());
             let timing = Timing {
                 entry: track.instrument_latency(),
-                effects: tracks.plugins,
                 output: tracks.total(),
             };
             track.channel.set_latency(tracks.lookahead, wait, timing);
@@ -1248,7 +1271,6 @@ impl AudioProcessor {
             let wait = buses.plugins.saturating_sub(channel.plugin_latency());
             let timing = Timing {
                 entry: tracks.total(),
-                effects: tracks.total() + buses.plugins,
                 output: tracks.total() + buses.total(),
             };
             channel.set_latency(buses.lookahead, wait, timing);
@@ -1256,7 +1278,6 @@ impl AudioProcessor {
         let entry = tracks.total() + buses.total();
         let timing = Timing {
             entry,
-            effects: entry + master.plugins,
             output: entry + master.total(),
         };
         self.master.set_latency(master.lookahead, 0, timing);

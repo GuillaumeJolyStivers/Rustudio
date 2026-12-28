@@ -53,8 +53,9 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
-/// 19 : couleurs et dossiers de pistes.
-const FILE_VERSION: u32 = 19;
+/// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
+/// modulations.
+const FILE_VERSION: u32 = 20;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -2745,7 +2746,7 @@ pub mod tests {
         saved.add_bus();
         saved.buses[0].effects.compressor.lookahead = true;
         saved.tracks[0].output = Some(0);
-        saved.tracks[0].effects.eq.mid_db = -4.0;
+        saved.tracks[0].effects.eq.bands[3].db = -4.0;
         saved.tracks[1].set_send(0, -10.0);
         saved.save(&path).unwrap();
         let loaded = Project::load(&path);
@@ -2835,7 +2836,7 @@ pub mod tests {
         project.tracks[0].pan = 0.5;
         project.tracks[1].clips.clear();
         assert!(project.thaw_changed(&before).is_empty());
-        project.tracks[0].effects.eq.mid_db = 2.0;
+        project.tracks[0].effects.eq.bands[3].db = 2.0;
         assert_eq!(project.thaw_changed(&before), ["Basse"]);
         assert_eq!(project.tracks[0].frozen, None);
         let mut project = before.clone();

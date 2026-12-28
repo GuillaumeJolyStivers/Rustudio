@@ -18,6 +18,7 @@ daw-io.workspace = true
 daw-plugins.workspace = true
 assert_no_alloc.workspace = true
 eframe.workspace = true
+realfft.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

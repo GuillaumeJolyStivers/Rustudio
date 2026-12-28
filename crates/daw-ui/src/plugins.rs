@@ -133,14 +133,14 @@ fn star(ui: &mut Ui, filled: bool) -> Response {
 
 /// Partie défilante d'une liste. Sans hauteur minimale, elle garderait celle du menu à
 /// sa première image, encore presque vide.
-fn list_area(ui: &Ui) -> ScrollArea {
+pub fn list_area(ui: &Ui) -> ScrollArea {
     let height = (ui.ctx().content_rect().height() * 0.6).min(400.0);
     let area = ScrollArea::vertical().max_height(height);
     area.min_scrolled_height(height)
 }
 
 /// Un menu où l'on peut cliquer sans le fermer. Renvoie vrai quand on clique son bouton.
-fn open_menu(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) -> bool {
+pub fn open_menu(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) -> bool {
     let config = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
     let menu = MenuButton::new(title).config(config);
     menu.ui(ui, content).0.clicked()
@@ -501,44 +501,30 @@ impl Plugins {
         }
     }
 
-    /// Chaîne d'effets d'une tranche. `next_id` : identifiant libre dans le projet.
-    pub fn chain(&mut self, ui: &mut Ui, slots: &mut Vec<PluginSlot>, next_id: u64) {
-        let mut removed = None;
-        let mut raised = None;
-        for (index, slot) in slots.iter_mut().enumerate() {
-            ui.push_id(slot.id, |ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut slot.enabled, "")
-                        .on_hover_text("Décoché, le plugin est ignoré");
-                    ui.allocate_ui_with_layout(
-                        vec2(NAME_WIDTH, ROW_HEIGHT),
-                        Layout::left_to_right(Align::Center).with_main_wrap(false),
-                        |ui| {
-                            ui.set_min_width(NAME_WIDTH);
-                            self.name(ui, slot);
-                        },
-                    );
-                    self.open_button(ui, slot);
-                    if ui
-                        .add_enabled(index > 0, Button::new("Monter"))
-                        .on_hover_text("Passer avant le précédent")
-                        .clicked()
-                    {
-                        raised = Some(index);
-                    }
-                    if ui.small_button("×").on_hover_text("Retirer").clicked() {
-                        removed = Some(index);
-                    }
-                });
-            });
-        }
-        if let Some(index) = raised {
-            slots.swap(index - 1, index);
-        }
-        if let Some(index) = removed {
-            slots.remove(index);
-        }
-        ui.add_enabled_ui(slots.len() < MAX_PLUGINS, |ui| {
+    /// Ligne d'un plugin d'une tranche. Renvoie vrai s'il faut le retirer.
+    pub fn row(&mut self, ui: &mut Ui, slot: &mut PluginSlot) -> bool {
+        ui.push_id(slot.id, |ui| {
+            ui.checkbox(&mut slot.enabled, "")
+                .on_hover_text("Décoché, le plugin est ignoré");
+            ui.allocate_ui_with_layout(
+                vec2(NAME_WIDTH, ROW_HEIGHT),
+                Layout::left_to_right(Align::Center).with_main_wrap(false),
+                |ui| {
+                    ui.set_min_width(NAME_WIDTH);
+                    self.name(ui, slot);
+                },
+            );
+            self.open_button(ui, slot);
+            ui.small_button("×").on_hover_text("Retirer").clicked()
+        })
+        .inner
+    }
+
+    /// Ajoute un plugin au bout de la liste ; renvoie vrai si c'est fait. `next_id` :
+    /// identifiant libre dans le projet.
+    pub fn add_menu(&mut self, ui: &mut Ui, slots: &mut Vec<PluginSlot>, next_id: u64) -> bool {
+        let before = slots.len();
+        ui.add_enabled_ui(before < MAX_PLUGINS, |ui| {
             if open_menu(ui, "Ajouter un plugin", |ui| {
                 if let Some(plugin) = self.choice(ui, false) {
                     slots.push(self.add(next_id, plugin));
@@ -547,6 +533,7 @@ impl Plugins {
                 self.query.open();
             }
         });
+        slots.len() > before
     }
 
     /// Choix de l'instrument d'une piste MIDI. Sans plugin ni kit : le synthétiseur
@@ -909,7 +896,9 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
 
         let mut slots = Vec::new();
-        let mut show = |ui: &mut Ui| plugins.chain(ui, &mut slots, 1);
+        let mut show = |ui: &mut Ui| {
+            plugins.add_menu(ui, &mut slots, 1);
+        };
         screen.frame(Vec::new(), &mut show);
         screen.click_text("Ajouter un plugin", &mut show);
         assert!(screen.find("Alto").y < screen.find("Chœur").y);

@@ -56,8 +56,11 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
   intégrée.
 - **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Porte de
-  bruit, égaliseur, compresseur, saturation, écho et réverbération par tranche, mixage
-  général compris ; limiteur et niveau en LUFS à la sortie.
+  bruit, égaliseur, compresseur, saturation, chorus, phaser, trémolo, écho et réverbération
+  par tranche, mixage général compris ; limiteur et niveau en LUFS à la sortie.
+- **Effets** (bouton FX) : tirez un effet ou un plugin par sa poignée pour changer l'ordre.
+  L'égaliseur a huit bandes : tirez un point sur le spectre, la molette règle sa finesse, un
+  double-clic le remet à zéro. « Préréglages » propose des réglages prêts et garde les vôtres.
 - **Compresseur piloté** : dans les effets d'une piste (bouton FX), « Piloté par » fait
   reculer une basse à chaque coup de grosse caisse. La piste pilote agit même muette.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une

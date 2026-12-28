@@ -264,7 +264,7 @@ mod tests {
     fn frequencies_move_by_octaves_and_choices_by_whole_steps() {
         let points = vec![(0, 100.0), (100, 1_600.0)];
         let lane = AutomationLane::new(
-            Param::Effect(EffectParam::MidFrequency),
+            Param::Effect(EffectParam::Band(3, crate::effects::BandParam::Frequency)),
             false,
             points.clone(),
         );

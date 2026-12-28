@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::dsp::{db_to_gain, pan_gains};
 use daw_core::effects::{
-    CompressorSettings, EchoSettings, EffectParam, EffectSettings, EqSettings, GateSettings,
-    ReverbSettings, SaturationSettings,
+    BandParam, CompressorSettings, EchoSettings, EffectParam, EffectSettings, EqSettings,
+    GateSettings, ReverbSettings, SaturationSettings,
 };
 use daw_core::{
     AudioClip, AudioProcessor, Automation, AutomationLane, Command, EngineHandle, Events,
@@ -118,6 +118,7 @@ fn full_mix() -> Vec<Command> {
             enabled: true,
             ..Default::default()
         },
+        ..Default::default()
     };
     let driven = EffectSettings {
         compressor: CompressorSettings {
@@ -148,11 +149,11 @@ fn full_mix() -> Vec<Command> {
                 (Param::Pan, &[(0, -1.0), (90_000, 1.0)]),
                 (Param::Send(1), &[(20_000, -60.0), (60_000, 0.0)]),
                 (
-                    Param::Effect(EffectParam::MidFrequency),
+                    Param::Effect(EffectParam::Band(3, BandParam::Frequency)),
                     &[(0, 200.0), (80_000, 8_000.0)],
                 ),
                 (
-                    Param::Effect(EffectParam::MidGain),
+                    Param::Effect(EffectParam::Band(3, BandParam::Gain)),
                     &[(0, 0.0), (40_000, 15.0)],
                 ),
                 (

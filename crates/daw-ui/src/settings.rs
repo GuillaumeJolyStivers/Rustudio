@@ -118,6 +118,11 @@ pub fn template_folder() -> Option<PathBuf> {
     Some(folder()?.join("Modeles"))
 }
 
+/// Préréglages des effets intégrés.
+pub fn preset_folder() -> Option<PathBuf> {
+    Some(folder()?.join("Effets"))
+}
+
 /// Copies de secours des projets ouverts.
 pub fn recovery_folder() -> Option<PathBuf> {
     Some(folder()?.join("Secours"))

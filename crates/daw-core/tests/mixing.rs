@@ -215,9 +215,9 @@ fn effects_ring_out_after_a_pause_then_fall_silent() {
     handle.send(playlist(0, sine)).unwrap();
     let mut effects = EffectSettings::default();
     effects.eq.enabled = true;
-    effects.eq.mid_hz = 100.0;
-    effects.eq.mid_db = 12.0;
-    effects.eq.mid_q = 10.0;
+    effects.eq.bands[3].hz = 100.0;
+    effects.eq.bands[3].db = 12.0;
+    effects.eq.bands[3].q = 10.0;
     handle
         .send(Command::SetEffects {
             strip: Strip::Track(0),
@@ -270,7 +270,7 @@ fn meters_show_buses_and_gain_reduction() {
 fn a_full_mixer_runs_much_faster_than_real_time() {
     let mut effects = lookahead_only();
     effects.eq.enabled = true;
-    effects.eq.mid_db = 3.0;
+    effects.eq.bands[3].db = 3.0;
     effects.compressor.ratio = 4.0;
     effects.echo.enabled = true;
     effects.reverb.enabled = true;
@@ -336,7 +336,7 @@ fn measure(setup: Vec<Command>) -> f64 {
 fn sixty_four_tracks_leave_room() {
     let mut effects = EffectSettings::default();
     effects.eq.enabled = true;
-    effects.eq.mid_db = 3.0;
+    effects.eq.bands[3].db = 3.0;
     effects.compressor.enabled = true;
     let mut setup = Vec::new();
     for track in 0..64 {

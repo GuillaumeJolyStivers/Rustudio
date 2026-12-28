@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 
-use daw_core::effects::{EffectKind, EffectParam, EffectSettings};
+use daw_core::effects::{BandParam, EffectKind, EffectParam, EffectSettings, saved_param};
 use daw_core::{AutomationLane, Param, Strip, interpolate};
 use daw_plugins::Parameter;
 use eframe::egui::{Color32, RichText, ScrollArea, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::curve::Point;
+use crate::effects;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project};
 
@@ -23,7 +24,7 @@ pub enum Target {
     Pan,
     /// Départ vers le bus de ce rang.
     Send(usize),
-    Effect(EffectParam),
+    Effect(#[serde(deserialize_with = "saved_param")] EffectParam),
 }
 
 /// Courbe d'un réglage. Instants comptés depuis le début du projet.
@@ -139,23 +140,27 @@ pub fn effect_name(param: EffectParam) -> &'static str {
         EffectParam::GateRange => "Atténuation",
         EffectParam::GateHold => "Maintien",
         EffectParam::Drive => "Intensité",
-        EffectParam::LowCut => "Coupe-bas",
-        EffectParam::LowFrequency => "Grave",
-        EffectParam::LowGain => "Gain grave",
-        EffectParam::MidFrequency => "Médium",
-        EffectParam::MidGain => "Gain médium",
-        EffectParam::MidQ => "Finesse (Q)",
-        EffectParam::HighFrequency => "Aigu",
-        EffectParam::HighGain => "Gain aigu",
+        EffectParam::Band(_, BandParam::Frequency) => "Fréquence",
+        EffectParam::Band(_, BandParam::Gain) => "Gain",
+        EffectParam::Band(_, BandParam::Q) => "Finesse (Q)",
         EffectParam::GateThreshold | EffectParam::Threshold => "Seuil",
         EffectParam::Ratio => "Rapport",
         EffectParam::Attack => "Attaque",
         EffectParam::GateRelease | EffectParam::Release => "Relâchement",
         EffectParam::Makeup | EffectParam::SaturationOutput => "Gain de sortie",
+        EffectParam::ChorusRate | EffectParam::PhaserRate | EffectParam::TremoloRate => "Vitesse",
+        EffectParam::ChorusDepth | EffectParam::PhaserDepth | EffectParam::TremoloDepth => {
+            "Profondeur"
+        }
+        EffectParam::PhaserFeedback => "Résonance",
         EffectParam::EchoFeedback => "Répétitions",
         EffectParam::ReverbDecay => "Durée",
         EffectParam::EchoTone | EffectParam::ReverbTone => "Coupe-haut",
-        EffectParam::SaturationMix | EffectParam::EchoMix | EffectParam::ReverbMix => "Dosage",
+        EffectParam::SaturationMix
+        | EffectParam::ChorusMix
+        | EffectParam::PhaserMix
+        | EffectParam::EchoMix
+        | EffectParam::ReverbMix => "Dosage",
     }
 }
 
@@ -336,20 +341,26 @@ pub fn format(shown: &Shown, value: f32) -> String {
         Key::Strip(Target::Volume | Target::Send(_)) => format!("{value:+.1} dB"),
         Key::Strip(Target::Pan) => crate::strip::format_pan(f64::from(value)),
         Key::Strip(Target::Effect(param)) => match param {
-            EffectParam::LowCut
-            | EffectParam::LowFrequency
-            | EffectParam::MidFrequency
-            | EffectParam::HighFrequency
+            EffectParam::Band(_, BandParam::Frequency)
             | EffectParam::EchoTone
             | EffectParam::ReverbTone => format!("{value:.0} Hz"),
+            EffectParam::ChorusRate | EffectParam::PhaserRate | EffectParam::TremoloRate => {
+                format!("{value:.2} Hz")
+            }
             EffectParam::SaturationMix
+            | EffectParam::ChorusDepth
+            | EffectParam::ChorusMix
+            | EffectParam::PhaserDepth
+            | EffectParam::PhaserFeedback
+            | EffectParam::PhaserMix
+            | EffectParam::TremoloDepth
             | EffectParam::EchoFeedback
             | EffectParam::EchoMix
             | EffectParam::ReverbMix => {
                 format!("{:.0} %", value * 100.0)
             }
             EffectParam::ReverbDecay => format!("{value:.1} s"),
-            EffectParam::MidQ => format!("{value:.2}"),
+            EffectParam::Band(_, BandParam::Q) => format!("{value:.2}"),
             EffectParam::Ratio => format!("{value:.1}:1"),
             EffectParam::Attack
             | EffectParam::Release
@@ -425,29 +436,27 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
         }
     }
     let effects: EffectSettings = project.effects(strip);
-    for (title, enabled, kind) in [
-        ("Porte de bruit", effects.gate.enabled, EffectKind::Gate),
-        ("Égaliseur", effects.eq.enabled, EffectKind::Equalizer),
-        (
-            "Compresseur",
-            effects.compressor.enabled,
-            EffectKind::Compressor,
-        ),
-        (
-            "Saturation",
-            effects.saturation.enabled,
-            EffectKind::Saturation,
-        ),
-        ("Écho", effects.echo.enabled, EffectKind::Echo),
-        ("Réverbération", effects.reverb.enabled, EffectKind::Reverb),
-    ] {
-        ui.add_enabled_ui(enabled, |ui| {
+    for kind in EffectKind::ALL {
+        let title = effects::title(kind);
+        let choices: Vec<_> = EffectParam::all().filter(|p| p.kind() == kind).collect();
+        ui.add_enabled_ui(effects.is_enabled(kind), |ui| {
             ui.menu_button(title, |ui| {
-                for param in EffectParam::ALL {
-                    if param.kind() == kind {
-                        let label = effect_name(param);
-                        let name = format!("{title} : {label}");
-                        own(ui, Target::Effect(param), label, name);
+                // Trois réglages par bande : un sous-menu chacune.
+                for params in choices.chunk_by(|a, b| band(*a) == band(*b)) {
+                    let mut own = |ui: &mut Ui, title: &str| {
+                        for param in params.iter().copied() {
+                            let label = effect_name(param);
+                            let name = format!("{title} : {label}");
+                            own(ui, Target::Effect(param), label, name);
+                        }
+                    };
+                    match params.first().and_then(|param| band(*param)) {
+                        Some(band) => {
+                            let label = format!("Bande {}", band + 1);
+                            let title = format!("{title}, bande {}", band + 1);
+                            ui.menu_button(label, |ui| own(ui, &title));
+                        }
+                        None => own(ui, title),
                     }
                 }
             })
@@ -476,6 +485,13 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
     }
     if let Some(shown) = chosen {
         curves.insert(strip, shown);
+    }
+}
+
+fn band(param: EffectParam) -> Option<u8> {
+    match param {
+        EffectParam::Band(band, _) => Some(band),
+        _ => None,
     }
 }
 
@@ -537,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_curve_reads_the_same_here_and_in_the_engine() {
-        let target = Target::Effect(EffectParam::LowFrequency);
+        let target = Target::Effect(EffectParam::Band(1, BandParam::Frequency));
         let points = [point(1.0, 100.0), point(3.0, 400.0)];
         for (time, value) in [(0.0, 100.0), (2.0, 200.0), (9.0, 400.0)] {
             let read = target.scale().at(&points, time).unwrap();
@@ -548,6 +564,26 @@ mod tests {
             assert!((scale.height(scale.value(height)) - height).abs() < 1.0e-4);
         }
         assert_eq!(Target::Pan.scale().at(&[], 0.0), None);
+    }
+
+    #[test]
+    fn curves_of_older_projects_find_their_band() {
+        for (saved, param) in [
+            ("\"MidGain\"", EffectParam::Band(3, BandParam::Gain)),
+            ("\"LowCut\"", EffectParam::Band(0, BandParam::Frequency)),
+            ("\"Drive\"", EffectParam::Drive),
+        ] {
+            let json = format!("{{\"Effect\":{saved}}}");
+            let read: Target = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, Target::Effect(param));
+        }
+        for param in EffectParam::all() {
+            let saved = serde_json::to_string(&Target::Effect(param)).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Target>(&saved).unwrap(),
+                Target::Effect(param)
+            );
+        }
     }
 
     #[test]

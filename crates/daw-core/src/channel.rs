@@ -1,7 +1,9 @@
 use crate::automation::{Automation, Clock, Param, ParamEvent};
+use crate::dsp::sanitize;
 use crate::dsp::{Smoother, fader_gain, pan_gains};
-use crate::effects::{Delay, EffectSettings, Effects, Reduction};
+use crate::effects::{Delay, EffectKind, EffectSettings, Effects, Order, Reduction, Step};
 use crate::meter::StereoPeak;
+use crate::modulation::Moment;
 use crate::plugin::{Events, MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
 use crate::sidechain::Links;
 use crate::space::Space;
@@ -13,6 +15,8 @@ pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
 const TAIL_SECONDS: f32 = 1.0;
 /// Réglages transmis à un plugin par bloc ; le reste attend le suivant.
 const PARAMS_PER_BLOCK: usize = 64;
+/// Fondu de part et d'autre d'un changement d'ordre.
+const TURN_SECONDS: f32 = 0.005;
 
 /// Ce qu'une tranche a produit sur un bloc.
 #[derive(Debug, Clone, Copy, Default)]
@@ -25,15 +29,13 @@ pub(crate) struct Activity {
 /// Retard du son, depuis la timeline, à différents endroits d'une tranche.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Timing {
-    /// À l'entrée du premier plugin.
+    /// À l'entrée de la tranche.
     pub entry: usize,
-    /// À l'entrée des effets intégrés, tranches alignées.
-    pub effects: usize,
     /// Au volume et aux départs.
     pub output: usize,
 }
 
-/// Tranche de mixage : plugins, effets intégrés, puis gain, panoramique et mute. Commune aux pistes,
+/// Tranche de mixage : plugins et effets dans l'ordre choisi, puis gain, panoramique et mute. Commune aux pistes,
 /// aux bus et au mixage général.
 pub(crate) struct Channel {
     plugins: [Option<Box<dyn Plugin>>; MAX_PLUGINS],
@@ -44,6 +46,14 @@ pub(crate) struct Channel {
     effects: Effects,
     /// Réglages choisis à la main. Une courbe les remplace sans les perdre.
     base_effects: EffectSettings,
+    /// Ordre en service. Il rejoint celui des réglages dans un court silence.
+    order: Order,
+    /// Avancée du fondu, de 0, muet, à `turn_frames`.
+    turn: usize,
+    turn_frames: usize,
+    /// Silence restant, le temps que les retards se vident.
+    hold: usize,
+    sample_rate: f32,
     gain: f32,
     pan: f32,
     automation: Option<Box<Automation>>,
@@ -62,12 +72,18 @@ pub(crate) struct Channel {
 impl Channel {
     pub fn new(sample_rate: f32) -> Self {
         let unity = Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, sample_rate);
+        let turn_frames = (TURN_SECONDS * sample_rate).max(1.0) as usize;
         Self {
             plugins: [const { None }; MAX_PLUGINS],
             align: Delay::new(MAX_PLUGIN_LATENCY),
             sounding: false,
             effects: Effects::new(sample_rate),
             base_effects: EffectSettings::default(),
+            order: Order::default(),
+            turn: turn_frames,
+            turn_frames,
+            hold: 0,
+            sample_rate,
             gain: 1.0,
             pan: 0.0,
             automation: None,
@@ -120,6 +136,10 @@ impl Channel {
     pub fn set_effects(&mut self, settings: EffectSettings) {
         self.base_effects = settings.sanitized();
         self.apply_automation();
+        if self.is_settled() {
+            self.adopt_order();
+            self.end_turn();
+        }
     }
 
     #[must_use]
@@ -145,22 +165,41 @@ impl Channel {
 
     /// Lit les courbes à cet instant.
     pub fn follow(&mut self, clock: &Clock) {
-        let Some(automation) = &mut self.automation else {
+        let Some(mut automation) = self.automation.take() else {
             return;
         };
         let timing = self.timing;
-        let mut arrivals = [timing.entry; MAX_PLUGINS];
+        let mut plugins = [timing.entry; MAX_PLUGINS];
+        let mut effects = [timing.entry; EffectKind::ALL.len()];
+        let aligned = self.aligned_step();
         let mut delay = timing.entry;
-        for (arrival, plugin) in arrivals.iter_mut().zip(&self.plugins) {
-            *arrival = delay;
-            delay += plugin.as_ref().map_or(0, |plugin| plugin.latency());
+        if aligned.is_none() {
+            delay += self.align.length();
+        }
+        for (rank, step) in self.order.steps().iter().enumerate() {
+            match *step {
+                Step::Plugin(slot) => {
+                    let slot = usize::from(slot);
+                    plugins[slot] = delay;
+                    delay += self.plugins[slot]
+                        .as_ref()
+                        .map_or(0, |plugin| plugin.latency());
+                }
+                // L'anticipation du compresseur n'est pas comptée : 5 ms, comme avant
+                // l'ordre libre, pour que les anciens projets ne changent pas.
+                Step::Effect(kind) => effects[kind as usize] = delay,
+            }
+            if aligned == Some(rank) {
+                delay += self.align.length();
+            }
         }
         automation.follow(clock, |param| match param {
             Param::Gain | Param::Pan | Param::Send(_) => timing.output,
-            Param::Effect(_) => timing.effects,
-            Param::Plugin { slot, .. } => arrivals.get(slot).copied().unwrap_or(timing.entry),
+            Param::Effect(param) => effects[param.kind() as usize],
+            Param::Plugin { slot, .. } => plugins.get(slot).copied().unwrap_or(timing.entry),
             Param::Instrument { .. } => 0,
         });
+        self.automation = Some(automation);
         self.apply_automation();
     }
 
@@ -245,12 +284,61 @@ impl Channel {
         plugins.map(|plugin| plugin.latency()).sum()
     }
 
+    /// Étape après laquelle la tranche attend les plus lentes : son dernier plugin.
+    /// `None` : dès l'entrée.
+    fn aligned_step(&self) -> Option<usize> {
+        self.order.steps().iter().rposition(
+            |step| matches!(step, Step::Plugin(slot) if self.plugins[usize::from(*slot)].is_some()),
+        )
+    }
+
+    fn adopt_order(&mut self) {
+        let wanted = self.effects.settings().order;
+        if self.order != wanted {
+            self.order = wanted;
+            // Le son en attente a suivi l'ancien ordre.
+            self.align.clear();
+            self.effects.clear_delay();
+            self.hold = self.timing.output.saturating_sub(self.timing.entry);
+        }
+    }
+
+    /// Rien ne s'entend : pas besoin de fondu.
+    fn end_turn(&mut self) {
+        self.turn = self.turn_frames;
+        self.hold = 0;
+    }
+
+    /// Fondu autour d'un changement d'ordre.
+    fn fade_turn(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let waiting = self.order != self.effects.settings().order;
+        let closing = waiting || self.hold > 0;
+        if !closing && self.turn == self.turn_frames {
+            return;
+        }
+        for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+            self.turn = if closing {
+                self.turn.saturating_sub(1)
+            } else {
+                (self.turn + 1).min(self.turn_frames)
+            };
+            let gain = self.turn as f32 / self.turn_frames as f32;
+            *left *= gain;
+            *right *= gain;
+        }
+        if !waiting {
+            self.hold = self.hold.saturating_sub(left.len());
+        }
+    }
+
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
         if self.is_settled() {
             self.left_gain.snap();
             self.right_gain.snap();
             self.effects.reset();
+            self.adopt_order();
+            self.end_turn();
         }
     }
 
@@ -269,45 +357,112 @@ impl Channel {
         self.effects.is_ringing()
     }
 
+    /// Instant du morceau entendu là où le son a `late` échantillons de retard.
+    fn moment(&self, state: &PlayState, late: usize) -> Moment {
+        let late = late as f64 / f64::from(self.sample_rate);
+        let seconds = state.position as f64 / f64::from(self.sample_rate);
+        let beats = state.quarters - late * f64::from(state.tempo) / 60.0;
+        Moment {
+            tempo: state.tempo,
+            position: state.playing.then_some((beats, seconds - late)),
+        }
+    }
+
     /// Traite un bloc sur place. `fed` : un son y entre. Renvoie `None` s'il n'y a
     /// plus rien à entendre ; le contenu des tampons n'est alors pas modifié.
     /// `links` : ce qui pilote la tranche, et ce qu'elle pilote.
     pub fn process(
         &mut self,
         state: &PlayState,
-        mut fed: bool,
-        links: Links,
+        fed: bool,
+        mut links: Links,
         left: &mut [f32],
         right: &mut [f32],
     ) -> Option<Activity> {
-        if self.has_plugins() {
-            for (rank, plugin) in self.plugins.iter_mut().enumerate() {
-                let Some(plugin) = plugin else {
-                    continue;
-                };
-                let count = self.automation.as_mut().map_or(0, |automation| {
-                    let choose = |param| match param {
-                        Param::Plugin { slot, id } if slot == rank => Some(id),
-                        _ => None,
-                    };
-                    automation.changes(choose, &mut self.params)
-                });
-                let events = Events {
-                    params: &self.params[..count],
-                    ..Events::default()
-                };
-                plugin.process(state, events, left, right);
-            }
-            fed = is_audible(left, right);
-            self.sounding = fed;
+        if self.turn == 0 {
+            self.adopt_order();
         }
         // Un compresseur piloté suit son pilote même quand la tranche se tait : au
         // retour du son, la réduction est déjà la bonne.
-        fed |= links.key.is_some_and(|key| key.sounding);
+        let led = links.key.is_some_and(|key| key.sounding);
+        let resting = self.tail == 0 && !self.effects.is_ringing();
         let transparent = self.effects.is_transparent() && self.align.length() == 0;
-        if fed {
+        let aligned = self.aligned_step();
+        // `live` : un son arrive à cette étape. `used` : un effet ou la sortie en a reçu.
+        let (mut live, mut used) = (fed, led);
+        let mut late = self.timing.entry;
+        // Une seule valeur invalide resterait dans les filtres pour toujours.
+        let mut checked = false;
+        let mut activity = Activity::default();
+        if aligned.is_none() && !transparent && (live || led || !resting) {
+            clean(left, right);
+            checked = true;
+            self.align.process(left, right);
+            late += self.align.length();
+        }
+        let order = self.order;
+        for (rank, step) in order.steps().iter().enumerate() {
+            match *step {
+                Step::Plugin(slot) => {
+                    let slot = usize::from(slot);
+                    let Some(plugin) = &mut self.plugins[slot] else {
+                        continue;
+                    };
+                    let count = self.automation.as_mut().map_or(0, |automation| {
+                        let choose = |param| match param {
+                            Param::Plugin { slot: known, id } if known == slot => Some(id),
+                            _ => None,
+                        };
+                        automation.changes(choose, &mut self.params)
+                    });
+                    let events = Events {
+                        params: &self.params[..count],
+                        ..Events::default()
+                    };
+                    plugin.process(state, events, left, right);
+                    late += plugin.latency();
+                    live = is_audible(left, right);
+                    self.sounding = live;
+                    checked = false;
+                }
+                Step::Effect(kind) => {
+                    if transparent || !(live || led || !resting) {
+                        continue;
+                    }
+                    if !checked {
+                        clean(left, right);
+                        checked = true;
+                    }
+                    used |= live && !self.effects.is_idle(kind);
+                    let moment = self.moment(state, late);
+                    let reduction = self.effects.apply(kind, &moment, links.key, left, right);
+                    activity.reduction.merge(reduction);
+                    match kind {
+                        EffectKind::Compressor => late += self.effects.latency(),
+                        EffectKind::Equalizer => {
+                            if let Some(scope) = &mut links.scope {
+                                scope.record(left, right);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if aligned == Some(rank) && !transparent && (live || led || !resting) {
+                clean(left, right);
+                checked = true;
+                self.align.process(left, right);
+                late += self.align.length();
+            }
+        }
+        if !checked && !transparent {
+            // Le dernier mot est revenu à un plugin.
+            clean(left, right);
+        }
+        used |= live;
+        if used {
             self.tail = if transparent { 0 } else { self.tail_frames };
-        } else if self.tail == 0 && !self.effects.is_ringing() {
+        } else if resting {
             self.settle();
             if let Some(tap) = links.tap {
                 tap.record(None);
@@ -316,12 +471,10 @@ impl Channel {
         } else {
             self.tail = self.tail.saturating_sub(left.len());
         }
-
-        let mut activity = Activity::default();
         if !transparent {
-            self.align.process(left, right);
-            activity.reduction = self.effects.process(state.tempo, links.key, left, right);
+            self.effects.finish(left.len());
         }
+        self.fade_turn(left, right);
         if let Some(tap) = links.tap {
             tap.record(Some((left, right)));
         }
@@ -334,5 +487,11 @@ impl Channel {
             ];
         }
         Some(activity)
+    }
+}
+
+fn clean(left: &mut [f32], right: &mut [f32]) {
+    for sample in left.iter_mut().chain(right) {
+        *sample = sanitize(*sample);
     }
 }
