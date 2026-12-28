@@ -30,6 +30,16 @@ impl Document {
         })
     }
 
+    /// Projet neuf tiré d'un modèle : rien à perdre tant qu'il n'a pas changé.
+    pub fn from_template(project: Project) -> Self {
+        Self {
+            saved: project.clone(),
+            committed: project.clone(),
+            project,
+            ..Default::default()
+        }
+    }
+
     /// Projet retrouvé après un arrêt brutal, donc différent de son fichier.
     pub fn recover(path: Option<PathBuf>, project: Project) -> Self {
         let saved = path.as_deref().and_then(|path| Project::load(path).ok());
@@ -80,6 +90,11 @@ impl Document {
         if self.project == self.committed {
             return Vec::new();
         }
+        self.committed.copy_folds(&self.project);
+        if self.project == self.committed {
+            // Replier un dossier n'est pas une étape d'annulation.
+            return Vec::new();
+        }
         let thawed = self.project.thaw_changed(&self.committed);
         let previous = std::mem::replace(&mut self.committed, self.project.clone());
         self.undo.push(previous);
@@ -100,7 +115,8 @@ impl Document {
 
     pub fn undo(&mut self) {
         self.commit();
-        if let Some(previous) = self.undo.pop() {
+        if let Some(mut previous) = self.undo.pop() {
+            previous.copy_folds(&self.project);
             self.redo
                 .push(std::mem::replace(&mut self.committed, previous));
             self.project = self.committed.clone();
@@ -109,7 +125,8 @@ impl Document {
 
     pub fn redo(&mut self) {
         self.commit();
-        if let Some(next) = self.redo.pop() {
+        if let Some(mut next) = self.redo.pop() {
+            next.copy_folds(&self.project);
             self.undo.push(std::mem::replace(&mut self.committed, next));
             self.project = self.committed.clone();
         }
@@ -145,6 +162,24 @@ mod tests {
         document.project.tempo = 60.0;
         document.commit();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn folding_is_not_a_step() {
+        let mut document = Document::default();
+        document.project.add_track();
+        document.project.add_folder("Dossier".to_owned(), &[0]);
+        document.commit();
+        document.project.tempo = 90.0;
+        document.commit();
+        document.project.folders[0].folded = true;
+        assert!(document.commit().is_empty());
+        document.undo();
+        assert_eq!(document.project.tempo, 120.0);
+        assert!(document.project.folders[0].folded);
+        document.redo();
+        assert_eq!(document.project.tempo, 90.0);
+        assert!(document.project.folders[0].folded && !document.can_redo());
     }
 
     #[test]

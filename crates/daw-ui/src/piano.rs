@@ -22,7 +22,6 @@ use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
 use crate::rhythm::{MAX_PATTERNS, Pattern};
 use crate::steps::{Entry, Source, Steps, piano_key};
-use crate::timeline::CLIP_COLORS;
 
 const CONTROLS_WIDTH: f32 = 230.0;
 const KEYS_WIDTH: f32 = 44.0;
@@ -1930,7 +1929,7 @@ impl PianoRoll {
         for (index, shown) in project.tracks.iter().enumerate() {
             let color = match self.around {
                 _ if index == track => NOTE_COLOR,
-                Around::Everything => CLIP_COLORS[index % CLIP_COLORS.len()],
+                Around::Everything => project.track_color(index),
                 _ => continue,
             };
             for (rank, other) in shown.clips.iter().enumerate() {

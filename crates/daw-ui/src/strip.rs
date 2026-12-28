@@ -1,19 +1,20 @@
 //! Tranche de mixage d'une piste, affichée à gauche de son couloir.
 
-use daw_core::Strip;
 use daw_core::effects::EffectSettings;
+use daw_core::{MAX_TRACKS, Strip};
 use daw_io::InputChannels;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
-    Button, Color32, Key, Label, PointerButton, Popup, Response, RichText, Sense, Slider, TextEdit,
-    Ui,
+    Button, Color32, Grid, Key, Label, PointerButton, Popup, Response, RichText, Sense, Slider,
+    Stroke, StrokeKind, TextEdit, Ui, vec2,
 };
 
 use crate::audio_panel::{channel_options, channels_label};
 use crate::automation::{self, Curves, Target};
+use crate::folders::{Folder, PALETTE};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
-use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project};
+use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project, Track};
 
 /// Explique un curseur bloqué.
 pub const DRIVEN: &str = "Suit sa courbe : modifiez-la avec le bouton A";
@@ -21,7 +22,7 @@ pub const DRIVEN: &str = "Suit sa courbe : modifiez-la avec le bouton A";
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
 const EFFECTS_COLOR: Color32 = Color32::from_rgb(110, 175, 230);
 const ARM_COLOR: Color32 = Color32::from_rgb(230, 70, 70);
-const SOLO_COLOR: Color32 = Color32::from_rgb(225, 180, 60);
+pub const SOLO_COLOR: Color32 = Color32::from_rgb(225, 180, 60);
 
 /// Ce que toutes les tranches ont en commun.
 pub struct Panel<'a> {
@@ -46,6 +47,15 @@ pub enum TrackAction {
     Grab,
     MoveUp,
     MoveDown,
+    Duplicate,
+    /// Choisit sa couleur ; `None` : celle donnée d'office.
+    Color(Option<u8>),
+    /// La range dans un nouveau dossier.
+    NewFolder,
+    IntoFolder(u64),
+    LeaveFolder,
+    /// En fait un modèle.
+    Template,
     Freeze,
     Thaw,
     /// Déplie ou replie ses prises.
@@ -63,7 +73,13 @@ pub fn show(
 ) -> Option<TrackAction> {
     let mut action = None;
     let strip = Strip::Track(index);
-    let last = project.tracks.len() - 1;
+    let menu = TrackMenu {
+        up: project.next_spot(index, true).is_some(),
+        down: project.next_spot(index, false).is_some(),
+        room: project.tracks.len() < MAX_TRACKS,
+        takes: panel.takes,
+        folders: &project.folders,
+    };
     let track = &mut project.tracks[index];
     let driven = |target| automation::driven(&track.automation, target, panel.playhead);
     let (driven_gain, driven_pan) = (driven(Target::Volume), driven(Target::Pan));
@@ -72,16 +88,13 @@ pub fn show(
         let name_width = ui.available_width() - 128.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
-            let hint = "Glisser pour déplacer, clic droit pour geler";
+            let hint = "Glisser pour déplacer, clic droit pour le reste";
             if let Some(response) = name(ui, &mut track.name, hint) {
                 if response.drag_started_by(PointerButton::Primary) {
                     action = Some(TrackAction::Grab);
                 }
-                let frozen = track.frozen.is_some();
-                Popup::context_menu(&response).show(|ui| {
-                    let chosen = track_menu(ui, frozen, panel.takes, index > 0, index < last);
-                    action = chosen.or(action);
-                });
+                Popup::context_menu(&response)
+                    .show(|ui| action = track_menu(ui, track, &menu).or(action));
             }
         });
         let hint = if track.is_midi() {
@@ -104,7 +117,9 @@ pub fn show(
         }
     });
 
-    ui.spacing_mut().slider_width = 118.0;
+    // Dans un dossier, la tranche est en retrait, donc plus étroite.
+    let width = ui.available_width();
+    ui.spacing_mut().slider_width = width - 100.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
         volume(ui, &mut track.gain_db, driven_gain);
@@ -112,7 +127,7 @@ pub fn show(
     ui.horizontal(|ui| {
         ui.weak("Pan");
         // La place de deux boutons à droite.
-        ui.spacing_mut().slider_width = 62.0;
+        ui.spacing_mut().slider_width = width - 156.0;
         let track = &mut project.tracks[index];
         pan_slider(ui, &mut track.pan, driven_pan);
         let active = has_effects(&track.effects, &track.plugins);
@@ -135,14 +150,70 @@ fn input_menu(ui: &mut Ui, input: &mut Option<InputChannels>, available: u16) {
     }
 }
 
-fn track_menu(
-    ui: &mut Ui,
-    frozen: bool,
-    takes: Option<bool>,
+/// Pastilles de la palette. Renvoie la couleur choisie.
+pub fn color_menu(ui: &mut Ui, current: Option<u8>) -> Option<Option<u8>> {
+    let mut chosen = None;
+    Grid::new("colors").spacing(vec2(5.0, 5.0)).show(ui, |ui| {
+        for (rank, (name, color)) in (0..).zip(PALETTE) {
+            let (rect, response) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
+            ui.painter().rect_filled(rect, 4, color);
+            if current == Some(rank) || response.hovered() {
+                let line = Stroke::new(2.0, ui.visuals().strong_text_color());
+                ui.painter().rect_stroke(rect, 4, line, StrokeKind::Outside);
+            }
+            if response.on_hover_text(name).clicked() {
+                chosen = Some(Some(rank));
+                ui.close();
+            }
+            if rank % 4 == 3 {
+                ui.end_row();
+            }
+        }
+    });
+    if ui
+        .add_enabled(current.is_some(), Button::new("Couleur d'office"))
+        .clicked()
+    {
+        chosen = Some(None);
+    }
+    chosen
+}
+
+/// Ce que le menu d'une piste doit savoir du projet.
+struct TrackMenu<'a> {
     up: bool,
     down: bool,
-) -> Option<TrackAction> {
-    let freeze = if frozen {
+    /// Il reste de la place pour une piste.
+    room: bool,
+    takes: Option<bool>,
+    folders: &'a [Folder],
+}
+
+fn track_menu(ui: &mut Ui, track: &Track, menu: &TrackMenu) -> Option<TrackAction> {
+    let mut chosen = None;
+    ui.menu_button("Couleur", |ui| {
+        chosen = color_menu(ui, track.color).map(TrackAction::Color);
+    });
+    ui.menu_button("Dossier", |ui| {
+        if ui
+            .button("Nouveau dossier")
+            .on_hover_text("Avec les pistes des clips choisis, si celle-ci en fait partie")
+            .clicked()
+        {
+            chosen = Some(TrackAction::NewFolder);
+        }
+        for folder in menu.folders {
+            let inside = track.folder == Some(folder.id);
+            if ui.selectable_label(inside, &folder.name).clicked() && !inside {
+                chosen = Some(TrackAction::IntoFolder(folder.id));
+            }
+        }
+        if track.folder.is_some() && ui.button("Sortir du dossier").clicked() {
+            chosen = Some(TrackAction::LeaveFolder);
+        }
+    });
+    let takes = menu.takes;
+    let freeze = if track.frozen.is_some() {
         (
             TrackAction::Thaw,
             "Dégeler",
@@ -154,8 +225,19 @@ fn track_menu(
                     ne demandent plus de calcul. La modifier la dégèle.";
         (TrackAction::Freeze, "Geler", true, hint)
     };
-    let mut chosen = None;
     for (action, name, enabled, hint) in [
+        (
+            TrackAction::Duplicate,
+            "Dupliquer",
+            menu.room,
+            "Avec ses clips, ses effets et ses plugins",
+        ),
+        (
+            TrackAction::Template,
+            "Enregistrer comme modèle…",
+            true,
+            "Son instrument, ses effets, ses plugins et ses bus, sans ses clips",
+        ),
         (
             TrackAction::Takes,
             if takes == Some(true) {
@@ -170,13 +252,13 @@ fn track_menu(
         (
             TrackAction::MoveUp,
             "Monter",
-            up,
+            menu.up,
             "Ou glisser le nom de la piste",
         ),
         (
             TrackAction::MoveDown,
             "Descendre",
-            down,
+            menu.down,
             "Ou glisser le nom de la piste",
         ),
         (
@@ -318,7 +400,7 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
         .double_clicked()
 }
 
-fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) -> Response {
+pub fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) -> Response {
     let mut button = Button::selectable(*value, label);
     if *value {
         button = Button::selectable(true, RichText::new(label).color(Color32::BLACK).strong())

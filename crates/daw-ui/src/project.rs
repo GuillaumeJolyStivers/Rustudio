@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
+use crate::folders::Folder;
 use crate::harmony::Scale;
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
@@ -52,7 +53,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
-const FILE_VERSION: u32 = 18;
+/// 19 : couleurs et dossiers de pistes.
+const FILE_VERSION: u32 = 19;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -386,6 +388,12 @@ impl Clip {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Track {
     pub name: String,
+    /// Rang dans la palette ; sinon, celle du dossier ou du rang de la piste.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<u8>,
+    /// Dossier qui la contient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<u64>,
     pub gain_db: f32,
     pub pan: f32,
     pub muted: bool,
@@ -432,6 +440,20 @@ fn without_key(mut effects: EffectSettings) -> EffectSettings {
     effects
 }
 
+/// Vrai si ces clips donnent le même son, même copiés sur une autre piste.
+fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
+    let same = |(a, b): (&Clip, &Clip)| {
+        a == b
+            || *a
+                == Clip {
+                    id: a.id,
+                    pattern: a.pattern,
+                    ..b.clone()
+                }
+    };
+    a.len() == b.len() && a.iter().zip(b).all(same)
+}
+
 fn is_after_freeze(curve: &Automation) -> bool {
     match curve.target {
         Target::Volume | Target::Pan | Target::Send(_) => true,
@@ -475,6 +497,8 @@ impl Track {
         };
         Cow::Owned(Self {
             name: String::new(),
+            color: None,
+            folder: None,
             gain_db: self.gain_db,
             pan: self.pan,
             muted: self.muted,
@@ -507,6 +531,7 @@ impl Track {
             pan: 0.0,
             muted: false,
             soloed: false,
+            folder: None,
             output: None,
             sends: Vec::new(),
             frozen: None,
@@ -533,7 +558,7 @@ impl Track {
             _ => false,
         };
         instruments
-            && self.clips == other.clips
+            && same_clips(&self.clips, &other.clips)
             && without_key(self.effects) == without_key(other.effects)
             && self.plugins.len() == other.plugins.len()
             && (self.plugins.iter().zip(&other.plugins)).all(|(a, b)| same_slot(a, b))
@@ -707,6 +732,9 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "MasterStrip::is_empty")]
     pub master: MasterStrip,
     pub tracks: Vec<Track>,
+    /// Dans n'importe quel ordre : leurs pistes donnent leur place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     #[serde(default)]
     pub buses: Vec<Bus>,
 }
@@ -727,6 +755,7 @@ impl Default for Project {
             },
             master: MasterStrip::default(),
             tracks: Vec::new(),
+            folders: Vec::new(),
             buses: Vec::new(),
         }
     }
@@ -925,6 +954,12 @@ impl Project {
         }
     }
 
+    /// Insère une piste ; celles d'après se décalent.
+    pub fn insert_track(&mut self, index: usize, track: Track) {
+        self.renumber_drivers(|other| Some(other + usize::from(other >= index)));
+        self.tracks.insert(index, track);
+    }
+
     /// Supprime une piste. Ce qu'elle pilotait suit de nouveau son propre son.
     pub fn remove_track(&mut self, index: usize) {
         self.tracks.remove(index);
@@ -933,6 +968,7 @@ impl Project {
             Ordering::Equal => None,
             Ordering::Greater => Some(track - 1),
         });
+        self.drop_empty_folders();
     }
 
     fn renumber_drivers(&mut self, new: impl Fn(usize) -> Option<usize>) {
@@ -977,6 +1013,8 @@ impl Project {
     /// Ne garde que ces pistes, dans cet ordre. Celles qui les pilotent, ou qui
     /// pilotent un bus ou le mixage général, viennent ensuite, muettes.
     pub fn keep_tracks(&mut self, kept: &[usize]) {
+        // Un dossier en solo rendrait audible ce qui ne fait que piloter.
+        self.dissolve_folders();
         let mut chosen = kept.to_vec();
         let buses = self.buses.iter().map(|bus| &bus.effects);
         let mut drivers: Vec<_> = buses
@@ -1843,6 +1881,7 @@ impl Project {
         if let Some(scale) = &mut self.scale {
             scale.root %= 12;
         }
+        self.sanitize_folders();
         let track_count = self.tracks.len();
         self.renumber_drivers(|track| (track < track_count).then_some(track));
         for index in 0..track_count {

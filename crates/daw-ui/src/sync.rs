@@ -113,6 +113,7 @@ impl EngineSync {
         let empty = Track::default();
         for (index, sent) in self.tracks.iter_mut().enumerate() {
             let track = project.tracks.get(index).unwrap_or(&empty);
+            let (muted, soloed) = project.heard(index);
             let track = &*track.played(media);
             let is_ready = |clip: &Clip| clip.is_midi() || media.of_clip(clip).is_some();
             // L'ancienne version joue tant que l'étirement n'est pas calculé.
@@ -159,13 +160,19 @@ impl EngineSync {
                 send(pan_command(index, track))?;
                 sent.settings.pan = track.pan;
             }
-            if track.muted != sent.settings.muted {
-                send(mute_command(index, track))?;
-                sent.settings.muted = track.muted;
+            if muted != sent.settings.muted {
+                send(Command::SetTrackMute {
+                    track: index,
+                    muted,
+                })?;
+                sent.settings.muted = muted;
             }
-            if track.soloed != sent.settings.soloed {
-                send(solo_command(index, track))?;
-                sent.settings.soloed = track.soloed;
+            if soloed != sent.settings.soloed {
+                send(Command::SetTrackSolo {
+                    track: index,
+                    soloed,
+                })?;
+                sent.settings.soloed = soloed;
             }
             if track.effects.uses_space() && !sent.space {
                 send(space_command(Strip::Track(index), self.sample_rate))?;
@@ -254,14 +261,21 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         }
     }
     for (index, track) in played.iter().enumerate() {
+        let (muted, soloed) = project.heard(index);
         commands.extend([
             playlist_command(index, track, media, sample_rate),
             instrument_command(index, track),
             bank_command(index, track, media),
             gain_command(index, track),
             pan_command(index, track),
-            mute_command(index, track),
-            solo_command(index, track),
+            Command::SetTrackMute {
+                track: index,
+                muted,
+            },
+            Command::SetTrackSolo {
+                track: index,
+                soloed,
+            },
             effects_command(Strip::Track(index), track.effects),
             output_command(index, track),
             automation_command(Strip::Track(index), &track_curves(track, sample_rate)),
@@ -362,20 +376,6 @@ fn pan_command(track: usize, settings: &Track) -> Command {
     Command::SetTrackPan {
         track,
         pan: settings.pan,
-    }
-}
-
-fn mute_command(track: usize, settings: &Track) -> Command {
-    Command::SetTrackMute {
-        track,
-        muted: settings.muted,
-    }
-}
-
-fn solo_command(track: usize, settings: &Track) -> Command {
-    Command::SetTrackSolo {
-        track,
-        soloed: settings.soloed,
     }
 }
 
@@ -716,6 +716,57 @@ mod tests {
                 .fold(0.0, f32::max);
             assert!(worst < 1.0e-3, "{worst}");
         }
+    }
+
+    #[test]
+    fn a_folder_mutes_and_solos_its_tracks_in_one_click() {
+        let media = Media::default();
+        let mut project = project(vec![Vec::new(); 4]);
+        project.tracks[1].muted = true;
+        let id = project.add_folder("Dossier".into(), &[1, 2]).0.unwrap();
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.folder_mut(id).unwrap().muted = true;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetTrackMute {
+                track: 2,
+                muted: true
+            }]
+        ));
+        // La piste déjà muette le reste quand le dossier ne l'est plus.
+        let folder = project.folder_mut(id).unwrap();
+        (folder.muted, folder.soloed) = (false, true);
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [
+                Command::SetTrackSolo {
+                    track: 1,
+                    soloed: true
+                },
+                Command::SetTrackMute {
+                    track: 2,
+                    muted: false
+                },
+                Command::SetTrackSolo {
+                    track: 2,
+                    soloed: true
+                }
+            ]
+        ));
+        let setup = full_setup(&project, &media, 48_000);
+        let solos = setup
+            .iter()
+            .filter(|command| matches!(command, Command::SetTrackSolo { soloed: true, .. }));
+        assert_eq!(solos.count(), 2);
+        // Geler une piste d'un dossier muet rend tout de même son son.
+        let folder = project.folder_mut(id).unwrap();
+        (folder.muted, folder.soloed) = (true, true);
+        project.tracks[2].effects.compressor.enabled = true;
+        project.tracks[2].effects.compressor.key = Some(1);
+        let source = project.to_freeze(2).unwrap();
+        assert_eq!(source.heard(0), (false, false));
+        assert_eq!(source.heard(1), (true, false));
     }
 
     #[test]

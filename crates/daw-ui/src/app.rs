@@ -22,17 +22,18 @@ use crate::cursor;
 use crate::document::Document;
 use crate::export::{self, Division, Exporting, Span};
 use crate::loudness_meter::LoudnessMeter;
-use crate::media::{Media, file_name};
+use crate::media::{Media, file_name, safe_name};
 use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, LoopRange, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
-use crate::settings::{Settings, recovery_folder};
+use crate::settings::{Settings, recovery_folder, template_folder};
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
+use crate::templates::{Kind, Templates};
 use crate::tempo;
 use crate::timeline::{Playback, Timeline};
 use crate::updates::Updates;
@@ -116,6 +117,8 @@ struct Calibration {
 #[derive(Clone)]
 enum Leave {
     New,
+    /// Rang du modèle.
+    Template(usize),
     /// `None` : demander quel projet ouvrir.
     Open(Option<PathBuf>),
     Quit,
@@ -154,6 +157,12 @@ enum Action {
     AddTrack,
     AddMidiTrack,
     AddRhythmTrack,
+    /// Projet neuf, d'après le modèle de ce rang.
+    NewFrom(usize),
+    /// Piste ajoutée d'après le modèle de ce rang.
+    AddTrackFrom(usize),
+    SaveTemplate,
+    ManageTemplates,
     AudioDevices,
     About,
     OpenRecent(usize),
@@ -224,6 +233,7 @@ pub struct App {
     settings: Settings,
     audio_panel: AudioPanel,
     about: bool,
+    templates: Templates,
     updates: Updates,
     /// Écoute de l'entrée. Éteinte au lancement : sans casque, elle siffle.
     monitoring: bool,
@@ -283,6 +293,7 @@ impl App {
             settings: Settings::load(),
             audio_panel: AudioPanel::default(),
             about: false,
+            templates: Templates::new(template_folder()),
             updates: Updates::default(),
             monitoring: false,
             resume: None,
@@ -611,6 +622,10 @@ impl App {
     fn leave_now(&mut self, ctx: &Context, leave: Leave) {
         match leave {
             Leave::New => self.replace_document(Document::default()),
+            Leave::Template(rank) => match self.templates.project(rank) {
+                Ok(project) => self.replace_document(Document::from_template(project)),
+                Err(error) => self.fail(error),
+            },
             Leave::Open(path) => {
                 let picked = path.or_else(|| {
                     rfd::FileDialog::new()
@@ -1661,6 +1676,27 @@ impl App {
         let selected = &mut self.timeline.selected;
         match action {
             Action::New => self.leave(ctx, Leave::New),
+            Action::NewFrom(rank) => self.leave(ctx, Leave::Template(rank)),
+            Action::AddTrackFrom(rank) => match self.templates.track(rank) {
+                Ok(template) => {
+                    if project.add_from_template(template) {
+                        self.plugins.relocate(project);
+                    } else {
+                        self.fail(format!("Le projet est limité à {MAX_TRACKS} pistes."));
+                    }
+                }
+                Err(error) => self.fail(error),
+            },
+            Action::SaveTemplate => {
+                self.plugins.write_states(project, true);
+                let content = project.clone();
+                let name = self.project_name();
+                self.templates.ask(Kind::Project, &name, content);
+            }
+            Action::ManageTemplates => {
+                self.templates.refresh();
+                self.templates.open = true;
+            }
             Action::Open => self.leave(ctx, Leave::Open(None)),
             Action::Save => {
                 self.save(false);
@@ -1792,6 +1828,7 @@ impl App {
             }
         };
         let mut recent = None;
+        let mut template = None;
         let project = &self.document.project;
         let has_clips = project.clips().next().is_some();
         // L'éditeur de notes sait s'il a quelque chose à faire.
@@ -1801,6 +1838,12 @@ impl App {
         let has_room = project.tracks.len() < MAX_TRACKS;
         ui.menu_button("Fichier", |ui| {
             item(ui, true, "Nouveau", "Ctrl+N", Action::New);
+            ui.menu_button("Nouveau depuis un modèle", |ui| {
+                if let Some(rank) = self.templates.project_buttons(ui) {
+                    template = Some(Action::NewFrom(rank));
+                    ui.close();
+                }
+            });
             item(ui, true, "Ouvrir…", "Ctrl+O", Action::Open);
             ui.add_enabled_ui(!self.settings.recent.is_empty(), |ui| {
                 ui.menu_button("Projets récents", |ui| {
@@ -1818,6 +1861,9 @@ impl App {
             });
             item(ui, true, "Enregistrer", "Ctrl+S", Action::Save);
             item(ui, true, "Enregistrer sous…", "Ctrl+Maj+S", Action::SaveAs);
+            let label = "Enregistrer comme modèle…";
+            item(ui, true, label, "", Action::SaveTemplate);
+            item(ui, true, "Mes modèles…", "", Action::ManageTemplates);
             ui.separator();
             item(ui, self.can_export(), "Exporter…", "", Action::Export);
             let has_notes = project.clips().any(Clip::is_midi);
@@ -1903,6 +1949,14 @@ impl App {
                 "",
                 Action::AddRhythmTrack,
             );
+            ui.add_enabled_ui(has_room, |ui| {
+                ui.menu_button("Piste depuis un modèle", |ui| {
+                    if let Some(rank) = self.templates.track_buttons(ui) {
+                        template = Some(Action::AddTrackFrom(rank));
+                        ui.close();
+                    }
+                });
+            });
         });
         ui.menu_button("Plugins", |ui| {
             result = self.plugins.menu(ui, &mut self.settings);
@@ -1915,7 +1969,7 @@ impl App {
         {
             self.about = true;
         }
-        chosen.or(recent)
+        chosen.or(recent).or(template)
     }
 
     fn toolbar(&mut self, ui: &mut Ui, status: Status) -> Option<Action> {
@@ -2538,14 +2592,20 @@ impl eframe::App for App {
                 })
                 .inner;
         }
+        let mut started = None;
         let seek = CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
                 if self.document.project.tracks.is_empty() {
-                    ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() * 0.35);
                         ui.weak(
                             "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire des notes : Édition, Nouvelle piste MIDI ou Nouvelle boîte à rythme.",
-                        )
+                        );
+                        ui.add_space(16.0);
+                        ui.weak("Ou partez d'un modèle :");
+                        ui.add_space(4.0);
+                        started = self.templates.project_buttons(ui);
                     });
                     return None;
                 }
@@ -2587,6 +2647,25 @@ impl eframe::App for App {
         if let Some(action) = shortcut.or(clicked) {
             self.run(&ctx, action, status.playhead);
         }
+        if let Some(rank) = started {
+            self.run(&ctx, Action::NewFrom(rank), status.playhead);
+        }
+        if let Some(index) = self.timeline.duplicate.take() {
+            let project = &mut self.document.project;
+            // La copie part des réglages actuels des plugins.
+            self.plugins.write_states(project, true);
+            if project.duplicate_track(index) {
+                self.timeline.track_added(&mut self.editing, index + 1);
+            }
+        }
+        if let Some(index) = self.timeline.template.take() {
+            let project = &mut self.document.project;
+            self.plugins.write_states(project, true);
+            if let Some(content) = project.track_template(index) {
+                let name = project.tracks[index].name.clone();
+                self.templates.ask(Kind::Track, &name, content);
+            }
+        }
         let (tracks, buses) = (self.track_reductions, self.bus_reductions);
         let master = self.master_reduction;
         let sample_rate = self
@@ -2616,6 +2695,12 @@ impl eframe::App for App {
         self.show_audio_panel(&ctx);
         self.show_about(&ctx);
         self.show_export(&ctx);
+        if let Some(told) = self.templates.show(&ctx) {
+            self.notice = Some(match told {
+                Ok(text) => Notice::Info(text),
+                Err(error) => Notice::Error(error),
+            });
+        }
         self.confirm_dialog(&ctx);
         self.recovery_dialog(&ctx);
 
@@ -2669,21 +2754,6 @@ fn take_path(folder: &Path, track: &str, taken: impl Fn(&Path) -> bool) -> PathB
         }
         number += 1;
     }
-}
-
-/// Nom acceptable pour un fichier sur les trois systèmes.
-fn safe_name(name: &str) -> String {
-    let name: String = name
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .take(60)
-        .collect();
-    // Windows refuse aussi un point final.
-    name.trim().trim_end_matches('.').to_owned()
 }
 
 fn format_time(seconds: f64) -> String {

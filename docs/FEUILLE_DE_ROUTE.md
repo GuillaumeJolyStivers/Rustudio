@@ -35,6 +35,7 @@
 | 29. Écriture MIDI | Les autres clips en transparence dans l'éditeur, et le clip suivant de la piste ouvert d'un clic ; gamme du projet, accords posés d'un geste, transposition par degré, demi-ton ou octave, renversements, humanisation ; saisie pas à pas depuis un clavier MIDI, l'écran ou les lettres. Un accompagnement s'écrit sans quitter l'éditeur |
 | 30. Plugins partout | Fenêtre du plugin sous Windows, Linux (X11 ou XWayland) et macOS ; préréglages annoncés par les plugins, cherchés dans un processus à part ; sorties d'un instrument envoyées chacune dans un bus, à l'heure avec la piste ; recherche par nom et favoris. Fenêtre macOS essayée avec le plugin de test |
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, application fermée ou déjà ouverte ; avis de nouvelle version, une recherche par jour au plus, sans téléchargement ; mise à jour par-dessus l'ancienne version sans perte de réglage ; réglages lus champ par champ et écrits sans risque de coupure. Paquets toujours non signés, faute de certificats |
+| 32. Pistes organisées | Douze couleurs, reprises par les clips ; piste dupliquée avec ses clips, ses effets, ses plugins et leurs réglages ; dossiers à replier, à déplacer en bloc, à rendre muets ou solo d'un clic, dont les clips restent visibles en réduction ; modèles de piste, avec leurs bus, et de projet, dont deux fournis. Un projet de 40 pistes repliées tient dans la fenêtre d'origine, et un morceau part d'un modèle en deux clics |
 | 33. Boîte à rythme | Un même motif en grille ou en cercle : une ligne ou un anneau par son, chacun avec son nombre de pas ; frappes posées d'un clic ou en glissant, réparties régulièrement, décalées en tournant. Force, chance et roulement par frappe, swing, plusieurs motifs par piste et leurs variantes, retouche pendant la lecture. Le clip se cale sur le cycle complet, se répète en s'allongeant et peut redevenir un clip de notes. Faite avant l'étape 32 |
 
 ## À valider avec du vrai matériel
@@ -64,7 +65,6 @@ groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.5 : composer plus vite** | | |
-| 32. Pistes organisées | Couleur par piste, reprise par ses clips ; piste dupliquée avec ses effets et ses plugins ; dossiers de pistes repliables, avec mute et solo communs ; modèles de piste et de projet | Un projet de 40 pistes tient à l'écran une fois ses dossiers repliés, et un nouveau morceau part d'un modèle en deux clics |
 | 34. Arrangement | Insérer ou retirer des mesures partout à la fois ; copier ou déplacer une partie entre deux repères ; répéter un clip en tirant ; fondu enchaîné entre deux clips audio qui se touchent | Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
 | 35. Sons et rythme | Volet de fichiers avec dossiers favoris et écoute avant dépôt, calée sur le tempo ; swing repris par la quantification des notes ; tempo battu à la main | Une boucle s'écoute dans le tempo du projet en lecture, puis se dépose sans ouvrir l'explorateur |
 | **Version 0.6 : sculpter le son** | | |
@@ -241,6 +241,18 @@ groupe donne une version publiée.
   identiques.
 - Des lignes de longueurs différentes ne repartent ensemble qu'au bout d'un cycle, proposé
   comme longueur du clip jusqu'à 64 mesures. Un motif a 32 lignes de 64 pas au plus.
+- Un dossier n'a pas de rang : sa place est celle de sa première piste, et ses pistes se
+  suivent toujours. Tout déplacement passe par `place_track`, `place_folder` ou
+  `add_folder`, qui renvoient des `Moves` : ce qui désigne une piste par son rang les suit.
+- Le moteur ne connaît pas les dossiers. `Project::heard` donne le muet et le solo d'une piste,
+  dossier compris ; l'export et le gel passent par `dissolve_folders`.
+- Replier un dossier s'enregistre avec le projet, mais n'est pas une étape d'annulation
+  (`copy_folds`).
+- Une piste copiée reçoit des clips, des plugins et des motifs aux identifiants neufs. Gelée,
+  elle partage le rendu de l'original jusqu'à ce que l'une des deux change.
+- Un modèle de piste est un projet d'une piste, avec les bus qu'elle utilise. À l'ajout, un bus
+  de même nom sert tel quel, sinon il est créé. Un modèle ne copie pas les fichiers audio :
+  les déplacer le casse.
 - La gamme est enregistrée avec le projet, mais ne change rien au son : seul l'éditeur la lit.
 - Le pas à pas (`steps.rs`) a son propre curseur : la tête de lecture ne dépasse pas la fin du
   projet. Un accord se pose au relâchement de sa dernière touche : une seule annulation, et

@@ -82,10 +82,11 @@ pub struct Part {
 
 /// Fichiers à rendre, sans ceux qui seraient vides.
 pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) -> Vec<Part> {
-    let project = match choice.span {
+    let mut project = match choice.span {
         Span::Selection => only_selected(project, selection),
         Span::All | Span::Loop => project.clone(),
     };
+    project.dissolve_folders();
     let tracks = || project.tracks.iter().enumerate();
     let any_solo = project.tracks.iter().any(|track| track.soloed);
     let audible =
@@ -140,7 +141,7 @@ pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) ->
 }
 
 /// Vrai si la piste envoie du son à ce bus.
-fn feeds(track: &Track, bus: usize) -> bool {
+pub fn feeds(track: &Track, bus: usize) -> bool {
     let mut curves = track.automation.iter();
     track.output == Some(bus)
         || track.send_db(bus) > GAIN_FLOOR_DB
@@ -190,6 +191,7 @@ fn only_selected(project: &Project, selection: &Selection) -> Project {
         if track.clips.is_empty() {
             *track = Track {
                 name: std::mem::take(&mut track.name),
+                folder: track.folder,
                 muted: track.muted,
                 soloed: track.soloed,
                 ..Default::default()
@@ -613,6 +615,17 @@ mod tests {
         let solo = parts(&project, &choice(Division::Tracks), &none);
         assert_eq!(solo.len(), 1);
         assert_same(&sum(&solo, &media, mix.len()), &render(&project, &media));
+
+        // Le solo et le muet d'un dossier comptent comme ceux de ses pistes.
+        project.tracks[1].soloed = false;
+        project.buses[0].effects.compressor.enabled = false;
+        project.add_folder("Dossier".to_owned(), &[1, 2]);
+        project.folders[0].soloed = true;
+        let solo = parts(&project, &choice(Division::Tracks), &none);
+        assert_eq!(solo.len(), 2);
+        assert_same(&sum(&solo, &media, mix.len()), &render(&project, &media));
+        project.folders[0].muted = true;
+        assert!(parts(&project, &choice(Division::Tracks), &none).is_empty());
     }
 
     #[test]

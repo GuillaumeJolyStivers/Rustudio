@@ -14,6 +14,11 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Durée et hauteur** : dans le même menu, étirer un clip sans changer sa hauteur, ou le
   transposer sans changer sa durée. « Suivre le tempo » le garde calé sur les mesures ;
   indiquez le tempo d'une boucle, elle s'ajuste au projet.
+- **Organisation** : clic droit sur le nom d'une piste pour choisir sa couleur, la dupliquer
+  avec ses effets et ses plugins, ou la ranger dans un dossier. Un dossier se replie, se
+  déplace d'un bloc, et a son muet et son solo.
+- **Modèles** : Fichier, « Nouveau depuis un modèle » ; deux sont fournis, et tout projet ou
+  toute piste peut en devenir un.
 - **Repères** : endroits nommés au-dessus de la règle, à cliquer, tirer ou renommer.
 - **Projet** : projets récents ; « Rassembler les fichiers » copie à côté du projet tous les
   sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.

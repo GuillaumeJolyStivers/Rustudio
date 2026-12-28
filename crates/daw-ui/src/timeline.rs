@@ -14,12 +14,13 @@ use eframe::egui::{
 
 use crate::automation::{self, Curves, Shown};
 use crate::curve::Point;
+use crate::folders::Spot;
 use crate::media::Media;
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{
     CLIP_GAIN_DB, Clip, LevelEdit, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project,
-    Selection, moved_rank,
+    Selection,
 };
 use crate::stretch::{self, StretchEdit};
 use crate::strip::{self, Panel, TrackAction};
@@ -61,15 +62,13 @@ const CURVE: Color32 = Color32::from_rgb(150, 85, 200);
 const LOOP: Color32 = Color32::from_rgb(90, 160, 90);
 const RECORDING: Color32 = Color32::from_rgb(220, 60, 60);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
-/// Une par piste, à tour de rôle.
-pub const CLIP_COLORS: [Color32; 6] = [
-    Color32::from_rgb(70, 130, 180),
-    Color32::from_rgb(95, 150, 95),
-    Color32::from_rgb(170, 115, 70),
-    Color32::from_rgb(140, 100, 165),
-    Color32::from_rgb(60, 145, 145),
-    Color32::from_rgb(175, 90, 115),
-];
+const MUTED: Color32 = Color32::from_gray(110);
+/// Ligne d'un dossier, au-dessus de ses pistes ou à leur place.
+const FOLDER_HEIGHT: f32 = 30.0;
+/// Décalage des pistes d'un dossier.
+const INDENT: f32 = 8.0;
+/// Trait de couleur au bord d'une piste.
+const BAND: f32 = 4.0;
 
 /// Transport tel que la timeline doit le montrer.
 #[derive(Clone, Copy)]
@@ -105,8 +104,8 @@ struct ClipDrag {
 
 impl ClipDrag {
     /// Décale la sélection en bloc, sans la déformer aux limites du projet.
-    /// `row` : piste visée par le clip attrapé.
-    fn move_clips(&self, project: &mut Project, map: &TempoMap, shift: f64, row: isize) {
+    /// `row` : piste visée par le clip attrapé ; `None` : la sienne.
+    fn move_clips(&self, project: &mut Project, map: &TempoMap, shift: f64, row: Option<usize>) {
         let mut first = f64::INFINITY;
         let (mut top, mut bottom, mut grabbed_row) = (usize::MAX, 0, 0);
         for (track, clip) in &self.group {
@@ -123,6 +122,7 @@ impl ClipDrag {
             return;
         }
         let shift = shift.max(-first);
+        let row = row.map_or(grabbed_row, |row| row as isize);
         let rows = (row - grabbed_row).clamp(highest, lowest);
         // Un clip MIDI garde sa durée en temps, même sous un autre tempo.
         let from = map.quarters(self.original.start);
@@ -261,6 +261,34 @@ struct Marquee {
     before: Selection,
 }
 
+/// Ce que montre une ligne de la timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowKind {
+    Track(usize),
+    Folder(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    kind: RowKind,
+    /// Sous `rows_top`.
+    top: f32,
+    height: f32,
+}
+
+impl Row {
+    fn bottom(&self) -> f32 {
+        self.top + self.height
+    }
+}
+
+/// Où tomberait ce qu'on tire par son nom, et comment le montrer.
+struct Landing {
+    spot: Spot,
+    /// Haut et bas de ce qu'il faut marquer ; égaux pour un trait.
+    mark: (f32, f32),
+}
+
 /// Zoom, défilement et geste en cours.
 pub struct Timeline {
     /// Pixels par seconde.
@@ -282,8 +310,8 @@ pub struct Timeline {
     pub curves: Curves,
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
-    /// Haut de chaque piste sous `rows_top`, puis le bas de la dernière.
-    tops: Vec<f32>,
+    /// Lignes visibles, dans l'ordre : sans les pistes des dossiers repliés.
+    rows: Vec<Row>,
     pub selected: Selection,
     /// Pistes qui recevront la prochaine prise, dans l'ordre où elles ont été armées.
     /// Une seule piste MIDI à la fois : les claviers n'en jouent qu'une.
@@ -301,14 +329,17 @@ pub struct Timeline {
     pub opened: Option<u64>,
     /// Double-clic dans le vide : piste et instant.
     blank: Option<(usize, f64)>,
-    /// Piste tirée par son nom.
-    moving: Option<usize>,
+    /// Piste ou dossier tiré par son nom.
+    moving: Option<RowKind>,
     /// Repère tiré, et l'écart entre la souris et lui.
     marker_drag: Option<(usize, f64)>,
     level_edit: Option<LevelEdit>,
     stretch_edit: Option<StretchEdit>,
     /// Piste à geler ou à dégeler.
     pub freeze: Option<(usize, bool)>,
+    pub duplicate: Option<usize>,
+    /// Piste dont faire un modèle.
+    pub template: Option<usize>,
 }
 
 impl Timeline {
@@ -326,7 +357,7 @@ impl Timeline {
             point_drag: None,
             curves: Curves::new(),
             rows_top: 0.0,
-            tops: Vec::new(),
+            rows: Vec::new(),
             selected: Selection::new(),
             armed: Vec::new(),
             unfolded: BTreeSet::new(),
@@ -341,6 +372,8 @@ impl Timeline {
             level_edit: None,
             stretch_edit: None,
             freeze: None,
+            duplicate: None,
+            template: None,
         }
     }
 
@@ -408,19 +441,44 @@ impl Timeline {
             let track = project.tracks.get(*index);
             track.is_some_and(|track| track.has_takes())
         });
-        self.tops.clear();
+        self.rows.clear();
         let mut top = 0.0;
-        self.tops.push(top);
+        let mut add = |rows: &mut Vec<Row>, kind, height| {
+            rows.push(Row { kind, top, height });
+            top += height;
+        };
+        let mut folder = None;
         for index in 0..project.tracks.len() {
-            top += self.track_height(project, index);
-            self.tops.push(top);
+            let own = project.folder_of(index);
+            if let Some(own) = own.filter(|own| folder != Some(own.id)) {
+                add(&mut self.rows, RowKind::Folder(own.id), FOLDER_HEIGHT);
+            }
+            folder = own.map(|own| own.id);
+            if !own.is_some_and(|own| own.folded) {
+                let height = self.track_height(project, index);
+                add(&mut self.rows, RowKind::Track(index), height);
+            }
         }
     }
 
-    /// Rang de la piste à cette hauteur ; au moins leur nombre sous la dernière.
-    fn row_at(&self, y: f32) -> usize {
+    /// Haut d'une piste sous `rows_top` ; rien si elle est cachée.
+    fn track_top(&self, index: usize) -> Option<f32> {
+        let mut rows = self.rows.iter();
+        let row = rows.find(|row| row.kind == RowKind::Track(index))?;
+        Some(row.top)
+    }
+
+    /// Rang de la piste visible à cette hauteur, ou de la plus proche au-dessus.
+    fn row_at(&self, y: f32) -> Option<usize> {
         let y = y - self.rows_top;
-        self.tops.partition_point(|top| *top <= y).saturating_sub(1)
+        let place = self.rows.partition_point(|row| row.top <= y).max(1);
+        let track = |row: &Row| match row.kind {
+            RowKind::Track(index) => Some(index),
+            RowKind::Folder(_) => None,
+        };
+        let (above, below) = self.rows.split_at(place.min(self.rows.len()));
+        let above = above.iter().rev().find_map(track);
+        above.or_else(|| below.iter().find_map(track))
     }
 
     /// Arme ou désarme une piste.
@@ -500,18 +558,37 @@ impl Timeline {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.rows_top = ui.cursor().top();
-                for (index, meter) in meters.iter().enumerate().take(project.tracks.len()) {
-                    let height = self.track_height(project, index);
-                    let size = vec2(ui.available_width(), height);
+                for row in self.rows.clone() {
+                    let index = match row.kind {
+                        RowKind::Track(index) => index,
+                        RowKind::Folder(id) => {
+                            seek = self.folder_row(ui, id, project, &beats).or(seek);
+                            continue;
+                        }
+                    };
+                    let Some(meter) = meters.get(index) else {
+                        continue;
+                    };
+                    let size = vec2(ui.available_width(), row.height);
                     let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
                     if !ui.is_rect_visible(whole) {
                         continue;
                     }
                     let row = whole.with_max_y(whole.top() + LANE_HEIGHT);
                     let split = row.left() + STRIP_WIDTH;
+                    let mut left = whole.left();
+                    if let Some(folder) = project.folder_of(index) {
+                        let band = whole.with_max_x(left + BAND);
+                        ui.painter().rect_filled(band, 0, folder.color());
+                        left += INDENT;
+                    }
+                    let band = whole.with_min_x(left).with_max_x(left + BAND);
+                    ui.painter()
+                        .rect_filled(band, 0, project.track_color(index));
+                    let place = row.with_max_x(split).with_min_x(left + BAND);
                     let builder = UiBuilder::new()
                         .id_salt(("strip", index))
-                        .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
+                        .max_rect(place.shrink2(vec2(6.0, 5.0)));
                     // `new_child` n'alloue rien : la place est déjà réservée.
                     let mut armed = self.armed.contains(&index);
                     let was_armed = armed;
@@ -558,7 +635,7 @@ impl Timeline {
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
                     ui.painter().hline(whole.x_range(), whole.bottom(), line);
                 }
-                moved = self.drag_track(ui, project.tracks.len());
+                moved = self.drag_row(ui, project);
                 for index in 0..project.buses.len() {
                     self.mix_row(ui, project, Strip::Bus(index), &beats);
                 }
@@ -627,19 +704,50 @@ impl Timeline {
                     Ordering::Greater => Some(track - 1),
                 });
             }
-            Some((index, TrackAction::Grab)) => self.moving = Some(index),
-            Some((index, TrackAction::MoveUp)) => {
-                moved = index.checked_sub(1).map(|to| (index, to))
+            Some((index, TrackAction::Grab)) => self.moving = Some(RowKind::Track(index)),
+            Some((index, action @ (TrackAction::MoveUp | TrackAction::MoveDown))) => {
+                let spot = project.next_spot(index, action == TrackAction::MoveUp);
+                moved = spot.map(|spot| (RowKind::Track(index), spot));
             }
-            Some((index, TrackAction::MoveDown)) => moved = Some((index, index + 1)),
+            Some((index, TrackAction::Duplicate)) => self.duplicate = Some(index),
+            Some((index, TrackAction::Template)) => self.template = Some(index),
+            Some((index, TrackAction::Color(color))) => project.tracks[index].color = color,
+            Some((index, TrackAction::NewFolder)) => {
+                let tracks = project.tracks.iter().enumerate();
+                let chosen = tracks.filter(|(_, track)| {
+                    let mut clips = track.clips.iter();
+                    clips.any(|clip| self.selected.contains(&clip.id))
+                });
+                let mut chosen: Vec<_> = chosen.map(|(index, _)| index).collect();
+                if !chosen.contains(&index) {
+                    chosen = vec![index];
+                }
+                let name = format!("Dossier {}", project.folders.len() + 1);
+                let (_, moves) = project.add_folder(name, &chosen);
+                self.renumber(editing, |track| Some(moves.rank(track)));
+            }
+            Some((index, TrackAction::IntoFolder(id))) => {
+                let before = project.members(id).end;
+                let folder = Some(id);
+                moved = Some((RowKind::Track(index), Spot { before, folder }));
+            }
+            Some((index, TrackAction::LeaveFolder)) => {
+                let folder = project.folder_of(index).map(|folder| folder.id);
+                let before = folder.map_or(index, |id| project.members(id).end);
+                let folder = None;
+                moved = Some((RowKind::Track(index), Spot { before, folder }));
+            }
             Some((index, TrackAction::Freeze)) => self.freeze = Some((index, true)),
             Some((index, TrackAction::Thaw)) => self.freeze = Some((index, false)),
             Some((index, TrackAction::Takes)) => self.toggle_takes(index),
             None => {}
         }
-        if let Some((from, to)) = moved {
-            project.move_track(from, to);
-            self.renumber(editing, |track| Some(moved_rank(track, from, to)));
+        if let Some((kind, spot)) = moved {
+            let moves = match kind {
+                RowKind::Track(index) => project.place_track(index, spot),
+                RowKind::Folder(id) => project.place_folder(id, spot.before),
+            };
+            self.renumber(editing, |track| Some(moves.rank(track)));
         }
 
         // Au-dessus de tout le reste.
@@ -657,6 +765,11 @@ impl Timeline {
             Stroke::new(1.5, PLAYHEAD),
         );
         seek
+    }
+
+    /// À appeler après l'ajout d'une piste avant d'autres.
+    pub fn track_added(&mut self, editing: &mut Option<Strip>, index: usize) {
+        self.renumber(editing, |track| Some(track + usize::from(track >= index)));
     }
 
     /// Garde sur la même piste ce qui la désigne par son rang, après un changement.
@@ -681,20 +794,191 @@ impl Timeline {
         }
     }
 
-    /// Montre où irait la piste tirée. Au relâchement, renvoie son rang et le nouveau.
-    fn drag_track(&mut self, ui: &mut Ui, count: usize) -> Option<(usize, usize)> {
-        let from = self.moving.filter(|from| *from < count)?;
+    /// Ligne d'un dossier : son nom, son muet, son solo, et ses clips en réduction.
+    fn folder_row(
+        &mut self,
+        ui: &mut Ui,
+        id: u64,
+        project: &mut Project,
+        beats: &[GridLine],
+    ) -> Option<f64> {
+        let size = vec2(ui.available_width(), FOLDER_HEIGHT);
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        let members = project.members(id);
+        if !ui.is_rect_visible(row) {
+            return None;
+        }
+        let split = row.left() + STRIP_WIDTH;
+        let folder = project.folder_mut(id)?;
+        let color = folder.color();
+        let (folded, muted) = (folder.folded, folder.muted);
+        let head = row.with_max_x(split);
+        ui.painter()
+            .rect_filled(head, 0, color.gamma_multiply(0.25));
+        ui.painter()
+            .rect_filled(row.with_max_x(row.left() + BAND), 0, color);
+
+        let arrow = head
+            .with_min_x(head.left() + BAND)
+            .with_max_x(head.left() + 24.0);
+        let response = ui.interact(arrow, ui.scope_id().with(("fold", id)), Sense::click());
+        let center = arrow.center();
+        let corner = |x: f32, y: f32| center + if folded { vec2(y, x) } else { vec2(x, y) };
+        let shape = vec![corner(-5.0, -3.0), corner(5.0, -3.0), corner(0.0, 4.0)];
+        let ink = ui.style().interact(&response).text_color();
+        ui.painter()
+            .add(Shape::convex_polygon(shape, ink, Stroke::NONE));
+        let hint = if folded {
+            "Montrer ses pistes"
+        } else {
+            "Cacher ses pistes"
+        };
+        if response.on_hover_text(hint).clicked() {
+            folder.folded = !folded;
+        }
+
+        let mut dissolved = false;
+        let mut fold_all = None;
+        let place = head.with_min_x(arrow.right()).shrink2(vec2(6.0, 5.0));
+        let builder = UiBuilder::new().id_salt(("folder", id)).max_rect(place);
+        let header = &mut ui.new_child(builder);
+        header.horizontal(|ui| {
+            let name_width = ui.available_width() - 84.0;
+            ui.scope(|ui| {
+                ui.set_width(name_width);
+                let hint = "Glisser pour déplacer le dossier, clic droit pour sa couleur";
+                if let Some(response) = strip::name(ui, &mut folder.name, hint) {
+                    if response.drag_started_by(PointerButton::Primary) {
+                        self.moving = Some(RowKind::Folder(id));
+                    }
+                    Popup::context_menu(&response).show(|ui| {
+                        ui.menu_button("Couleur", |ui| {
+                            if let Some(color) = strip::color_menu(ui, folder.color) {
+                                folder.color = color;
+                            }
+                        });
+                        if ui.button("Replier tous les dossiers").clicked() {
+                            fold_all = Some(true);
+                        }
+                        if ui.button("Déplier tous les dossiers").clicked() {
+                            fold_all = Some(false);
+                        }
+                        dissolved = ui
+                            .button("Défaire le dossier")
+                            .on_hover_text("Ses pistes restent")
+                            .clicked();
+                    });
+                }
+            });
+            ui.weak(format!("{:>2}", members.len()));
+            strip::mute_button(ui, &mut folder.muted);
+            strip::toggle(ui, &mut folder.soloed, "S", "Solo", strip::SOLO_COLOR);
+        });
+
+        let lane = row.with_min_x(split);
+        let seek = self.background(ui, lane, ui.scope_id().with(("folder lane", id)));
+        let painter = self.grid(ui, lane, beats);
+        if folded {
+            let height = ((lane.height() - 6.0) / members.len().max(1) as f32).min(8.0);
+            for (rank, index) in members.enumerate() {
+                let color = if muted || project.tracks[index].muted {
+                    MUTED
+                } else {
+                    project.track_color(index)
+                };
+                let top = lane.top() + 3.0 + rank as f32 * height;
+                for clip in &project.tracks[index].clips {
+                    let bar = Rect::from_x_y_ranges(
+                        self.x(lane, clip.start)..=self.x(lane, clip.end()),
+                        top..=top + (height - 1.0).max(1.0),
+                    );
+                    painter.rect_filled(bar, 1, color);
+                }
+            }
+        }
+        let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        ui.painter().hline(row.x_range(), row.bottom(), line);
+        if let Some(folded) = fold_all {
+            for folder in &mut project.folders {
+                folder.folded = folded;
+            }
+        }
+        if dissolved {
+            project.remove_folder(id);
+        }
+        seek
+    }
+
+    /// Où tomberait, à cette hauteur sous `rows_top`, ce qui est tiré.
+    fn landing(&self, project: &Project, moving: RowKind, y: f32) -> Landing {
+        let bottom = self.rows.last().map_or(0.0, Row::bottom);
+        let line = |before, folder, y| Landing {
+            spot: Spot { before, folder },
+            mark: (y, y),
+        };
+        let Some(row) = self.rows.iter().find(|row| y < row.bottom()) else {
+            return line(project.tracks.len(), None, bottom);
+        };
+        let upper = y < row.top + row.height / 2.0;
+        let own = match row.kind {
+            RowKind::Track(index) => project.tracks[index].folder,
+            RowKind::Folder(id) => Some(id),
+        };
+        if let RowKind::Folder(_) = moving
+            && let Some(id) = own
+        {
+            // Un dossier ne se pose pas dans un autre : avant ou après.
+            let members = project.members(id);
+            let inside = |row: &&Row| match row.kind {
+                RowKind::Track(index) => members.contains(&index),
+                RowKind::Folder(other) => other == id,
+            };
+            let rows = || self.rows.iter().filter(inside);
+            let top = rows().next().map_or(0.0, |row| row.top);
+            let bottom = rows().next_back().map_or(0.0, Row::bottom);
+            return if y < (top + bottom) / 2.0 {
+                line(members.start, None, top)
+            } else {
+                line(members.end, None, bottom)
+            };
+        }
+        match row.kind {
+            RowKind::Track(index) if upper => line(index, own, row.top),
+            RowKind::Track(index) => line(index + 1, own, row.bottom()),
+            RowKind::Folder(id) => {
+                let members = project.members(id);
+                let folded = project.folder(id).is_some_and(|folder| folder.folded);
+                if folded && y >= row.top + row.height / 4.0 {
+                    return Landing {
+                        spot: Spot {
+                            before: members.end,
+                            folder: own,
+                        },
+                        mark: (row.top, row.bottom()),
+                    };
+                }
+                if upper {
+                    line(members.start, None, row.top)
+                } else {
+                    line(members.start, own, row.bottom())
+                }
+            }
+        }
+    }
+
+    /// Montre où irait la piste ou le dossier tiré. Au relâchement, renvoie sa place.
+    fn drag_row(&mut self, ui: &mut Ui, project: &Project) -> Option<(RowKind, Spot)> {
+        let moving = self.moving.filter(|moving| match moving {
+            RowKind::Track(index) => *index < project.tracks.len(),
+            RowKind::Folder(id) => project.folder(*id).is_some(),
+        })?;
         let (pointer, down) =
             ui.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
         let pointer = pointer?;
-        let distance = |top: &f32| (self.rows_top + top - pointer.y).abs();
-        let tops = self.tops.iter().take(count + 1).enumerate();
-        let nearest = tops.min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)));
-        let place = nearest.map_or(from, |(place, _)| place);
+        let landing = self.landing(project, moving, pointer.y - self.rows_top);
         if !down {
             self.moving = None;
-            let to = if place > from { place - 1 } else { place };
-            return (to != from).then_some((from, to));
+            return Some((moving, landing.spot));
         }
         let view = ui.clip_rect();
         // Près d'un bord, la liste défile.
@@ -706,12 +990,21 @@ impl Timeline {
             ui.ctx().request_repaint();
         }
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        let y = self.rows_top + self.tops[place];
-        ui.painter().hline(
-            view.x_range(),
-            y,
-            Stroke::new(3.0, ui.visuals().selection.bg_fill),
+        let color = ui.visuals().selection.bg_fill;
+        // Le trait est en retrait quand on entre dans un dossier.
+        let indent = landing.spot.folder.map_or(0.0, |_| 2.0 * INDENT);
+        let left = view.left() + indent;
+        let (top, bottom) = landing.mark;
+        let mark = Rect::from_x_y_ranges(
+            left..=view.right(),
+            self.rows_top + top..=self.rows_top + bottom,
         );
+        if top == bottom {
+            ui.painter()
+                .hline(mark.x_range(), mark.top(), Stroke::new(3.0, color));
+        } else {
+            ui.painter().rect_filled(mark, 3, color.gamma_multiply(0.4));
+        }
         None
     }
 
@@ -733,7 +1026,7 @@ impl Timeline {
             let place = |time: f64| if free { time } else { map.snap(time, None) };
             if drag.kind == DragKind::Move {
                 let shift = place(drag.original.start + moved) - drag.original.start;
-                let row = self.row_at(pointer.y) as isize;
+                let row = self.row_at(pointer.y);
                 drag.move_clips(project, &map, shift, row);
             } else if let Some(clip) = project.clip_mut(drag.original.id) {
                 let available = if clip.is_midi() {
@@ -968,7 +1261,11 @@ impl Timeline {
             let area = Rect::from_two_pos(origin, pointer);
             self.selected = marquee.before.clone();
             for (index, track) in project.tracks.iter().enumerate() {
-                let top = self.rows_top + self.tops.get(index).copied().unwrap_or(0.0);
+                // Ce qui est caché ne se choisit pas au hasard.
+                let Some(top) = self.track_top(index) else {
+                    continue;
+                };
+                let top = self.rows_top + top;
                 let row = lanes.with_min_y(top).with_max_y(top + LANE_HEIGHT);
                 for clip in &track.clips {
                     if self.clip_rect(row, clip).intersects(area) {
@@ -1267,10 +1564,10 @@ impl Timeline {
 
         let painter = self.grid(ui, lane, beats);
         let track = &project.tracks[index];
-        let color = if track.muted {
-            Color32::from_gray(110)
+        let color = if project.heard(index).0 {
+            MUTED
         } else {
-            CLIP_COLORS[index % CLIP_COLORS.len()]
+            project.track_color(index)
         };
         for clip in &track.clips {
             let rect = self.clip_rect(lane, clip);
@@ -1307,7 +1604,7 @@ impl Timeline {
     ) {
         let track = &project.tracks[index];
         let count = (area.height() / TAKE_HEIGHT).round() as usize;
-        let color = CLIP_COLORS[index % CLIP_COLORS.len()];
+        let color = project.track_color(index);
         for take in 0..count {
             let top = area.top() + take as f32 * TAKE_HEIGHT;
             let row = area.with_min_y(top).with_max_y(top + TAKE_HEIGHT);
@@ -2117,6 +2414,100 @@ mod tests {
         assert_eq!(harness.project.tracks[count - 1].name, "Piste 0");
         assert_eq!(harness.project.tracks[0].name, "Piste 1");
         assert_eq!(harness.timeline.armed, [count - 1]);
+    }
+
+    /// Quatre pistes, de « a » à « d ». Leur nom est assez long pour être attrapé.
+    fn four_tracks() -> Harness {
+        let mut harness = Harness::new();
+        while harness.project.tracks.len() < 4 {
+            harness.project.add_track();
+            harness.meters.push(PeakMeter::new(Instant::now()));
+        }
+        for (track, name) in harness.project.tracks.iter_mut().zip(["a", "b", "c", "d"]) {
+            track.name = format!("{name} longue");
+        }
+        harness
+    }
+
+    fn names(harness: &Harness) -> String {
+        let tracks = harness.project.tracks.iter();
+        tracks.map(|track| &track.name[..1]).collect()
+    }
+
+    /// Abscisse du nom d'une piste, à gauche des couloirs.
+    const NAME: f32 = (30.0 - STRIP_WIDTH) / 100.0;
+
+    #[test]
+    fn tracks_are_dragged_in_and_out_of_a_folder() {
+        let mut harness = four_tracks();
+        harness.project.add_folder("Dossier".to_owned(), &[1, 2]);
+        harness.timeline.armed = vec![3];
+        harness.frame(Vec::new(), Modifiers::NONE);
+        // a, dossier, b, c, d.
+        let below = |rows: f32| rows * LANE_HEIGHT + FOLDER_HEIGHT;
+        let name = |rows: f32| (NAME, below(rows) + 14.0);
+        // Sur le bas de la dernière du dossier : dedans, à la fin.
+        harness.gesture(name(3.0), (NAME, below(2.9)), Modifiers::NONE);
+        assert_eq!(names(&harness), "abcd");
+        let folder = harness.project.tracks[1].folder;
+        assert_eq!(harness.project.tracks[3].folder, folder);
+        // Sous tout : dehors, sans changer de rang.
+        harness.gesture(name(3.0), (NAME, below(4.2)), Modifiers::NONE);
+        assert_eq!(harness.project.tracks[3].folder, None);
+        // « d » au-dessus de « c », dedans.
+        harness.gesture(name(3.0), (NAME, below(2.2)), Modifiers::NONE);
+        assert_eq!(names(&harness), "abdc");
+        assert_eq!(harness.project.members(folder.unwrap()), 1..4);
+        assert_eq!(harness.timeline.armed, [2]);
+        // Le dossier, par son nom, au-dessus de « a ».
+        let header = (NAME, LANE_HEIGHT + 14.0);
+        harness.gesture(header, (NAME, 10.0), Modifiers::NONE);
+        assert_eq!(names(&harness), "bdca");
+        assert_eq!(harness.timeline.armed, [1]);
+    }
+
+    #[test]
+    fn a_folded_folder_hides_its_tracks() {
+        let mut harness = four_tracks();
+        let id = harness.project.add_folder("Dossier".to_owned(), &[1, 2]).0;
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let arrow = ((14.0 - STRIP_WIDTH) / 100.0, LANE_HEIGHT + 14.0);
+        harness.gesture(arrow, arrow, Modifiers::NONE);
+        assert!(harness.project.folders[0].folded);
+        assert_eq!(harness.timeline.rows.len(), 3);
+        // Un clip tiré par-dessus arrive sur la première piste visible.
+        let y = LANE_HEIGHT / 2.0;
+        harness.gesture(
+            (1.0, y),
+            (1.0, y + LANE_HEIGHT + FOLDER_HEIGHT),
+            Modifiers::NONE,
+        );
+        assert_eq!(harness.clip(1).0, 3);
+        // Le rectangle de sélection ne prend rien de caché.
+        harness.gesture((5.0, 5.0), (0.5, 2.0 * LANE_HEIGHT), Modifiers::NONE);
+        assert!(harness.timeline.selected.contains(&1));
+        assert!(!harness.timeline.selected.contains(&2));
+        // Une piste lâchée sur le dossier y entre.
+        let name = (NAME, LANE_HEIGHT + FOLDER_HEIGHT + 14.0);
+        harness.gesture(name, (NAME, LANE_HEIGHT + 20.0), Modifiers::NONE);
+        assert_eq!(harness.project.members(id.unwrap()), 1..4);
+        assert_eq!(harness.timeline.rows.len(), 2);
+    }
+
+    #[test]
+    fn forty_tracks_fit_once_folded() {
+        let mut harness = Harness::new();
+        while harness.project.tracks.len() < 40 {
+            harness.project.add_track();
+        }
+        for group in 0..6 {
+            let tracks: Vec<_> = (group * 7..(group * 7 + 7).min(40)).collect();
+            harness.project.add_folder(group.to_string(), &tracks);
+            harness.project.folders[group].folded = true;
+        }
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let bottom = harness.timeline.rows.last().unwrap().bottom();
+        assert!(bottom < 300.0, "{bottom}");
     }
 
     #[test]

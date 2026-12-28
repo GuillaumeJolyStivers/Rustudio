@@ -8,13 +8,13 @@ use eframe::egui::{
     Pos2, Rect, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 
+use crate::folders::rank_color;
 use crate::kit::{Kit, key_control, key_name};
 use crate::project::Project;
 use crate::rhythm::{
     DIVISIONS, Hit, Line, MAX_LINES, MAX_PATTERNS, MAX_ROLLS, MAX_STEPS, MAX_SWING, MIN_STRENGTH,
     Pattern,
 };
-use crate::timeline::CLIP_COLORS;
 
 pub const HELP: &str = "Clic ou glisser : poser ou retirer des frappes. Clic droit : effacer. \
                         Force, Chance, Roulement : glisser vers le haut ou le bas sur une \
@@ -825,7 +825,7 @@ fn follow(
 }
 
 fn line_color(index: usize) -> Color32 {
-    CLIP_COLORS[index % CLIP_COLORS.len()]
+    rank_color(index)
 }
 
 fn line_name(key: u8, kit: Option<&Kit>) -> String {

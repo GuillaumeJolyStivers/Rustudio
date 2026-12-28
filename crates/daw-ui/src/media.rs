@@ -356,6 +356,21 @@ pub fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// Nom acceptable pour un fichier sur les trois systèmes.
+pub fn safe_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .take(60)
+        .collect();
+    // Windows refuse aussi un point final.
+    name.trim().trim_end_matches('.').to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

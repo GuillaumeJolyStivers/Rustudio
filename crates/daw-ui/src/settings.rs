@@ -110,6 +110,11 @@ pub fn plugin_cache() -> Option<PathBuf> {
     Some(folder()?.join("plugins.json"))
 }
 
+/// Modèles de projet et de piste.
+pub fn template_folder() -> Option<PathBuf> {
+    Some(folder()?.join("Modeles"))
+}
+
 /// Copies de secours des projets ouverts.
 pub fn recovery_folder() -> Option<PathBuf> {
     Some(folder()?.join("Secours"))
