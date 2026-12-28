@@ -70,6 +70,9 @@ fn midi_event(time: u32, data: [u8; 3]) -> Event {
 fn control_event(event: &ControlEvent) -> Event {
     let data = match event.controller.number() {
         Some(number) => [0xb0, number, (event.value * 127.0).round() as u8],
+        None if event.controller == Controller::PRESSURE => {
+            [0xd0, (event.value * 127.0).round() as u8, 0]
+        }
         None => {
             let bend = (8_192.0 + event.value * 8_192.0).round().min(16_383.0) as u16;
             [0xe0, (bend & 0x7f) as u8, (bend >> 7) as u8]
@@ -79,13 +82,14 @@ fn control_event(event: &ControlEvent) -> Event {
 }
 
 /// Contrôleurs traduits pour un plugin qui ne connaît pas le MIDI.
-const EXPRESSIONS: [(Controller, clap_note_expression); 6] = [
+const EXPRESSIONS: [(Controller, clap_note_expression); 7] = [
     (Controller::PITCH_BEND, CLAP_NOTE_EXPRESSION_TUNING),
     (Controller::MODULATION, CLAP_NOTE_EXPRESSION_VIBRATO),
     (Controller::VOLUME, CLAP_NOTE_EXPRESSION_VOLUME),
     (Controller::PAN, CLAP_NOTE_EXPRESSION_PAN),
     (Controller::EXPRESSION, CLAP_NOTE_EXPRESSION_EXPRESSION),
     (Controller::BRIGHTNESS, CLAP_NOTE_EXPRESSION_BRIGHTNESS),
+    (Controller::PRESSURE, CLAP_NOTE_EXPRESSION_PRESSURE),
 ];
 
 /// `note` : identifiant et hauteur ; `None` pour toutes les notes en cours.

@@ -26,6 +26,7 @@ use crate::harmony::Scale;
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
 use crate::rhythm::{MAX_PATTERNS, Pattern, swung_steps};
+use crate::sounds::SoundSlot;
 use crate::stretch::Stretch;
 use crate::takes::ClipTake;
 
@@ -54,8 +55,8 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
 /// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
-/// modulations.
-const FILE_VERSION: u32 = 20;
+/// modulations. 21 : moteur de sons.
+const FILE_VERSION: u32 = 21;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -418,6 +419,9 @@ pub struct Track {
     /// Échantillonneur, à la place du synthétiseur intégré.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit: Option<Kit>,
+    /// Moteur de sons, à la place du synthétiseur intégré.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<SoundSlot>,
     /// Motifs de la boîte à rythme, posés ou non.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<Pattern>,
@@ -514,6 +518,7 @@ impl Track {
             sends: self.sends.clone(),
             instrument: self.instrument,
             kit: self.kit.clone(),
+            sound: self.sound.clone(),
             patterns: Vec::new(),
             instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
                 automation: Vec::new(),
@@ -560,7 +565,10 @@ impl Track {
         }
         let instruments = match (&self.instrument_plugin, &other.instrument_plugin) {
             (Some(a), Some(b)) => same_slot(a, b),
-            (None, None) => self.instrument == other.instrument && self.kit == other.kit,
+            (None, None) => {
+                (self.instrument, &self.kit, &self.sound)
+                    == (other.instrument, &other.kit, &other.sound)
+            }
             _ => false,
         };
         instruments
@@ -1915,9 +1923,13 @@ impl Project {
             if track.instrument.is_none() {
                 track.instrument_plugin = None;
                 track.kit = None;
+                track.sound = None;
                 track.patterns.clear();
             }
             track.sanitize_patterns();
+            if let Some(slot) = &mut track.sound {
+                slot.settings = std::mem::take(&mut slot.settings).sanitized();
+            }
             if let Some(path) = &mut track.frozen {
                 *path = folder.join(&*path);
             }

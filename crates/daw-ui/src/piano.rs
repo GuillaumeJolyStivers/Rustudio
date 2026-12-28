@@ -21,6 +21,7 @@ use crate::media::Media;
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
 use crate::rhythm::{MAX_PATTERNS, Pattern, can_swing};
+use crate::sounds;
 use crate::steps::{Entry, Source, Steps, piano_key};
 
 const CONTROLS_WIDTH: f32 = 230.0;
@@ -31,13 +32,14 @@ const CURVE_HEIGHT: f32 = 70.0;
 /// Marge au-dessus et au-dessous d'une courbe.
 const CURVE_MARGIN: f32 = 5.0;
 /// Contrôleurs proposés, en plus de ceux du clip.
-const CONTROLLERS: [Controller; 6] = [
+const CONTROLLERS: [Controller; 7] = [
     Controller::PITCH_BEND,
     Controller::MODULATION,
     Controller::EXPRESSION,
     Controller::VOLUME,
     Controller::PAN,
     Controller::BRIGHTNESS,
+    Controller::PRESSURE,
 ];
 /// Zone d'étirement au bout d'une note.
 const EDGE_WIDTH: f32 = 6.0;
@@ -137,6 +139,8 @@ pub struct PianoRoll {
     rows: Option<Rect>,
     /// Son choisi dans le kit.
     pad: usize,
+    /// Choisir un son pose aussi ses effets sur la piste.
+    dressed: bool,
     /// Clip ouvert.
     clip: Option<u64>,
     /// Ses notes n'ont pas pu devenir un motif.
@@ -222,6 +226,7 @@ impl PianoRoll {
             area: None,
             rows: None,
             pad: 0,
+            dressed: true,
         }
     }
 
@@ -937,10 +942,13 @@ impl PianoRoll {
         plugins.instrument(ui, project, track);
         let track = &mut project.tracks[track];
         let mut heard = None;
-        match (&track.instrument_plugin, &mut track.kit) {
-            (Some(_), _) => {}
-            (None, Some(kit)) => heard = kit::editor(ui, kit, &mut self.pad, media),
-            (None, None) => {
+        match (&track.instrument_plugin, &mut track.kit, &mut track.sound) {
+            (Some(_), _, _) => {}
+            (None, Some(kit), _) => heard = kit::editor(ui, kit, &mut self.pad, media),
+            (None, None, Some(slot)) => {
+                sounds::editor(ui, slot, &mut track.effects, &mut self.dressed);
+            }
+            (None, None, None) => {
                 let settings = track.instrument.get_or_insert_with(Default::default);
                 instrument(ui, settings);
             }

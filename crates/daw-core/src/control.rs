@@ -17,13 +17,15 @@ pub struct Controller(u8);
 
 impl Controller {
     /// Nombre de contrôleurs distincts.
-    pub const COUNT: usize = 129;
+    pub const COUNT: usize = 130;
     pub const MODULATION: Self = Self(1);
     pub const VOLUME: Self = Self(7);
     pub const PAN: Self = Self(10);
     pub const EXPRESSION: Self = Self(11);
     pub const BRIGHTNESS: Self = Self(74);
     pub const PITCH_BEND: Self = Self(128);
+    /// Pression des doigts sur les touches enfoncées, commune à tout le clavier.
+    pub const PRESSURE: Self = Self(129);
 
     /// Contrôleur MIDI de ce numéro. `None` pour ceux qui n'ont pas de sens isolés :
     /// banques, réglages en plusieurs messages, et ordres d'arrêt. La pédale de
@@ -41,12 +43,13 @@ impl Controller {
 
     /// Vrai pour une valeur lue dans un fichier.
     pub fn is_valid(self) -> bool {
-        self == Self::PITCH_BEND || Self::change(self.0).is_some()
+        matches!(self, Self::PITCH_BEND | Self::PRESSURE) || Self::change(self.0).is_some()
     }
 
-    /// Numéro MIDI ; `None` pour la molette de hauteur.
+    /// Numéro MIDI ; `None` pour la molette de hauteur et la pression, qui ont leurs
+    /// propres messages.
     pub fn number(self) -> Option<u8> {
-        (self != Self::PITCH_BEND).then_some(self.0)
+        (self.0 < 128).then_some(self.0)
     }
 
     /// Rang, sous [`Self::COUNT`].

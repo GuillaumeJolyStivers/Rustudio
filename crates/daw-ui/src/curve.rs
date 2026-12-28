@@ -117,6 +117,7 @@ pub fn controller_name(controller: Controller) -> String {
         Controller::VOLUME => "Volume".to_owned(),
         Controller::PAN => "Panoramique".to_owned(),
         Controller::EXPRESSION => "Expression".to_owned(),
+        Controller::PRESSURE => "Pression".to_owned(),
         Controller::BRIGHTNESS => "Brillance".to_owned(),
         other => format!("Contrôleur {}", other.number().unwrap_or_default()),
     }

@@ -43,6 +43,9 @@ mixage, effets, plugins CLAP et enregistrement.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
   enregistrés, puis dessinés sous les notes. Quantification, avec swing.
+- **Moteur de sons** : 80 sons à choisir dans une piste MIDI, repris de l'éditeur de Piano
+  Rythme avec leurs effets. Tables d'ondes, ondes classiques, FM, cordes pincées et bruit,
+  joués en accords ou à une voix avec glissé.
 - **Écriture** : gammes, accords, transposition, renversements et humanisation dans l'éditeur
   de notes, avec les autres clips en transparence. « Pas à pas » entre les notes une à une,
   au clavier MIDI ou avec les lettres du clavier.
@@ -191,6 +194,9 @@ Rustudio est un logiciel libre : vous pouvez le redistribuer et le modifier selo
 termes de la licence publique générale GNU (GPL), version 3 ou, à votre choix, toute
 version ultérieure. Il est distribué sans aucune garantie. Le texte complet est dans
 [LICENSE](LICENSE).
+
+La banque de sons vient de [Piano Rythme](https://github.com/GuillaumeJolyStivers/Piano-app),
+du même auteur, sous licence MIT.
 
 Les dépendances gardent leurs propres licences, réunies dans
 [LICENCES-TIERCES.txt](packaging/LICENCES-TIERCES.txt) et livrées avec chaque paquet.

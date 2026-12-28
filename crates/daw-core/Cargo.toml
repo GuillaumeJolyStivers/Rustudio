@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 rtrb.workspace = true
 serde.workspace = true
+# Prépare les tables d'ondes, hors du thread audio.
+realfft.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

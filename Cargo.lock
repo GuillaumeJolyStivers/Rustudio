@@ -812,6 +812,7 @@ name = "daw-core"
 version = "0.5.0"
 dependencies = [
  "assert_no_alloc",
+ "realfft",
  "rtrb",
  "serde",
  "serde_json",

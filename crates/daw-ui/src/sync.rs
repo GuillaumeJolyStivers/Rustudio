@@ -14,6 +14,7 @@ use crate::automation;
 use crate::kit::Pad;
 use crate::media::Media;
 use crate::project::{Bus, Clip, MasterStrip, Project, Track, fader_gain};
+use daw_core::sound::{Sound, SoundPlayer};
 
 /// Dernier état connu du moteur pour une piste.
 #[derive(Default)]
@@ -29,6 +30,8 @@ struct SentTrack {
     curves: Vec<AutomationLane>,
     /// La mémoire de l'écho et de la réverbération est en place.
     space: bool,
+    /// Celle des voix du moteur de sons aussi.
+    player: bool,
 }
 
 pub struct EngineSync {
@@ -151,6 +154,15 @@ impl EngineSync {
                 send(bank_command(index, track, media))?;
                 sent.sounds = ready.collect();
                 sent.settings.kit = kit.cloned();
+            }
+            let sound = track.sound.as_ref().filter(|_| !external);
+            if sound.is_some() && !sent.player {
+                send(sound_player_command(index, self.sample_rate))?;
+                sent.player = true;
+            }
+            if sound != sent.settings.sound.as_ref() {
+                send(sound_command(index, track))?;
+                sent.settings.sound = sound.cloned();
             }
             if track.gain_db != sent.settings.gain_db {
                 send(gain_command(index, track))?;
@@ -280,6 +292,12 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
             output_command(index, track),
             automation_command(Strip::Track(index), &track_curves(track, sample_rate)),
         ]);
+        if track.sound.is_some() {
+            commands.extend([
+                sound_player_command(index, sample_rate),
+                sound_command(index, track),
+            ]);
+        }
         let outputs: Vec<_> = track.side_outputs().collect();
         if !outputs.is_empty() {
             commands.push(side_outputs_command(index, &outputs));
@@ -362,6 +380,23 @@ fn bank_command(track: usize, settings: &Track, media: &Media) -> Command {
     Command::SetBank {
         track,
         bank: kit.map(|kit| kit.bank(media)),
+    }
+}
+
+fn sound_player_command(track: usize, sample_rate: u32) -> Command {
+    Command::SetSoundPlayer {
+        track,
+        player: Some(Box::new(SoundPlayer::new(sample_rate))),
+    }
+}
+
+/// Un plugin fait taire le moteur de sons aussi.
+fn sound_command(track: usize, settings: &Track) -> Command {
+    let slot = settings.sound.as_ref();
+    let slot = slot.filter(|_| settings.instrument_plugin.is_none());
+    Command::SetSound {
+        track,
+        sound: slot.map(|slot| Arc::new(Sound::new(slot.settings.clone(), Default::default()))),
     }
 }
 
@@ -829,6 +864,32 @@ mod tests {
         project.tracks[0].kit = None;
         assert!(is_bank(&changes(&mut sync, &project, &media, true), false));
         assert!(changes(&mut sync, &project, &media, true).is_empty());
+    }
+
+    #[test]
+    fn a_sound_is_sent_once_and_yields_to_the_others() {
+        let media = Media::default();
+        let mut project = Project::default();
+        project.add_midi_track();
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.tracks[0].sound = Some(Default::default());
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [
+                Command::SetSoundPlayer { .. },
+                Command::SetSound { sound: Some(_), .. }
+            ]
+        ));
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+        project.tracks[0].sound = None;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetSound { sound: None, .. }]
+        ));
+        // La mémoire des voix reste, pour le prochain son.
+        project.tracks[0].sound = Some(Default::default());
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
     }
 
     #[test]

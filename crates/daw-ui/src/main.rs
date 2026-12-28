@@ -32,6 +32,7 @@ mod project;
 mod recovery;
 mod rhythm;
 mod settings;
+mod sounds;
 mod steps;
 mod stretch;
 mod strip;

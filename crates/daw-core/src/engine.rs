@@ -24,6 +24,7 @@ use crate::sampler::Bank;
 use crate::scope::{Scope, scope};
 use crate::side::SideOutputs;
 use crate::sidechain::{MASTER, Sidechains};
+use crate::sound::{Sound, SoundPlayer};
 use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
@@ -95,6 +96,16 @@ pub enum Command {
     SetInstrument {
         track: usize,
         settings: Option<SynthSettings>,
+    },
+    /// Mémoire du moteur de sons d'une piste, à envoyer avant son premier son.
+    SetSoundPlayer {
+        track: usize,
+        player: Option<Box<SoundPlayer>>,
+    },
+    /// Son du moteur de sons ; `None` : le synthétiseur reprend.
+    SetSound {
+        track: usize,
+        sound: Option<Arc<Sound>>,
     },
     /// Contenu de l'échantillonneur, qui joue à la place du synthétiseur. `None` : le
     /// synthétiseur revient.
@@ -220,6 +231,8 @@ enum Retired {
     Playlist(Arc<Playlist>),
     Tempo(Arc<TempoMap>),
     Bank(Arc<Bank>),
+    Sound(Arc<Sound>),
+    Player(Box<SoundPlayer>),
     Plugin(Box<dyn Plugin>),
     Monitor(Box<MonitorSource>),
     Automation(Box<Automation>),
@@ -445,6 +458,8 @@ impl EngineHandle {
                 Retired::Playlist(playlist) => drop(playlist),
                 Retired::Tempo(tempo) => drop(tempo),
                 Retired::Bank(bank) => drop(bank),
+                Retired::Sound(sound) => drop(sound),
+                Retired::Player(player) => drop(player),
                 Retired::Plugin(plugin) => drop(plugin),
                 Retired::Monitor(source) => drop(source),
                 Retired::Automation(automation) => drop(automation),
@@ -605,7 +620,7 @@ impl AudioProcessor {
             .set_starved(lacking && (silent || !self.transport.is_recording()));
     }
 
-    /// Rend à l'UI les contenus d'échantillonneur que plus rien ne joue.
+    /// Rend à l'UI les contenus d'échantillonneur et les sons que plus rien ne joue.
     fn collect_banks(&mut self) {
         for index in 0..self.tracks.len() {
             if self.garbage.is_full() {
@@ -613,6 +628,12 @@ impl AudioProcessor {
             }
             let unused = self.tracks[index].sampler.take_unused();
             self.retire(unused.map(Retired::Bank));
+            if self.garbage.is_full() {
+                return;
+            }
+            let player = self.tracks[index].player.as_mut();
+            let unused = player.and_then(|player| player.take_unused());
+            self.retire(unused.map(Retired::Sound));
         }
     }
 
@@ -969,11 +990,21 @@ impl AudioProcessor {
                     return;
                 }
             }
+            if let Command::SetSound { track, .. } = next {
+                let track = self.tracks.get(*track);
+                let player = track.and_then(|track| track.player.as_ref());
+                if player.is_some_and(|player| !player.has_room()) {
+                    // L'ancien son n'a pas encore été repris.
+                    return;
+                }
+            }
             let replaces = matches!(
                 next,
                 Command::SetPlaylist { .. }
                     | Command::SetTempo(_)
                     | Command::SetBank { .. }
+                    | Command::SetSound { .. }
+                    | Command::SetSoundPlayer { .. }
                     | Command::SetMonitor(_)
                     | Command::SetAutomation { .. }
                     | Command::SetSpace { .. }
@@ -1088,6 +1119,22 @@ impl AudioProcessor {
                 if let Some(track) = self.tracks.get_mut(track) {
                     track.set_instrument(settings);
                 }
+                self.update_end();
+            }
+            Command::SetSoundPlayer { track, player } => {
+                let old = match self.tracks.get_mut(track) {
+                    Some(track) => track.replace_player(player),
+                    None => player,
+                };
+                self.retire(old.map(Retired::Player));
+            }
+            Command::SetSound { track, sound } => {
+                let refused = match self.tracks.get_mut(track) {
+                    Some(track) => track.set_sound(sound),
+                    None => sound,
+                };
+                self.retire(refused.map(Retired::Sound));
+                self.collect_banks();
                 self.update_end();
             }
             Command::SetBank { track, bank } => match self.tracks.get_mut(track) {

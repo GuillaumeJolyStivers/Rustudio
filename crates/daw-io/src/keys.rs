@@ -6,6 +6,7 @@ const NOTE_OFF: u8 = 0x80;
 const NOTE_ON: u8 = 0x90;
 const CONTROL: u8 = 0xb0;
 const BEND: u8 = 0xe0;
+const PRESSURE: u8 = 0xd0;
 const SUSTAIN: u8 = 64;
 const SOUND_OFF: u8 = 120;
 const CONTROLS_OFF: u8 = 121;
@@ -56,8 +57,10 @@ impl Keys {
     /// Traduit un message. Le canal est ignoré, comme tout message sans effet sur les
     /// notes ou les contrôleurs.
     pub fn receive(&mut self, message: &[u8], mut emit: impl FnMut(KeyEvent)) {
-        let &[status, first, second] = message else {
-            return;
+        let (status, first, second) = match *message {
+            [status, first, second] => (status, first, second),
+            [status, first] => (status, first, 0),
+            _ => return,
         };
         let (first, second) = (first & 0x7f, second & 0x7f);
         let key = usize::from(first);
@@ -93,6 +96,9 @@ impl Keys {
                     self.control(controller, f32::from(second) / 127.0, emit);
                 }
             }
+            PRESSURE => {
+                self.control(Controller::PRESSURE, f32::from(first) / 127.0, emit);
+            }
             BEND => {
                 let bend = f32::from(u16::from(second) << 7 | u16::from(first));
                 self.control(Controller::PITCH_BEND, (bend - 8_192.0) / 8_192.0, emit);
@@ -122,6 +128,7 @@ impl Keys {
             Controller::PITCH_BEND,
             Controller::MODULATION,
             Controller::EXPRESSION,
+            Controller::PRESSURE,
         ] {
             self.control(controller, controller.rest(), &mut emit);
         }
@@ -209,11 +216,12 @@ mod tests {
     fn wheels_and_controllers_are_translated_once() {
         let mut keys = Keys::new();
         let mut events = Vec::new();
-        let messages: [&[u8]; 9] = [
+        let messages: [&[u8]; 10] = [
             &[0xe0, 0, 64],
             &[0xe3, 0, 0],
             &[0xe0, 127, 127],
             &[0xe0, 127, 127],
+            &[0xd0, 127],
             &[0xb0, 1, 127],
             &[0xb0, 7, 0],
             // Banque et réglage étendu : ignorés.
@@ -232,10 +240,12 @@ mod tests {
             [
                 (Controller::PITCH_BEND, -1.0),
                 (Controller::PITCH_BEND, 8_191.0 / 8_192.0),
+                (Controller::PRESSURE, 1.0),
                 (Controller::MODULATION, 1.0),
                 (Controller::VOLUME, 0.0),
                 (Controller::PITCH_BEND, 0.0),
                 (Controller::MODULATION, 0.0),
+                (Controller::PRESSURE, 0.0),
             ]
         );
     }

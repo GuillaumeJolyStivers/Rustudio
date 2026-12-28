@@ -153,6 +153,9 @@ fn encode(file: &MidiFile) -> Vec<u8> {
             let value = control.controller.clamp(control.value);
             let bytes = match control.controller.number() {
                 Some(number) => vec![0xb0 | channel, number, (value * 127.0).round() as u8],
+                None if control.controller == Controller::PRESSURE => {
+                    vec![0xd0 | channel, (value * 127.0).round() as u8]
+                }
                 None => {
                     let bend = ((value * 8_192.0).round() + 8_192.0).min(16_383.0) as u16;
                     vec![0xe0 | channel, (bend & 0x7f) as u8, (bend >> 7) as u8]
@@ -383,8 +386,11 @@ fn read_track(
                 let Some(data) = track.take(length) else {
                     break;
                 };
-                if let [first, second] = *data {
-                    channels[usize::from(current & 0x0f)].receive(&[current, first, second], beats);
+                let channel = &mut channels[usize::from(current & 0x0f)];
+                match *data {
+                    [first, second] => channel.receive(&[current, first, second], beats),
+                    [first] => channel.receive(&[current, first], beats),
+                    _ => {}
                 }
             }
             META => {

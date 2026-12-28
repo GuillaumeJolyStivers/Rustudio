@@ -36,6 +36,7 @@ mod saturation;
 mod scope;
 mod side;
 mod sidechain;
+pub mod sound;
 mod space;
 mod streaming;
 pub mod synth;

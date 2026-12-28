@@ -536,15 +536,21 @@ impl Plugins {
         slots.len() > before
     }
 
-    /// Choix de l'instrument d'une piste MIDI. Sans plugin ni kit : le synthétiseur
+    /// Choix de l'instrument d'une piste MIDI. Sans plugin, kit ni son : le synthétiseur
     /// intégré.
     pub fn instrument(&mut self, ui: &mut Ui, project: &mut Project, track: usize) {
         const SYNTH: &str = "Synthé intégré";
         const SAMPLER: &str = "Échantillonneur";
+        const SOUNDS: &str = "Moteur de sons";
         let next_id = project.next_plugin_id();
         let (track, buses) = (&mut project.tracks[track], &project.buses);
         let (slot, kit) = (&mut track.instrument_plugin, &mut track.kit);
-        let built_in = if kit.is_some() { SAMPLER } else { SYNTH };
+        let sound = &mut track.sound;
+        let built_in = match (&kit, &sound) {
+            (Some(_), _) => SAMPLER,
+            (None, Some(_)) => SOUNDS,
+            (None, None) => SYNTH,
+        };
         let current = slot.as_ref().map_or(built_in, |slot| slot.name.as_str());
         let mut chosen = None;
         let list = ComboBox::from_id_salt("instrument-plugin")
@@ -554,12 +560,19 @@ impl Plugins {
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(current == SYNTH, SYNTH).clicked() {
+                    (*kit, *sound) = (None, None);
+                    chosen = Some(None);
+                    ui.close();
+                }
+                if ui.selectable_label(current == SOUNDS, SOUNDS).clicked() {
                     *kit = None;
+                    sound.get_or_insert_default();
                     chosen = Some(None);
                     ui.close();
                 }
                 if ui.selectable_label(current == SAMPLER, SAMPLER).clicked() {
                     kit.get_or_insert_default();
+                    *sound = None;
                     chosen = Some(None);
                     ui.close();
                 }

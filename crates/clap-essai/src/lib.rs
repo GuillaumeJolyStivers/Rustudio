@@ -339,7 +339,7 @@ impl Audio {
             let bend = f64::from(u16::from(second) << 7 | u16::from(first));
             self.bend = (bend - 8_192.0) / 8_192.0 * 2.0;
         }
-        matches!(status, 0xb0 | 0xe0) && first < 128 && second < 128
+        matches!(status, 0xb0 | 0xd0 | 0xe0) && first < 128 && second < 128
     }
 }
 

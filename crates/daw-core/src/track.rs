@@ -10,6 +10,7 @@ use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
 use crate::sampler::{Bank, Sampler};
 use crate::side::{SideOutputs, distribute};
 use crate::sidechain::Links;
+use crate::sound::{Score, Sound, SoundPlayer};
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
@@ -65,6 +66,8 @@ pub(crate) struct Track {
     synth: Synth,
     /// Remplace le synthétiseur quand il a un contenu.
     pub sampler: Sampler,
+    /// Remplace le synthétiseur quand un son y est posé.
+    pub player: Option<Box<SoundPlayer>>,
     /// Faux : la piste attend un instrument externe et ne joue pas sans lui.
     uses_synth: bool,
     /// Remplace le synthétiseur.
@@ -102,6 +105,7 @@ impl Track {
             playlist: None,
             synth: Synth::new(sample_rate),
             sampler: Sampler::new(sample_rate),
+            player: None,
             uses_synth: true,
             instrument: None,
             side: None,
@@ -157,6 +161,31 @@ impl Track {
         self.sampler.set_bank(bank);
     }
 
+    /// Installe la mémoire du moteur de sons et rend l'ancienne, à ne pas détruire sur le
+    /// thread audio.
+    #[must_use]
+    pub fn replace_player(&mut self, player: Option<Box<SoundPlayer>>) -> Option<Box<SoundPlayer>> {
+        std::mem::replace(&mut self.player, player)
+    }
+
+    /// Change le son du moteur de sons, dont l'ancien doit avoir été repris. Rend celui
+    /// qui n'a pas trouvé de place.
+    #[must_use]
+    pub fn set_sound(&mut self, sound: Option<Arc<Sound>>) -> Option<Arc<Sound>> {
+        let Some(player) = &mut self.player else {
+            return sound;
+        };
+        if player.is_on() != sound.is_some() {
+            self.synth.silence();
+            self.synth.rest();
+            player.rest();
+            self.controls.reset();
+        }
+        player.set_sound(sound);
+        self.update_end();
+        None
+    }
+
     /// Installe ou retire un instrument externe et rend l'ancien, à ne pas détruire
     /// sur le thread audio.
     #[must_use]
@@ -169,6 +198,10 @@ impl Track {
         self.synth.rest();
         self.sampler.silence();
         self.sampler.rest();
+        if let Some(player) = &mut self.player {
+            player.silence();
+            player.rest();
+        }
         self.controls.reset();
         self.sounding = false;
         self.channel.forget_params();
@@ -203,6 +236,8 @@ impl Track {
             self.sequencer.play(pitch, velocity);
         } else if self.sampler.is_on() {
             self.sampler.play(pitch, velocity);
+        } else if let Some(player) = self.player.as_mut().filter(|player| player.is_on()) {
+            player.play(pitch, velocity);
         } else if self.uses_synth {
             self.synth.play(pitch, velocity);
         }
@@ -211,6 +246,9 @@ impl Track {
     pub fn stop_note(&mut self, pitch: u8) {
         self.sequencer.stop(pitch);
         self.sampler.stop(pitch);
+        if let Some(player) = &mut self.player {
+            player.stop(pitch);
+        }
         self.synth.stop(pitch);
     }
 
@@ -225,7 +263,10 @@ impl Track {
     }
 
     fn update_end(&mut self) {
-        let tail = self.synth.tail();
+        let tail = match &self.player {
+            Some(player) if player.is_on() => player.tail(),
+            _ => self.synth.tail(),
+        };
         self.end = self
             .playlist
             .as_ref()
@@ -321,9 +362,17 @@ impl Track {
         instrument.map_or(0, |plugin| plugin.latency())
     }
 
+    /// Une note sonne dans un instrument intégré.
+    fn plays_notes(&self) -> bool {
+        let player = self.player.as_ref();
+        self.synth.is_active()
+            || self.sampler.is_active()
+            || player.is_some_and(|player| player.is_active())
+    }
+
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
-        if self.synth.is_active() || self.sampler.is_active() || self.sounding || self.monitored {
+        if self.plays_notes() || self.sounding || self.monitored {
             return;
         }
         self.channel.settle();
@@ -336,8 +385,7 @@ impl Track {
 
     /// Vrai si une note, un effet ou un plugin peut s'entendre sans la timeline.
     pub fn is_ringing(&self) -> bool {
-        self.synth.is_active()
-            || self.sampler.is_active()
+        self.plays_notes()
             || self.monitored
             || self.instrument.is_some()
             || self.channel.is_ringing()
@@ -401,6 +449,17 @@ impl Track {
             let timeline = source.map(|source| (notes, source.position, source.fades));
             self.sampler
                 .render(timeline, state.ended, controls, in_left, in_right)
+        } else if let Some(player) = self
+            .player
+            .as_mut()
+            .filter(|player| player.is_on() || player.is_active())
+        {
+            let score = source.map(|source| Score {
+                notes,
+                position: source.position,
+                fades: source.fades,
+            });
+            player.render(state, score, controls, in_left, in_right)
         } else if self.uses_synth {
             let timeline = source.map(|source| (notes, source.position, source.fades));
             let played = self.synth.render(timeline, controls, in_left);
