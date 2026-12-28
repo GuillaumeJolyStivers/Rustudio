@@ -59,17 +59,17 @@
 - l'avis de nouvelle version, à la prochaine version publiée (étape 31).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.5.x.
+0.6.x.
 
 ## À venir
 
 Les étapes 24 à 26 ont donné la version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30
-et 31 la version 0.4, les étapes 32 à 35 la version 0.5. La suite va du son à la finition d'un morceau : sculpter le son, puis retoucher et mixer, puis le matériel et la solidité, enfin
-l'intelligence artificielle. Chaque groupe donne une version publiée.
+et 31 la version 0.4, les étapes 32 à 35 la version 0.5, les étapes 36 à 39 la
+version 0.6. La suite va de la finition d'un morceau à la solidité du logiciel : retoucher et
+mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Chaque groupe donne une version publiée.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.6 : sculpter le son** | | |
 | **Version 0.7 : retoucher et mixer** | | |
 | 40. Mixage et finition | Bus envoyés dans d'autres bus ; analyseur de spectre et corrélation stéréo ; crête vraie dans le limiteur et l'export ; morceau de référence à niveau égal ; export dans un format compressé | Un export ne dépasse jamais -1 dB en crête vraie, mesuré par un outil extérieur |
 | 41. Clips audio en détail | Lecture à l'envers ; attaques repérées, pour scinder ou caler sur la grille ; points d'ancrage qui étirent une partie du clip ; clip découpé envoyé dans un kit | Une batterie jouée à la main se cale sur la grille sans doubler ses coups |

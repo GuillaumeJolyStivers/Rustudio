@@ -3,7 +3,7 @@
 Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI,
 mixage, effets, plugins CLAP et enregistrement.
 
-> Projet jeune, en version 0.5. Il est développé et essayé sous Windows 11. Les tests
+> Projet jeune, en version 0.6. Il est développé et essayé sous Windows 11. Les tests
 > automatiques passent aussi sous Linux et macOS. Sur ces deux systèmes, seule l'ouverture
 > de l'application et d'un projet a été essayée.
 
