@@ -34,9 +34,10 @@ pub struct EngineSync {
     sample_rate: u32,
     tempo: Option<TempoMap>,
     loop_range: Option<Range<u64>>,
-    tracks: [SentTrack; MAX_TRACKS],
-    buses: [Bus; MAX_BUSES],
-    bus_curves: [Vec<AutomationLane>; MAX_BUSES],
+    /// Sur le tas : trop gros pour la pile. De même pour les bus.
+    tracks: Vec<SentTrack>,
+    buses: Vec<Bus>,
+    bus_curves: Vec<Vec<AutomationLane>>,
     bus_spaces: [bool; MAX_BUSES],
     limiter: LimiterSettings,
 }
@@ -48,9 +49,9 @@ impl EngineSync {
             sample_rate,
             tempo: None,
             loop_range: None,
-            tracks: std::array::from_fn(|_| SentTrack::default()),
-            buses: Default::default(),
-            bus_curves: Default::default(),
+            tracks: (0..MAX_TRACKS).map(|_| SentTrack::default()).collect(),
+            buses: vec![Bus::default(); MAX_BUSES],
+            bus_curves: vec![Vec::new(); MAX_BUSES],
             bus_spaces: Default::default(),
             limiter: LimiterSettings::default(),
         }
@@ -84,6 +85,7 @@ impl EngineSync {
         let empty = Track::default();
         for (index, sent) in self.tracks.iter_mut().enumerate() {
             let track = project.tracks.get(index).unwrap_or(&empty);
+            let track = &*track.played(media);
             let is_ready = |clip: &Clip| clip.is_midi() || media.get(&clip.source).is_some();
             if settled
                 && (track.clips != sent.settings.clips
@@ -183,7 +185,12 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
         Command::SetTempo(Arc::new(project.tempo_map())),
         Command::SetLimiter(project.limiter),
     ];
-    let tracks = project.tracks.iter().map(|track| &track.effects);
+    let played: Vec<_> = project
+        .tracks
+        .iter()
+        .map(|track| track.played(media))
+        .collect();
+    let tracks = played.iter().map(|track| &track.effects);
     let tracks = tracks.enumerate();
     let tracks = tracks.map(|(index, effects)| (Strip::Track(index), effects));
     let buses = project.buses.iter().map(|bus| &bus.effects).enumerate();
@@ -193,7 +200,7 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
             commands.push(space_command(strip, sample_rate));
         }
     }
-    for (index, track) in project.tracks.iter().enumerate() {
+    for (index, track) in played.iter().enumerate() {
         commands.extend([
             playlist_command(index, track, media, sample_rate),
             instrument_command(index, track),
@@ -497,6 +504,52 @@ mod tests {
         let first = output.iter().position(|sample| sample.abs() > 0.01);
         assert!((36_000..36_010).contains(&first.unwrap()));
         assert!(output.iter().all(|sample| sample.abs() < 0.9), "limité");
+    }
+
+    #[test]
+    fn a_frozen_track_sounds_like_the_original() {
+        let render = |project: &Project, media: &Media| {
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            render_offline(48_000, full_setup(project, media, 48_000), 1.0, |l, r| {
+                left.extend_from_slice(l);
+                right.extend_from_slice(r);
+                Ok::<(), std::io::Error>(())
+            })
+            .unwrap();
+            (left, right)
+        };
+        let mut media = Media::default();
+        media.set_sample_rate(48_000);
+        let mut project = Project::default();
+        project.add_midi_track();
+        let clip = project.add_midi_clip(0, 0.25, 1.0).unwrap();
+        project.clip_mut(clip).unwrap().notes = Some(vec![Note {
+            start: 0.0,
+            length: 0.3,
+            pitch: 60,
+            velocity: 0.8,
+        }]);
+        let track = &mut project.tracks[0];
+        (track.gain_db, track.pan) = (-6.0, 0.4);
+        track.effects.compressor.enabled = true;
+        track.effects.echo.enabled = true;
+        let original = render(&project, &media);
+
+        let source = project.to_freeze(0).unwrap();
+        let (left, right) = render(&source, &media);
+        let audio = LoadedAudio::in_memory(AudioClip::stereo(left, right), 48_000);
+        media.insert(Path::new("gel.wav"), audio);
+        assert!(project.freeze(&source, "gel.wav".into()));
+        let frozen = render(&project, &media);
+        assert!(original.0.iter().any(|sample| sample.abs() > 0.05));
+        for (before, after) in [(&original.0, &frozen.0), (&original.1, &frozen.1)] {
+            let length = before.len().max(after.len());
+            let at = |samples: &[f32], index: usize| samples.get(index).copied().unwrap_or(0.0);
+            let worst = (0..length)
+                .map(|index| (at(before, index) - at(after, index)).abs())
+                .fold(0.0, f32::max);
+            assert!(worst < 1.0e-3, "{worst}");
+        }
     }
 
     #[test]

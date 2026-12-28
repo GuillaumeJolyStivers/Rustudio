@@ -13,7 +13,7 @@ fn merge_peak(peak: &mut StereoPeak, other: StereoPeak) {
 }
 
 /// Crêtes maximales depuis le relevé précédent.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeterFrame {
     /// Sortie générale, avant écrêtage : au-delà de 1.0, la sortie sature.
     pub master: StereoPeak,
@@ -27,6 +27,19 @@ pub struct MeterFrame {
     pub bus_reductions: [f32; MAX_BUSES],
     /// De même pour le limiteur.
     pub limiter: f32,
+}
+
+impl Default for MeterFrame {
+    fn default() -> Self {
+        Self {
+            master: [0.0; 2],
+            tracks: [[0.0; 2]; MAX_TRACKS],
+            buses: [[0.0; 2]; MAX_BUSES],
+            track_reductions: [0.0; MAX_TRACKS],
+            bus_reductions: [0.0; MAX_BUSES],
+            limiter: 0.0,
+        }
+    }
 }
 
 impl MeterFrame {

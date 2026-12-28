@@ -3,7 +3,10 @@
 use daw_core::Strip;
 use daw_core::effects::EffectSettings;
 use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{Button, Color32, Key, Label, RichText, Sense, Slider, TextEdit, Ui};
+use eframe::egui::{
+    Button, Color32, Key, Label, PointerButton, Popup, Response, RichText, Sense, Slider, TextEdit,
+    Ui,
+};
 
 use crate::automation::{self, Curves, Target};
 use crate::peak_meter::PeakMeter;
@@ -29,7 +32,19 @@ pub struct Panel<'a> {
     pub playhead: f64,
 }
 
-/// Dessine la tranche d'une piste et renvoie vrai si sa suppression est demandée.
+/// Ce que l'utilisateur demande pour une piste entière.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackAction {
+    Remove,
+    /// Commence à la déplacer en la tirant par son nom.
+    Grab,
+    MoveUp,
+    MoveDown,
+    Freeze,
+    Thaw,
+}
+
+/// Dessine la tranche d'une piste.
 pub fn show(
     ui: &mut Ui,
     project: &mut Project,
@@ -37,9 +52,10 @@ pub fn show(
     meter: &PeakMeter,
     armed: &mut bool,
     panel: &mut Panel,
-) -> bool {
-    let mut remove = false;
+) -> Option<TrackAction> {
+    let mut action = None;
     let strip = Strip::Track(index);
+    let last = project.tracks.len() - 1;
     let track = &mut project.tracks[index];
     let driven = |target| automation::driven(&track.automation, target, panel.playhead);
     let (driven_gain, driven_pan) = (driven(Target::Volume), driven(Target::Pan));
@@ -48,7 +64,16 @@ pub fn show(
         let name_width = ui.available_width() - 128.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
-            name(ui, &mut track.name);
+            let hint = "Glisser pour déplacer, clic droit pour geler";
+            if let Some(response) = name(ui, &mut track.name, hint) {
+                if response.drag_started_by(PointerButton::Primary) {
+                    action = Some(TrackAction::Grab);
+                }
+                let frozen = track.frozen.is_some();
+                Popup::context_menu(&response).show(|ui| {
+                    action = track_menu(ui, frozen, index > 0, index < last).or(action);
+                });
+            }
         });
         let hint = if track.is_midi() {
             "Armer : le clavier MIDI joue cette piste et s'y enregistre"
@@ -58,10 +83,13 @@ pub fn show(
         toggle(ui, armed, "R", hint, ARM_COLOR);
         mute_button(ui, &mut track.muted);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
-        remove = ui
+        if ui
             .small_button("×")
             .on_hover_text("Supprimer la piste")
-            .clicked();
+            .clicked()
+        {
+            action = Some(TrackAction::Remove);
+        }
     });
 
     ui.spacing_mut().slider_width = 118.0;
@@ -80,7 +108,53 @@ pub fn show(
         automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
     meter.show_compact(ui);
-    remove
+    action
+}
+
+fn track_menu(ui: &mut Ui, frozen: bool, up: bool, down: bool) -> Option<TrackAction> {
+    let freeze = if frozen {
+        (
+            TrackAction::Thaw,
+            "Dégeler",
+            true,
+            "Rejoue les clips et les effets d'origine",
+        )
+    } else {
+        let hint = "Remplace la piste par son rendu audio : ses instruments et ses effets \
+                    ne demandent plus de calcul. La modifier la dégèle.";
+        (TrackAction::Freeze, "Geler", true, hint)
+    };
+    let mut chosen = None;
+    for (action, name, enabled, hint) in [
+        freeze,
+        (
+            TrackAction::MoveUp,
+            "Monter",
+            up,
+            "Ou glisser le nom de la piste",
+        ),
+        (
+            TrackAction::MoveDown,
+            "Descendre",
+            down,
+            "Ou glisser le nom de la piste",
+        ),
+        (
+            TrackAction::Remove,
+            "Supprimer",
+            true,
+            "Avec tous ses clips",
+        ),
+    ] {
+        if ui
+            .add_enabled(enabled, Button::new(name))
+            .on_hover_text(hint)
+            .clicked()
+        {
+            chosen = Some(action);
+        }
+    }
+    chosen
 }
 
 /// `driven` : valeur imposée par une courbe. Le curseur la montre et ne se règle plus.
@@ -136,23 +210,25 @@ struct Renaming {
 }
 
 /// Nom de la piste ; double-clic pour le modifier. Entrée ou clic ailleurs
-/// valide, Échap abandonne.
-pub fn name(ui: &mut Ui, name: &mut String) {
+/// valide, Échap abandonne. `more` complète l'aide. Renvoie la réponse du nom, qui
+/// peut aussi être tiré ; rien pendant la saisie.
+pub fn name(ui: &mut Ui, name: &mut String, more: &str) -> Option<Response> {
     let id = ui.scope_id().with("rename");
     let Some(mut renaming) = ui.data(|data| data.get_temp::<Renaming>(id)) else {
         let label = Label::new(RichText::new(name.as_str()).strong())
             .truncate()
             .selectable(false)
-            .sense(Sense::click());
-        let hint = format!("{name}\nDouble-clic pour renommer");
-        if ui.add(label).on_hover_text(hint).double_clicked() {
+            .sense(Sense::click_and_drag());
+        let hint = format!("{name}\nDouble-clic pour renommer\n{more}");
+        let response = ui.add(label).on_hover_text(hint.trim_end());
+        if response.double_clicked() {
             let renaming = Renaming {
                 text: name.clone(),
                 focused: false,
             };
             ui.data_mut(|data| data.insert_temp(id, renaming));
         }
-        return;
+        return Some(response);
     };
     let mut output = TextEdit::singleline(&mut renaming.text)
         .desired_width(f32::INFINITY)
@@ -173,9 +249,10 @@ pub fn name(ui: &mut Ui, name: &mut String) {
             *name = text.to_owned();
         }
         ui.data_mut(|data| data.remove::<Renaming>(id));
-        return;
+        return None;
     }
     ui.data_mut(|data| data.insert_temp(id, renaming));
+    None
 }
 
 /// Curseur de volume ; double-clic pour revenir à 0 dB. `driven` : valeur imposée
@@ -261,8 +338,10 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_ui(input, |ui| name(ui, &mut track_name))
-                .drop_without_applying_deltas();
+            ctx.run_ui(input, |ui| {
+                name(ui, &mut track_name, "");
+            })
+            .drop_without_applying_deltas();
         };
         let pos = pos2(12.0, 12.0);
         let modifiers = Modifiers::NONE;

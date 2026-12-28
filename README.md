@@ -9,7 +9,7 @@ mixage, effets, plugins CLAP et enregistrement.
 
 ## Fonctions
 
-- **Timeline** : 16 pistes, déplacer, rogner, couper, dupliquer, fondus, boucle,
+- **Timeline** : 128 pistes à réordonner ou à geler, déplacer, rogner, couper, dupliquer, fondus, boucle,
   annulation sur 200 étapes.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
 - **Enregistrement** : micro, avec mesure et compensation de la latence, écoute à travers
@@ -23,7 +23,7 @@ mixage, effets, plugins CLAP et enregistrement.
   un clic droit sur la règle.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
   intégrée.
-- **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs. Égaliseur,
+- **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Égaliseur,
   compresseur, écho et réverbération par tranche ; limiteur sur le mixage général.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
   courbe dessinée sur la timeline, avec le bouton A de la piste ou du bus.

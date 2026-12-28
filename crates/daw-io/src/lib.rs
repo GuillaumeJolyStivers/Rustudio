@@ -15,7 +15,7 @@ mod take;
 
 pub use calibrate::measure_latency;
 pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
-pub use export::{ExportError, export_wav};
+pub use export::{ExportError, bounce_wav, export_wav};
 pub use input::AudioInput;
 pub use loader::{LoadError, Observer, load_clip};
 pub use midi::{MidiInputs, NoteTake, Performance, RecordedControl, RecordedNote};

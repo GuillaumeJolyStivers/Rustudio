@@ -27,17 +27,20 @@ use crate::track::{Mix, Source, Track};
 use crate::transport::Transport;
 
 /// Nombre de pistes du moteur, toutes pré-allouées.
-pub const MAX_TRACKS: usize = 16;
+pub const MAX_TRACKS: usize = 128;
 /// Nombre de bus, pré-alloués aussi.
-pub const MAX_BUSES: usize = 4;
+pub const MAX_BUSES: usize = 16;
 
 /// Granularité interne : les commandes sont prises en compte à chaque sous-bloc,
 /// même si le pilote demande de grands tampons.
 pub(crate) const INTERNAL_BLOCK: usize = 128;
 /// Plus courte boucle acceptée : au plus deux tours par sous-bloc.
 pub const MIN_LOOP_FRAMES: u64 = INTERNAL_BLOCK as u64;
-const COMMAND_CAPACITY: usize = 256;
-const GARBAGE_CAPACITY: usize = 64;
+/// Assez pour ouvrir d'un coup un projet complet.
+const COMMAND_CAPACITY: usize = 8_192;
+/// Borne le travail d'un sous-bloc ; la suite attend le suivant.
+const COMMANDS_PER_BLOCK: usize = 128;
+const GARBAGE_CAPACITY: usize = 256;
 const METER_CAPACITY: usize = 64;
 const METER_RATE_HZ: usize = 120;
 const FADE_SECONDS: f32 = 0.005;
@@ -803,10 +806,10 @@ impl AudioProcessor {
         }
     }
 
-    /// Exécute les commandes en attente, dans l'ordre. Travail borné par la
-    /// capacité de la file.
+    /// Exécute les commandes en attente, dans l'ordre. Travail borné :
+    /// au plus `COMMANDS_PER_BLOCK` par sous-bloc.
     fn run_commands(&mut self) {
-        for _ in 0..COMMAND_CAPACITY {
+        for _ in 0..COMMANDS_PER_BLOCK {
             let Ok(next) = self.commands.peek() else {
                 break;
             };

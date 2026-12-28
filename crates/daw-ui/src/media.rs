@@ -139,17 +139,20 @@ impl Media {
     pub fn prepare(&mut self, kit: &Kit) {
         for pad in &kit.pads {
             match &pad.sound {
-                Sound::File(path) => {
-                    if !self.sources.contains_key(path) {
-                        self.request(path);
-                    }
-                }
+                Sound::File(path) => self.prepare_file(path),
                 Sound::Drum(drum) => {
                     let rate = self.sample_rate;
                     let sound = self.drums.entry(*drum);
                     sound.or_insert_with(|| Arc::new(drum.render(rate)));
                 }
             }
+        }
+    }
+
+    /// Comme `request`, mais ne réessaie pas après un échec : à appeler souvent.
+    pub fn prepare_file(&mut self, path: &Path) {
+        if !self.sources.contains_key(path) {
+            self.request(path);
         }
     }
 

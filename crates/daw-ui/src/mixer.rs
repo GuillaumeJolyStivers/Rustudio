@@ -68,7 +68,7 @@ fn show_bus(
         let name_width = ui.available_width() - 96.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
-            strip::name(ui, &mut bus.name);
+            strip::name(ui, &mut bus.name, "");
         });
         let active = strip::has_effects(&bus.effects, &bus.plugins);
         strip::effects_button(ui, active, strip, panel.editing);

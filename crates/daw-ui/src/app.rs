@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
 use daw_io::{
     AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, Performance,
-    RecordedTake, StreamError, Take, export_wav, load_midi, measure_latency,
+    RecordedTake, StreamError, Take, bounce_wav, export_wav, load_midi, measure_latency,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -21,7 +21,7 @@ use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
+use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
 use crate::settings::{Settings, recovery_folder};
 use crate::strip::{self, volume};
@@ -39,6 +39,7 @@ const PROJECT_EXTENSION: &str = "rustudio";
 const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
+const FROZEN_FOLDER: &str = "Pistes gelées";
 pub const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
@@ -59,6 +60,15 @@ struct Session {
 enum Capture {
     Audio(Take),
     Notes(Box<NoteTake>),
+}
+
+/// Piste en train d'être rendue pour être gelée.
+struct Freezing {
+    /// La piste seule, telle que le rendu l'a prise.
+    source: Box<Project>,
+    path: PathBuf,
+    /// `None` : rendu fini, le fichier se charge.
+    result: Option<Receiver<Result<(), String>>>,
 }
 
 /// Prise en cours, ou en train d'être finalisée.
@@ -206,6 +216,7 @@ pub struct App {
     editing: Option<Strip>,
     master_meter: PeakMeter,
     export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
+    freezing: Option<Freezing>,
     /// Question « enregistrer avant de… ? » affichée.
     confirm: Option<Leave>,
     /// `None` : aucun dossier où écrire.
@@ -250,6 +261,7 @@ impl App {
             editing: None,
             master_meter: PeakMeter::new(now),
             export: None,
+            freezing: None,
             confirm: None,
             recovery: None,
             orphans: Vec::new(),
@@ -571,6 +583,7 @@ impl App {
         self.plugins.close_windows();
         self.plugins.relocate(&mut self.document.project);
         self.imports.clear();
+        self.freezing = None;
         self.media.clear();
         for clip in self.document.project.clips() {
             if !clip.is_midi() {
@@ -1095,6 +1108,114 @@ impl App {
         self.export = Some((path, receiver));
     }
 
+    /// Rend une piste seule, sur un thread de travail, pour la geler.
+    fn start_freeze(&mut self, ctx: &Context, index: usize) -> Result<(), String> {
+        let Some(sample_rate) = (self.session.as_ref()).map(|session| session.engine.sample_rate())
+        else {
+            return Err("Il faut une sortie audio pour geler une piste.".to_owned());
+        };
+        if self.freezing.is_some() || self.media.pending() > 0 {
+            return Err("Attendez la fin du gel ou du chargement en cours.".to_owned());
+        }
+        if self.document.path().is_none() && !self.save(false) {
+            return Err("Enregistrez d'abord le projet : les rendus vont à côté.".to_owned());
+        }
+        self.plugins.write_states(&mut self.document.project, true);
+        let Some(source) = self.document.project.to_freeze(index) else {
+            return Ok(());
+        };
+        if source.end() <= 0.0 {
+            return Err("Cette piste est vide.".to_owned());
+        }
+        if let Some(path) = source.files().find(|path| self.media.has_failed(path)) {
+            let name = file_name(path);
+            return Err(format!("Gel refusé : {name} est illisible ou introuvable."));
+        }
+        let mut setup = full_setup(&source, &self.media, sample_rate);
+        let plugins = self.plugins.offline(&source, sample_rate);
+        setup.extend(plugins.map_err(|error| format!("Gel refusé : {error}."))?);
+        let folder = self.document.path().and_then(Path::parent);
+        let folder = folder.unwrap_or(Path::new("")).join(FROZEN_FOLDER);
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        let path = take_path(&folder, &source.tracks[0].name);
+        let (sender, receiver) = channel();
+        let (target, ctx) = (path.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = bounce_wav(&target, sample_rate, setup);
+            // Le récepteur a disparu si l'application se ferme.
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+        self.freezing = Some(Freezing {
+            source: Box::new(source),
+            path,
+            result: Some(receiver),
+        });
+        self.notice = None;
+        Ok(())
+    }
+
+    /// Adopte le rendu une fois chargé : la piste ne se tait pas entre les deux.
+    fn finish_freeze(&mut self) {
+        let Some(freezing) = &mut self.freezing else {
+            return;
+        };
+        if let Some(receiver) = &freezing.result {
+            match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Ok(Ok(())) => {
+                    freezing.result = None;
+                    self.media.request(&freezing.path);
+                }
+                Ok(Err(error)) => {
+                    self.freezing = None;
+                    self.fail(format!("Gel impossible : {error}."));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.freezing = None;
+                    self.fail("Le gel s'est arrêté.");
+                    return;
+                }
+            }
+        }
+        if self.media.has_failed(&freezing.path) {
+            self.freezing = None;
+        } else if self.media.get(&freezing.path).is_some()
+            && let Some(done) = self.freezing.take()
+        {
+            let name = &done.source.tracks[0].name;
+            self.notice = Some(if self.document.project.freeze(&done.source, done.path) {
+                Notice::Info(format!("{name} : piste gelée."))
+            } else {
+                Notice::Error(format!(
+                    "{name} a changé pendant le gel, qui est abandonné."
+                ))
+            });
+        }
+    }
+
+    /// Demande les fichiers que les clips n'ont pas demandés, et dégèle les pistes
+    /// dont le rendu a disparu.
+    fn prepare_media(&mut self) {
+        let mut lost = None;
+        for track in &mut self.document.project.tracks {
+            if let Some(kit) = &track.kit {
+                self.media.prepare(kit);
+            }
+            if let Some(path) = &track.frozen {
+                self.media.prepare_file(path);
+                if self.media.has_failed(path) {
+                    track.frozen = None;
+                    lost = Some(track.name.clone());
+                }
+            }
+        }
+        if let Some(name) = lost {
+            self.fail(format!("{name} est dégelée : son rendu est introuvable."));
+        }
+    }
+
     fn finish_export(&mut self) {
         let Some((path, receiver)) = &self.export else {
             return;
@@ -1582,6 +1703,10 @@ impl App {
                 ui.spinner();
                 ui.label("Export en cours");
             }
+            if let Some(freezing) = &self.freezing {
+                ui.spinner();
+                ui.label(format!("Gel de {}", freezing.source.tracks[0].name));
+            }
             if self.plugins.is_searching() {
                 ui.spinner();
                 ui.label("Recherche des plugins");
@@ -1731,7 +1856,13 @@ impl App {
             || self.recording.is_some();
         if !busy {
             self.plugins.write_states(&mut self.document.project, false);
-            self.document.commit();
+            let thawed = self.document.commit();
+            if !thawed.is_empty() {
+                self.notice = Some(Notice::Info(format!(
+                    "Modifié, donc dégelé : {}",
+                    thawed.join(", ")
+                )));
+            }
         }
         let sample_rate = self
             .session
@@ -1814,21 +1945,18 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.session.is_some() {
-            for track in &self.document.project.tracks {
-                if let Some(kit) = &track.kit {
-                    self.media.prepare(kit);
-                }
-            }
             let errors = self.media.poll(&ctx);
             if !errors.is_empty() {
                 self.fail(errors.join(" · "));
             }
+            self.prepare_media();
         }
         self.update_input();
         self.update_monitoring();
         self.update_keyboards();
         self.finish_imports();
         self.finish_export();
+        self.finish_freeze();
         if self.fit_when_loaded && self.media.pending() == 0 {
             self.fit_when_loaded = false;
             self.timeline.fit(self.document.project.end());
@@ -1919,6 +2047,15 @@ impl eframe::App for App {
             .inner;
         if let Some(clip) = self.timeline.opened.take() {
             self.piano.open(clip);
+        }
+        match self.timeline.freeze.take() {
+            Some((track, true)) => {
+                if let Err(error) = self.start_freeze(&ctx, track) {
+                    self.fail(error);
+                }
+            }
+            Some((track, false)) => self.document.project.tracks[track].frozen = None,
+            None => {}
         }
         self.send(request.commands);
         if let (Some(time), Some(session)) = (seek.or(request.seek), &self.session) {

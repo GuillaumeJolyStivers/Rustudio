@@ -25,6 +25,7 @@
 | 19. Effets d'espace et limiteur | Écho et réverbération par piste et par bus, calés sur le tempo ; limiteur sur le mixage général, actif dans un nouveau projet ; l'export garde la fin entière des effets |
 | 20. Mesures et tempo | Toutes les mesures, changements de tempo et de mesure en cours de route, repris des fichiers `.mid` et réglés sur la règle ; grille, métronome, décompte, clips MIDI, échos et plugins les suivent |
 | 21. Échantillonneur | Un fichier audio par touche, ou transposé sur une étendue ; dépôt sur la touche voulue, groupes qui se coupent, batterie intégrée calculée et choisie d'office pour les percussions des `.mid`. Reste à valider : un vrai dépôt à la souris |
+| 22. Grands projets | 128 pistes et 16 bus ; pistes déplacées en tirant leur nom ; gel d'une piste, remplacée par son rendu audio et dégelée dès qu'on la modifie. 64 pistes égalisées et compressées, dont 40 lues sur le disque, jouent sans coupure |
 
 ## À valider avec du vrai matériel
 
@@ -42,13 +43,7 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 22. Grands projets | Plus de 16 pistes et 4 bus, réordonner les pistes, geler une piste | 64 pistes jouent sans coupure sur la machine de référence |
 | 23. Distribution | Installateur Windows, paquets Linux et macOS, icône, licences des dépendances | Rustudio s'installe et s'ouvre sur un PC sans Rust |
-
-Points délicats connus :
-
-- Les pistes sont des tableaux de taille fixe : en ajouter demande de les construire hors
-  du thread audio, comme les plugins.
 
 ## Règles à conserver
 
@@ -66,6 +61,11 @@ Points délicats connus :
 - Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
   en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo_at`, qui
   déplace les clips MIDI et les courbes de leur piste.
+- Les 128 pistes et les 16 bus sont construits au démarrage : en ajouter une n'alloue rien
+  dans le moteur. Une piste vide ne coûte presque rien.
+- Une piste gelée garde tout son contenu ; `Track::played` donne au moteur ce qu'il joue à
+  la place. `Project::thaw_changed` la dégèle si son rendu ne vaut plus : un nouveau
+  réglage placé avant le volume doit entrer dans `Track::renders_like`.
 - Un kit joue des sons entièrement en mémoire (30 secondes au plus). Changer un `Bank` ne
   coupe pas les sons communs aux deux ; l'ancien revient à l'interface une fois muet.
 - Pendant un dépôt, seul Windows donne la place de la souris (`cursor.rs`) ; ailleurs, les

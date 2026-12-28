@@ -59,16 +59,19 @@ impl Document {
 
     /// À appeler à chaque image où aucun geste n'est en cours : tout ce qui a
     /// changé depuis le dernier appel forme une seule étape d'annulation.
-    pub fn commit(&mut self) {
+    /// Renvoie les noms des pistes que ces changements dégèlent.
+    pub fn commit(&mut self) -> Vec<String> {
         if self.project == self.committed {
-            return;
+            return Vec::new();
         }
+        let thawed = self.project.thaw_changed(&self.committed);
         let previous = std::mem::replace(&mut self.committed, self.project.clone());
         self.undo.push(previous);
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
+        thawed
     }
 
     pub fn can_undo(&self) -> bool {

@@ -27,7 +27,8 @@ const SEEK_HINT: Duration = Duration::from_secs(1);
 /// touche jamais.
 #[derive(Default)]
 struct Plan {
-    playlists: [Option<Arc<Playlist>>; MAX_TRACKS],
+    /// Une place par piste, jusqu'à la dernière qui a servi.
+    playlists: Vec<Option<Arc<Playlist>>>,
     loop_range: Option<Range<u64>>,
     recording: bool,
     seek: Option<(u64, Instant)>,
@@ -65,8 +66,11 @@ impl Streamer {
             let mut plan = lock(&self.state.plan);
             match command {
                 Command::SetPlaylist { track, playlist } => {
-                    if let Some(slot) = plan.playlists.get_mut(*track) {
-                        slot.clone_from(playlist);
+                    if *track < MAX_TRACKS {
+                        if plan.playlists.len() <= *track {
+                            plan.playlists.resize(*track + 1, None);
+                        }
+                        plan.playlists[*track].clone_from(playlist);
                     }
                     needs_worker = playlist.as_ref().is_some_and(|p| p.reads_disk());
                 }

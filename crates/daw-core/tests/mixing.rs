@@ -259,7 +259,7 @@ fn meters_show_buses_and_gain_reduction() {
     assert!(frame.buses[1][0] > 0.1 && frame.buses[0] == [0.0; 2]);
     // -6 dB, seuil -18, rapport 3 : 8 dB de réduction.
     assert!((frame.bus_reductions[1] - 8.0).abs() < 0.1);
-    assert_eq!(frame.track_reductions, [0.0; 16]);
+    assert_eq!(frame.track_reductions, [0.0; daw_core::MAX_TRACKS]);
 }
 
 /// Le pire cas doit tenir largement dans le temps réel.
@@ -279,7 +279,7 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
         space: Some(Box::new(Space::new(RATE))),
     };
     let mut setup = Vec::new();
-    for track in 0..daw_core::MAX_TRACKS {
+    for track in 0..16 {
         let clip = Arc::new(AudioClip::mono(vec![0.1; RATE as usize * 4]));
         let chord = (0..16).map(|voice| Note {
             start: 0,
@@ -298,7 +298,7 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
             strip: Strip::Track(track),
             effects,
         });
-        for bus in 0..daw_core::MAX_BUSES {
+        for bus in 0..4 {
             setup.push(Command::SetTrackSend {
                 track,
                 bus,
@@ -306,18 +306,79 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
             });
         }
     }
-    for bus in 0..daw_core::MAX_BUSES {
+    for bus in 0..4 {
         setup.push(space(Strip::Bus(bus)));
         setup.push(Command::SetEffects {
             strip: Strip::Bus(bus),
             effects,
         });
     }
+    let load = measure(setup);
+    assert!(load < 0.5, "{load}");
+}
+
+/// Part du temps réel prise par le rendu.
+fn measure(setup: Vec<Command>) -> f64 {
     let start = std::time::Instant::now();
     let frames = export(setup).len();
     let elapsed = start.elapsed().as_secs_f64();
     let load = elapsed / (frames as f64 / f64::from(RATE));
     println!("charge : {:.1} %", load * 100.0);
+    load
+}
+
+/// 64 pistes ordinaires : moitié audio, moitié synthétiseurs, égalisées et
+/// compressées, réparties sur huit bus et envoyées vers une réverbération.
+#[test]
+fn sixty_four_tracks_leave_room() {
+    let mut effects = EffectSettings::default();
+    effects.eq.enabled = true;
+    effects.eq.mid_db = 3.0;
+    effects.compressor.enabled = true;
+    let mut setup = Vec::new();
+    for track in 0..64 {
+        let length = RATE as usize * 4;
+        let playlist = if track % 2 == 0 {
+            let clip = AudioClip::stereo(vec![0.05; length], vec![0.05; length]);
+            Playlist::single(Arc::new(clip), 0)
+        } else {
+            let chord = (0..4).map(|voice| Note {
+                start: 0,
+                length: length as u64,
+                pitch: 40 + voice * 4,
+                velocity: 0.1,
+            });
+            Playlist::new(Vec::new()).with_notes(chord.collect())
+        };
+        setup.push(Command::SetPlaylist {
+            track,
+            playlist: Some(Arc::new(playlist)),
+        });
+        setup.push(Command::SetEffects {
+            strip: Strip::Track(track),
+            effects,
+        });
+        setup.push(Command::SetTrackOutput {
+            track,
+            bus: Some(track % 8),
+        });
+        setup.push(Command::SetTrackSend {
+            track,
+            bus: 8,
+            gain: 0.2,
+        });
+    }
+    setup.push(Command::SetSpace {
+        strip: Strip::Bus(8),
+        space: Some(Box::new(Space::new(RATE))),
+    });
+    effects.reverb.enabled = true;
+    effects.reverb.decay_s = 0.3;
+    setup.push(Command::SetEffects {
+        strip: Strip::Bus(8),
+        effects,
+    });
+    let load = measure(setup);
     assert!(load < 0.5, "{load}");
 }
 

@@ -32,10 +32,26 @@ pub fn export_wav(
     setup: Vec<Command>,
     master_gain: f32,
 ) -> Result<f32, ExportError> {
+    export(path, sample_rate, setup, master_gain, false)
+}
+
+/// Comme [`export_wav`], en virgule flottante et sans jamais écrêter : pour rejouer
+/// le rendu à la place de ce qui l'a produit.
+pub fn bounce_wav(path: &Path, sample_rate: u32, setup: Vec<Command>) -> Result<(), ExportError> {
+    export(path, sample_rate, setup, 1.0, true).map(|_| ())
+}
+
+fn export(
+    path: &Path,
+    sample_rate: u32,
+    setup: Vec<Command>,
+    master_gain: f32,
+    float: bool,
+) -> Result<f32, ExportError> {
     let mut partial = path.as_os_str().to_owned();
     partial.push(".partiel");
     let partial = Path::new(&partial);
-    let result = write(partial, sample_rate, setup, master_gain).and_then(|peak| {
+    let result = write(partial, sample_rate, setup, master_gain, float).and_then(|peak| {
         std::fs::rename(partial, path)?;
         Ok(peak)
     });
@@ -51,12 +67,18 @@ fn write(
     sample_rate: u32,
     setup: Vec<Command>,
     master_gain: f32,
+    float: bool,
 ) -> Result<f32, hound::Error> {
+    let (bits_per_sample, sample_format) = if float {
+        (32, SampleFormat::Float)
+    } else {
+        (BITS, SampleFormat::Int)
+    };
     let spec = WavSpec {
         channels: 2,
         sample_rate,
-        bits_per_sample: BITS,
-        sample_format: SampleFormat::Int,
+        bits_per_sample,
+        sample_format,
     };
     let mut writer = WavWriter::create(path, spec)?;
     let mut peak = 0.0_f32;
@@ -67,7 +89,11 @@ fn write(
             .flat_map(|(left, right)| [left, right])
         {
             peak = peak.max(sample.abs());
-            writer.write_sample((sample.clamp(-1.0, 1.0) * FULL_SCALE).round() as i32)?;
+            if float {
+                writer.write_sample(*sample)?;
+            } else {
+                writer.write_sample((sample.clamp(-1.0, 1.0) * FULL_SCALE).round() as i32)?;
+            }
         }
         Ok::<(), hound::Error>(())
     })?;

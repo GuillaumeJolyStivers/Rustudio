@@ -1,6 +1,7 @@
 //! Modèle du projet : source de vérité de l'interface, enregistrée telle quelle.
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
 use crate::kit::Kit;
-use crate::media::{LoadedAudio, file_name};
+use crate::media::{LoadedAudio, Media, file_name};
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
 
@@ -37,8 +38,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
 /// 6 : contrôleurs MIDI. 7 : automation.
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
-/// 10 : échantillonneur.
-const FILE_VERSION: u32 = 10;
+/// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
+const FILE_VERSION: u32 = 11;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -291,10 +292,102 @@ pub struct Track {
     /// Réglages conduits par une courbe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    /// Rendu audio joué à la place des clips, de l'instrument et des effets. Volume,
+    /// panoramique, sortie et départs agissent toujours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<PathBuf>,
     pub clips: Vec<Clip>,
 }
 
+/// Réglages qui agissent après le rendu d'une piste gelée.
+fn is_after_freeze(curve: &Automation) -> bool {
+    match curve.target {
+        Target::Volume | Target::Pan | Target::Send(_) => true,
+        Target::Effect(_) => false,
+    }
+}
+
 impl Track {
+    /// Ce que le moteur doit jouer : la piste, ou son rendu si elle est gelée.
+    /// L'instrument intégré reste, pour le clavier.
+    pub fn played(&self, media: &Media) -> Cow<'_, Self> {
+        let Some(path) = &self.frozen else {
+            return Cow::Borrowed(self);
+        };
+        let curves = self
+            .automation
+            .iter()
+            .filter(|curve| is_after_freeze(curve));
+        let audio = Clip {
+            source: path.clone(),
+            notes: None,
+            length: media.get(path).map_or(0.0, LoadedAudio::duration),
+            ..Clip::midi(0, 0.0)
+        };
+        Cow::Owned(Self {
+            name: String::new(),
+            gain_db: self.gain_db,
+            pan: self.pan,
+            muted: self.muted,
+            soloed: self.soloed,
+            effects: EffectSettings::default(),
+            output: self.output,
+            sends: self.sends.clone(),
+            instrument: self.instrument,
+            kit: self.kit.clone(),
+            instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
+                automation: Vec::new(),
+                state: None,
+                ..slot.clone()
+            }),
+            plugins: Vec::new(),
+            automation: curves.cloned().collect(),
+            frozen: None,
+            clips: vec![audio],
+        })
+    }
+
+    /// La piste telle qu'il faut la rendre pour la geler : sans rien de ce qui agira
+    /// encore après.
+    fn before_freeze(&self) -> Self {
+        let mut track = Self {
+            gain_db: 0.0,
+            pan: 0.0,
+            muted: false,
+            soloed: false,
+            output: None,
+            sends: Vec::new(),
+            frozen: None,
+            ..self.clone()
+        };
+        track.automation.retain(|curve| !is_after_freeze(curve));
+        track
+    }
+
+    /// Vrai si un même rendu vaut pour les deux pistes, à tempo égal.
+    fn renders_like(&self, other: &Self) -> bool {
+        fn same_slot(a: &PluginSlot, b: &PluginSlot) -> bool {
+            // Le fichier d'un plugin peut changer de place.
+            (&a.key.id, a.enabled, &a.state, &a.automation)
+                == (&b.key.id, b.enabled, &b.state, &b.automation)
+        }
+        fn effects(track: &Track) -> impl Iterator<Item = &Automation> {
+            let curves = track.automation.iter();
+            curves.filter(|curve| !is_after_freeze(curve))
+        }
+        let instruments = match (&self.instrument_plugin, &other.instrument_plugin) {
+            (Some(a), Some(b)) => same_slot(a, b),
+            (None, None) => self.instrument == other.instrument && self.kit == other.kit,
+            _ => false,
+        };
+        instruments
+            && self.clips == other.clips
+            && self.effects == other.effects
+            && self.plugins.len() == other.plugins.len()
+            && (self.plugins.iter().zip(&other.plugins)).all(|(a, b)| same_slot(a, b))
+            && effects(self).eq(effects(other))
+    }
+
     /// Courbes des contrôleurs, telles que l'instrument doit les suivre. Chaque clip
     /// ne règne que sur sa durée : à sa fin, ses contrôleurs reviennent au repos.
     pub fn placed_controls(&self, sample_rate: u32) -> Vec<ControlPoint> {
@@ -558,17 +651,84 @@ impl Project {
     pub fn files(&self) -> impl Iterator<Item = &Path> {
         let clips = self.clips().filter(|clip| !clip.is_midi());
         let kits = self.tracks.iter().filter_map(|track| track.kit.as_ref());
+        let frozen = self
+            .tracks
+            .iter()
+            .filter_map(|track| track.frozen.as_deref());
         clips
             .map(|clip| clip.source.as_path())
             .chain(kits.flat_map(Kit::files))
+            .chain(frozen)
     }
 
     fn files_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
         self.tracks.iter_mut().flat_map(|track| {
             let clips = track.clips.iter_mut().filter(|clip| !clip.is_midi());
             let kit = track.kit.iter_mut().flat_map(Kit::files_mut);
-            clips.map(|clip| &mut clip.source).chain(kit)
+            let frozen = track.frozen.iter_mut();
+            clips.map(|clip| &mut clip.source).chain(kit).chain(frozen)
         })
+    }
+
+    /// Déplace une piste ; `to` est son rang d'arrivée.
+    pub fn move_track(&mut self, from: usize, to: usize) {
+        if from < self.tracks.len() && to < self.tracks.len() {
+            let track = self.tracks.remove(from);
+            self.tracks.insert(to, track);
+        }
+    }
+
+    /// Projet réduit à une piste, à rendre pour la geler.
+    pub fn to_freeze(&self, track: usize) -> Option<Self> {
+        let track = self.tracks.get(track)?.before_freeze();
+        Some(Self {
+            tracks: vec![track],
+            buses: Vec::new(),
+            master_db: 0.0,
+            limiter: LimiterSettings {
+                enabled: false,
+                ..self.limiter
+            },
+            ..self.clone()
+        })
+    }
+
+    /// Adopte le rendu `path` de `source`, venu de `to_freeze`. Renvoie faux si la
+    /// piste a changé depuis.
+    pub fn freeze(&mut self, source: &Self, path: PathBuf) -> bool {
+        let same_tempo = self.same_tempo(source);
+        let rendered = source.tracks.first();
+        let track = self.tracks.iter_mut().find(|track| {
+            let alike =
+                |rendered: &Track| track.name == rendered.name && track.renders_like(rendered);
+            track.frozen.is_none() && rendered.is_some_and(alike)
+        });
+        let track = track.filter(|_| same_tempo);
+        track.map(|track| track.frozen = Some(path)).is_some()
+    }
+
+    fn same_tempo(&self, other: &Self) -> bool {
+        (self.tempo, self.signature, &self.changes)
+            == (other.tempo, other.signature, &other.changes)
+    }
+
+    /// Dégèle les pistes dont le rendu ne vaut plus, comparées à l'état `before`.
+    /// Renvoie leurs noms.
+    pub fn thaw_changed(&mut self, before: &Self) -> Vec<String> {
+        let same_tempo = self.same_tempo(before);
+        let mut thawed = Vec::new();
+        for track in self
+            .tracks
+            .iter_mut()
+            .filter(|track| track.frozen.is_some())
+        {
+            let old = before.tracks.iter().find(|old| old.frozen == track.frozen);
+            if old.is_some_and(|old| !same_tempo || !track.renders_like(old)) {
+                track.frozen = None;
+                thawed.push(track.name.clone());
+            }
+        }
+        thawed
     }
 
     pub fn end(&self) -> f64 {
@@ -714,7 +874,10 @@ impl Project {
             let slots = slots.iter().enumerate();
             slots.map(move |(index, slot)| (Place::Effect(strip, index), slot))
         }
-        let tracks = self.tracks.iter().enumerate().flat_map(|(index, track)| {
+        // Une piste gelée se passe des siens.
+        let tracks = self.tracks.iter().enumerate();
+        let tracks = tracks.filter(|(_, track)| track.frozen.is_none());
+        let tracks = tracks.flat_map(|(index, track)| {
             let instrument = track.instrument_plugin.iter();
             instrument
                 .map(move |slot| (Place::Instrument(index), slot))
@@ -1242,6 +1405,9 @@ impl Project {
             if track.instrument.is_none() {
                 track.instrument_plugin = None;
                 track.kit = None;
+            }
+            if let Some(path) = &mut track.frozen {
+                *path = folder.join(&*path);
             }
             if let Some(kit) = &mut track.kit {
                 kit.sanitize();
@@ -1996,8 +2162,61 @@ pub mod tests {
     }
 
     #[test]
+    fn a_frozen_track_plays_its_render_until_it_changes() {
+        let mut project = project(vec![vec![clip(1, 1.0, 1.0)], vec![clip(2, 0.0, 1.0)]]);
+        let volume = |target| Automation {
+            target,
+            points: vec![Point {
+                time: 0.0,
+                value: 0.0,
+            }],
+        };
+        project.tracks[1].name = "Basse".to_owned();
+        project.tracks[1].gain_db = -6.0;
+        project.tracks[1].effects.eq.enabled = true;
+        project.tracks[1].automation = vec![volume(Target::Volume)];
+        let source = project.to_freeze(1).unwrap();
+        assert_eq!(source.tracks.len(), 1);
+        assert_eq!(
+            (source.tracks[0].gain_db, source.tracks[0].automation.len()),
+            (0.0, 0)
+        );
+        assert!(source.tracks[0].effects.eq.enabled);
+        // Déplacer la piste ou baisser son volume ne change pas le rendu.
+        project.move_track(1, 0);
+        project.tracks[0].gain_db = -3.0;
+        assert!(project.freeze(&source, "gel.wav".into()));
+        assert!(!project.freeze(&source, "encore.wav".into()));
+
+        let mut media = Media::default();
+        let audio = LoadedAudio::in_memory(daw_core::AudioClip::mono(vec![0.0; 96_000]), 48_000);
+        media.insert(Path::new("gel.wav"), audio);
+        let played = project.tracks[0].played(&media);
+        assert_eq!((played.gain_db, played.clips.len()), (-3.0, 1));
+        assert_eq!(played.clips[0].length, 2.0);
+        assert!(!played.effects.eq.enabled && played.automation.len() == 1);
+        assert!(project.files().any(|path| path == "gel.wav"));
+
+        let before = project.clone();
+        project.tracks[0].pan = 0.5;
+        project.tracks[1].clips.clear();
+        assert!(project.thaw_changed(&before).is_empty());
+        project.tracks[0].effects.eq.mid_db = 2.0;
+        assert_eq!(project.thaw_changed(&before), ["Basse"]);
+        assert_eq!(project.tracks[0].frozen, None);
+        let mut project = before.clone();
+        project.tempo += 1.0;
+        assert_eq!(project.thaw_changed(&before), ["Basse"]);
+        // Un rendu arrivé trop tard est refusé.
+        assert!(!project.freeze(&source, "gel.wav".into()));
+    }
+
+    #[test]
     fn hand_edited_files_are_made_safe() {
-        let mut broken = project(vec![vec![clip(1, -5.0, -1.0), clip(1, 0.0, 1.0)]; 40]);
+        let mut broken = project(vec![
+            vec![clip(1, -5.0, -1.0), clip(1, 0.0, 1.0)];
+            MAX_TRACKS + 8
+        ]);
         broken.tempo = 0.0;
         broken.loop_range.enabled = true;
         broken.loop_range.start = -3.0;

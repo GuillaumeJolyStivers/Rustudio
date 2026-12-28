@@ -268,17 +268,17 @@ fn replaced_clips_are_freed_by_the_control_thread() {
 fn unknown_track_returns_its_clip_and_full_garbage_blocks_nothing() {
     let (mut handle, mut processor) = engine();
     let clip = constant(0.5, 10);
-    for _ in 0..200 {
-        set_clip(&mut handle, 99, Arc::clone(&clip));
+    for _ in 0..600 {
+        set_clip(&mut handle, daw_core::MAX_TRACKS, Arc::clone(&clip));
     }
     render(&mut processor, 2_048);
     assert_eq!(
         Arc::strong_count(&clip),
-        201,
+        601,
         "rien n'est libéré par l'audio"
     );
-    // La file de retour en contient 64 : le reste attend que l'UI la vide.
-    for remaining in [137, 73, 9, 1] {
+    // La file de retour en contient 256 : le reste attend que l'UI la vide.
+    for remaining in [345, 89, 1] {
         handle.collect_garbage();
         assert_eq!(Arc::strong_count(&clip), remaining);
         render(&mut processor, 256);

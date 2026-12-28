@@ -1,6 +1,8 @@
 //! Timeline multipiste : règle, couloirs, clips, tête de lecture. Modifie
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
+use std::cmp::Ordering;
+
 use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
@@ -14,7 +16,7 @@ use crate::media::{LoadedAudio, Media};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
-use crate::strip::{self, Panel};
+use crate::strip::{self, Panel, TrackAction};
 use crate::tempo;
 
 const STRIP_WIDTH: f32 = 230.0;
@@ -22,6 +24,7 @@ const STRIP_WIDTH: f32 = 230.0;
 const LOOP_HEIGHT: f32 = 14.0;
 const RULER_HEIGHT: f32 = LOOP_HEIGHT + 24.0;
 const LANE_HEIGHT: f32 = 96.0;
+const FROZEN: Color32 = Color32::from_rgb(120, 190, 235);
 const CLIP_HEADER: f32 = 16.0;
 /// Largeur de la zone de rognage à chaque bord d'un clip.
 const EDGE_WIDTH: f32 = 7.0;
@@ -242,6 +245,10 @@ pub struct Timeline {
     pub opened: Option<u64>,
     /// Double-clic dans le vide : piste et instant.
     blank: Option<(usize, f64)>,
+    /// Piste tirée par son nom.
+    moving: Option<usize>,
+    /// Piste à geler ou à dégeler.
+    pub freeze: Option<(usize, bool)>,
 }
 
 impl Timeline {
@@ -263,6 +270,8 @@ impl Timeline {
             armed: None,
             opened: None,
             blank: None,
+            moving: None,
+            freeze: None,
         }
     }
 
@@ -368,7 +377,8 @@ impl Timeline {
         self.paint_ruler(ui, ruler, &beats, project);
         self.paint_loop_bar(ui, loop_bar, project.loop_range);
 
-        let mut removed = None;
+        let mut chosen = None;
+        let mut moved = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -378,6 +388,9 @@ impl Timeline {
                         vec2(ui.available_width(), LANE_HEIGHT),
                         Sense::hover(),
                     );
+                    if !ui.is_rect_visible(row) {
+                        continue;
+                    }
                     let split = row.left() + STRIP_WIDTH;
                     let builder = UiBuilder::new()
                         .id_salt(("strip", index))
@@ -392,9 +405,9 @@ impl Timeline {
                         editing: &mut *editing,
                         playhead: playback.playhead,
                     };
-                    if strip::show(strip_ui, project, index, meter, &mut armed, &mut panel) {
-                        removed = Some(index);
-                    }
+                    let action =
+                        strip::show(strip_ui, project, index, meter, &mut armed, &mut panel);
+                    chosen = action.map(|action| (index, action)).or(chosen);
                     if armed != was_armed {
                         // Une seule entrée audio, donc une seule piste armée.
                         self.armed = armed.then_some(index);
@@ -417,6 +430,7 @@ impl Timeline {
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
                     ui.painter().hline(row.x_range(), row.bottom(), line);
                 }
+                moved = self.drag_track(ui, project.tracks.len());
                 for index in 0..project.buses.len() {
                     self.bus_row(ui, project, index, &beats);
                 }
@@ -437,21 +451,37 @@ impl Timeline {
             let length = map.bars_later(start, 1) - start;
             self.opened = project.add_midi_clip(track, start, length).or(self.opened);
         }
-        if let Some(index) = removed {
-            project.tracks.remove(index);
-            *editing = None;
-            let curves = std::mem::take(&mut self.curves);
-            let curves = curves.into_iter().filter_map(|(strip, shown)| match strip {
-                Strip::Track(track) if track == index => None,
-                Strip::Track(track) if track > index => Some((Strip::Track(track - 1), shown)),
-                strip => Some((strip, shown)),
+        match chosen {
+            Some((index, TrackAction::Remove)) => {
+                project.tracks.remove(index);
+                self.renumber(editing, |track| match track.cmp(&index) {
+                    Ordering::Less => Some(track),
+                    Ordering::Equal => None,
+                    Ordering::Greater => Some(track - 1),
+                });
+            }
+            Some((index, TrackAction::Grab)) => self.moving = Some(index),
+            Some((index, TrackAction::MoveUp)) => {
+                moved = index.checked_sub(1).map(|to| (index, to))
+            }
+            Some((index, TrackAction::MoveDown)) => moved = Some((index, index + 1)),
+            Some((index, TrackAction::Freeze)) => self.freeze = Some((index, true)),
+            Some((index, TrackAction::Thaw)) => self.freeze = Some((index, false)),
+            None => {}
+        }
+        if let Some((from, to)) = moved {
+            project.move_track(from, to);
+            self.renumber(editing, |track| {
+                Some(if track == from {
+                    to
+                } else if from < track && track <= to {
+                    track - 1
+                } else if to <= track && track < from {
+                    track + 1
+                } else {
+                    track
+                })
             });
-            self.curves = curves.collect();
-            self.armed = match self.armed {
-                Some(armed) if armed == index => None,
-                Some(armed) if armed > index => Some(armed - 1),
-                armed => armed,
-            };
         }
 
         // Au-dessus de tout le reste.
@@ -469,6 +499,53 @@ impl Timeline {
             Stroke::new(1.5, PLAYHEAD),
         );
         seek
+    }
+
+    /// Garde sur la même piste ce qui la désigne par son rang, après un changement.
+    fn renumber(&mut self, editing: &mut Option<Strip>, new: impl Fn(usize) -> Option<usize>) {
+        let strip = |strip| match strip {
+            Strip::Track(track) => new(track).map(Strip::Track),
+            bus @ Strip::Bus(_) => Some(bus),
+        };
+        let curves = std::mem::take(&mut self.curves);
+        let curves = curves.into_iter();
+        self.curves = curves
+            .filter_map(|(old, shown)| Some((strip(old)?, shown)))
+            .collect();
+        *editing = editing.and_then(strip);
+        self.armed = self.armed.and_then(&new);
+    }
+
+    /// Montre où irait la piste tirée. Au relâchement, renvoie son rang et le nouveau.
+    fn drag_track(&mut self, ui: &mut Ui, count: usize) -> Option<(usize, usize)> {
+        let from = self.moving.filter(|from| *from < count)?;
+        let (pointer, down) =
+            ui.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
+        let pointer = pointer?;
+        let place = ((pointer.y - self.rows_top) / LANE_HEIGHT).round();
+        let place = (place.max(0.0) as usize).min(count);
+        if !down {
+            self.moving = None;
+            let to = if place > from { place - 1 } else { place };
+            return (to != from).then_some((from, to));
+        }
+        let view = ui.clip_rect();
+        // Près d'un bord, la liste défile.
+        let edge = LANE_HEIGHT * 0.4;
+        let hidden =
+            (view.top() + edge - pointer.y).max(0.0) - (pointer.y + edge - view.bottom()).max(0.0);
+        if hidden != 0.0 {
+            ui.scroll_with_delta(vec2(0.0, hidden * 0.4));
+            ui.ctx().request_repaint();
+        }
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        let y = self.rows_top + place as f32 * LANE_HEIGHT;
+        ui.painter().hline(
+            view.x_range(),
+            y,
+            Stroke::new(3.0, ui.visuals().selection.bg_fill),
+        );
+        None
     }
 
     /// Applique le geste en cours. Aimanté aux temps, sauf avec Alt.
@@ -954,6 +1031,16 @@ impl Timeline {
                 self.paint_clip(ui, &painter, lane, rect, clip, media, color);
             }
         }
+        if track.frozen.is_some() {
+            painter.rect_filled(lane, 0, FROZEN.gamma_multiply(0.25));
+            painter.text(
+                lane.right_top() + vec2(-8.0, 6.0),
+                Align2::RIGHT_TOP,
+                "Gelée",
+                FontId::proportional(12.0),
+                ui.visuals().strong_text_color(),
+            );
+        }
         seek
     }
 
@@ -1411,6 +1498,39 @@ mod tests {
 
     fn close(value: f64, expected: f64) {
         assert!((value - expected).abs() < 1.0e-3, "{value} != {expected}");
+    }
+
+    #[test]
+    fn moving_a_track_keeps_what_is_attached_to_it() {
+        let mut timeline = Timeline::new();
+        let mut editing = Some(Strip::Track(3));
+        timeline.armed = Some(1);
+        // La piste 1 va à la place 3.
+        let new = |track| Some([0, 3, 1, 2][track]);
+        timeline.renumber(&mut editing, new);
+        assert_eq!((timeline.armed, editing), (Some(3), Some(Strip::Track(2))));
+        timeline.renumber(&mut editing, |track| (track != 3).then_some(track));
+        assert_eq!(timeline.armed, None);
+    }
+
+    #[test]
+    fn a_track_is_dragged_by_its_name() {
+        let mut harness = Harness::new();
+        let count = harness.project.tracks.len();
+        for (index, track) in harness.project.tracks.iter_mut().enumerate() {
+            track.name = format!("Piste {index}");
+        }
+        harness.timeline.armed = Some(0);
+        // Le nom est à gauche des couloirs.
+        let name = 10.0 - STRIP_WIDTH;
+        let (from, to) = (
+            (name / 100.0, 14.0),
+            (name / 100.0, LANE_HEIGHT * count as f32),
+        );
+        harness.gesture(from, to, Modifiers::NONE);
+        assert_eq!(harness.project.tracks[count - 1].name, "Piste 0");
+        assert_eq!(harness.project.tracks[0].name, "Piste 1");
+        assert_eq!(harness.timeline.armed, Some(count - 1));
     }
 
     #[test]
