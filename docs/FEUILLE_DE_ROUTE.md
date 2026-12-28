@@ -84,6 +84,7 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
 | **Version 0.9 : intelligence artificielle** | | |
 | 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
 | 48. Génération d'audio par IA | Catalogue de modèles à télécharger depuis le logiciel, avec taille, licence et matériel conseillé, reprise du téléchargement et vérification du fichier ; calcul sur cet ordinateur, processeur ou carte graphique. Boucle, bruitage ou accompagnement tiré d'un texte, au tempo et dans la gamme du projet ; variante ou suite d'un clip choisi. Plusieurs propositions à écouter dans le volet de fichiers avant dépôt. Un agent peut aussi s'en servir | Sans connexion une fois le modèle installé, une boucle demandée par écrit se dépose calée sur le projet, sans coupure de la lecture pendant le calcul |
+| 49. Services de génération en ligne | Connexion aux services payants de musique, de voix et de bruitages (du type Suno, ElevenLabs ou Stable Audio), chacun avec le compte et la clé de la personne. Même fenêtre et mêmes demandes qu'à l'étape 48 : modèle local ou service au choix. Prix estimé et crédits restants quand le service les donne, plafond de dépense par mois, liste des demandes passées ; morceau reçu entier ou en pistes séparées si le service le permet | Un morceau demandé à un service arrive sur la timeline, calé sur le tempo, sans qu'aucune dépense ait eu lieu sans accord |
 
 ### Points délicats
 
@@ -115,6 +116,12 @@ l'intelligence artificielle. Chaque groupe donne une version publiée.
   manquer de mémoire sans emporter le projet. Un modèle n'est accepté que dans un format sans code
   exécutable. Le résultat est un fichier audio ordinaire du projet, avec sa demande et son modèle
   en mémoire pour le refaire.
+- **Étape 49** : seuls les services qui offrent une API officielle sont branchés, jamais un accès
+  détourné ; à vérifier pour chacun au moment de commencer, Suno compris. Un connecteur par service, derrière
+  une interface commune avec l'étape 48. Les clés vont dans le coffre du système, jamais dans le
+  projet, les réglages ou un journal. Rien ne part sans un clic : la fenêtre montre ce qui est
+  envoyé, texte ou extrait audio. Un agent ne dépense rien sans accord. Les droits sur le morceau
+  obtenu dépendent du service et de l'abonnement : ils sont notés avec le fichier.
 
 ### Hors étapes
 
