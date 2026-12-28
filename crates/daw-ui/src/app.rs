@@ -791,12 +791,16 @@ impl App {
     }
 
     /// Piste jouée par les claviers : la piste MIDI armée, sinon celle de
-    /// l'éditeur de notes.
+    /// l'éditeur de notes, qui passe devant pendant la saisie pas à pas.
     fn live_track(&self) -> Option<usize> {
+        let edited = self.piano.track(&self.document.project);
+        if self.piano.is_stepping() && self.recording.is_none() {
+            return edited;
+        }
         self.armed_tracks(true)
             .next()
             .map(|(index, _)| index)
-            .or_else(|| self.piano.track(&self.document.project))
+            .or(edited)
     }
 
     /// Ouvre ou libère les claviers MIDI, et les relie à leur piste. Beaucoup de
@@ -812,12 +816,19 @@ impl App {
         } else {
             session.keyboards.close();
         }
+        let stepping = self.piano.is_stepping() && self.recording.is_none();
+        session.keyboards.listen(stepping);
+        let played: Vec<_> = session.keyboards.played().collect();
         // En cas d'échec, renvoyé à la prochaine image.
         if session.live != live && session.engine.send(Command::SetLiveTrack(live)).is_ok() {
             session.live = live;
         }
         if let Err(error) = searched {
             self.fail(format!("Claviers MIDI inaccessibles : {error}."));
+        }
+        for key in played {
+            let request = self.piano.play_step(&mut self.document.project, key);
+            self.send(request.commands);
         }
     }
 
@@ -2274,7 +2285,12 @@ impl App {
     /// aussi le bouton qui a le focus.
     fn shortcuts(&mut self, ctx: &Context, status: Status) -> Option<Action> {
         let asking = self.confirm.is_some() || !self.orphans.is_empty();
-        if asking || ctx.text_edit_focused() {
+        let free = !asking && !ctx.text_edit_focused();
+        let project = &mut self.document.project;
+        let editable = free && self.recording.is_none();
+        let request = self.piano.keys(ctx, project, editable);
+        self.send(request.commands);
+        if !free {
             return None;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {

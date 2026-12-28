@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
+use crate::harmony::Scale;
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
 use crate::stretch::Stretch;
@@ -49,8 +50,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
-/// et saturation.
-const FILE_VERSION: u32 = 15;
+/// et saturation. 16 : gamme.
+const FILE_VERSION: u32 = 16;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -676,6 +677,9 @@ pub struct Project {
     /// Dans l'ordre de leur création.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<Marker>,
+    /// Gamme montrée par l'éditeur de notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Scale>,
     pub master_db: f32,
     /// Un fichier d'avant l'étape 19 n'en a pas : son mixage reste tel quel.
     #[serde(default)]
@@ -695,6 +699,7 @@ impl Default for Project {
             changes: Vec::new(),
             loop_range: LoopRange::default(),
             markers: Vec::new(),
+            scale: None,
             master_db: 0.0,
             limiter: LimiterSettings {
                 enabled: true,
@@ -1789,6 +1794,9 @@ impl Project {
         automation::sanitize(&mut master.automation, 0, MAX_START_SECONDS);
         let on_effect = |curve: &Automation| matches!(curve.target, Target::Effect(_));
         master.automation.retain(on_effect);
+        if let Some(scale) = &mut self.scale {
+            scale.root %= 12;
+        }
         let track_count = self.tracks.len();
         self.renumber_drivers(|track| (track < track_count).then_some(track));
         for index in 0..track_count {
@@ -2524,6 +2532,26 @@ pub mod tests {
             .map(|track| (track.is_midi(), track.clips.len()))
             .collect();
         assert_eq!(kinds, [(true, 0), (false, 1), (true, 1)]);
+    }
+
+    #[test]
+    fn the_scale_is_saved_with_a_valid_root() {
+        use crate::harmony::Mode;
+        let mut project = Project {
+            scale: Some(Scale {
+                root: 9,
+                mode: Mode::Dorian,
+            }),
+            ..Default::default()
+        };
+        let reopened = Project::from_json(project.to_json().unwrap()).unwrap();
+        assert_eq!(reopened, project);
+        project.scale = Some(Scale {
+            root: 200,
+            mode: Mode::Dorian,
+        });
+        let reopened = Project::from_json(project.to_json().unwrap()).unwrap();
+        assert_eq!(reopened.scale.unwrap().root, 200 % 12);
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, l
 pub use export::{Encoding, ExportError, ExportJob, ExportProgress, Exported, bounce_wav, export};
 pub use input::AudioInput;
 pub use loader::{LoadError, Observer, load_clip, load_shaped};
-pub use midi::{MidiInputs, NoteTake, Performance, RecordedControl, RecordedNote};
+pub use midi::{MidiInputs, NoteTake, Performance, PlayedKey, RecordedControl, RecordedNote};
 pub use output::AudioOutput;
 pub use smf::{MidiControl, MidiFile, MidiFileError, MidiNote, MidiTrack, load_midi, save_midi};
 pub use stream::{StreamError, StreamFault, StreamInfo};

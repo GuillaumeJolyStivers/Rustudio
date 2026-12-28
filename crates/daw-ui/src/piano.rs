@@ -5,15 +5,21 @@ use std::collections::BTreeSet;
 use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wave};
 use daw_core::{Command, Controller, LineKind, TempoMap};
 use eframe::egui::{
-    Align2, Button, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Grid, Painter,
-    PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, pos2, vec2,
+    Align2, Button, Color32, ComboBox, Context, CornerRadius, CursorIcon, DragValue, Event, FontId,
+    Grid, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind,
+    Ui, pos2, vec2,
 };
 
 use crate::curve::{Point, controller_name};
+use crate::harmony::{
+    self, Chord, Human, MAX_TIMING_MS, MAX_VELOCITY_SPREAD, Mode, NOTE_NAMES, Random, Scale, Shift,
+};
 use crate::kit::{self, key_name};
 use crate::media::Media;
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
+use crate::steps::{Entry, Source, Steps, piano_key};
+use crate::timeline::CLIP_COLORS;
 
 const CONTROLS_WIDTH: f32 = 230.0;
 const KEYS_WIDTH: f32 = 44.0;
@@ -37,18 +43,49 @@ const MIN_LINE_SPACING: f64 = 8.0;
 const MIN_SCALE: f64 = 5.0;
 const MAX_SCALE: f64 = 5_000.0;
 /// Pas de la grille, en temps.
-const GRIDS: [(f64, &str); 5] = [
+const GRIDS: [(f64, &str); 8] = [
+    (4.0, "1/1"),
+    (2.0, "1/2"),
     (1.0, "1/4"),
     (0.5, "1/8"),
     (0.25, "1/16"),
     (0.125, "1/32"),
     (1.0 / 3.0, "1/8 triolet"),
+    (1.0 / 6.0, "1/16 triolet"),
 ];
 const HELP: &str = "Clic : poser ou déplacer une note. Bord droit : durée. \
                     Clic droit : effacer. Maj + glisser : choisir. Alt : sans grille. \
+                    Flèches haut et bas : transposer les notes choisies, d'une octave avec Maj. \
                     Courbe : glisser pour tracer, clic droit pour remettre au repos.";
+const STEP_HELP: &str = "Jouez une note ou un accord : il se pose au curseur quand tout est \
+                         relâché. Clavier MIDI, touches à gauche de la grille, ou les deux \
+                         rangées de lettres disposées comme un piano. \
+                         Flèche droite : silence, ou note plus longue si elle est tenue. \
+                         Flèche gauche : reculer. Retour arrière : effacer le dernier pas. \
+                         Page haut et bas : octave des lettres.";
 const NOTE_COLOR: Color32 = Color32::from_rgb(70, 130, 180);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
+const CURSOR: Color32 = Color32::from_rgb(60, 160, 90);
+
+/// Clips montrés derrière celui qui est ouvert.
+#[derive(Clone, Copy, PartialEq)]
+enum Around {
+    Nothing,
+    Track,
+    Everything,
+}
+
+impl Around {
+    const ALL: [Self; 3] = [Self::Nothing, Self::Track, Self::Everything];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nothing => "Rien",
+            Self::Track => "Cette piste",
+            Self::Everything => "Tout le projet",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragKind {
@@ -64,6 +101,8 @@ struct NoteDrag {
     grabbed: usize,
     /// Où la souris l'a attrapée, en secondes et en hauteur.
     from: (f64, i32),
+    /// Le geste vient de poser ces notes.
+    placed: bool,
 }
 
 impl NoteDrag {
@@ -118,14 +157,25 @@ pub struct PianoRoll {
     velocity: f32,
     drag: Option<NoteDrag>,
     marquee: Option<Marquee>,
-    /// Note écoutée : piste et hauteur.
-    sounding: Option<(usize, u8)>,
+    /// Notes écoutées à la souris : piste et hauteurs.
+    sounding: Option<(usize, Vec<u8>)>,
     /// Notes copiées : places et durées en noires, depuis la première.
     clipboard: Vec<Note>,
     /// Contrôleur affiché sous les notes.
     curve: Option<Controller>,
     /// Dernier point du tracé en cours, et vrai s'il remet au repos.
     stroke: Option<(Point, bool)>,
+    around: Around,
+    /// Accord posé à la place d'une note seule.
+    chord: Option<Chord>,
+    /// Les notes posées ou déplacées restent dans la gamme.
+    locked: bool,
+    human: Human,
+    random: Random,
+    /// Saisie pas à pas, si elle est en cours.
+    steps: Option<Steps>,
+    /// Hauteurs à garder visibles à la prochaine image, avec le curseur.
+    reveal: Option<(u8, u8)>,
 }
 
 impl PianoRoll {
@@ -148,6 +198,16 @@ impl PianoRoll {
             clipboard: Vec::new(),
             curve: None,
             stroke: None,
+            around: Around::Everything,
+            chord: None,
+            locked: true,
+            human: Human {
+                timing_ms: 8.0,
+                velocity: 0.08,
+            },
+            random: Random::new(0),
+            steps: None,
+            reveal: None,
             area: None,
             rows: None,
             pad: 0,
@@ -156,12 +216,20 @@ impl PianoRoll {
 
     pub fn open(&mut self, clip: u64) {
         if self.clip != Some(clip) {
-            self.clip = Some(clip);
-            self.selected.clear();
+            self.enter(clip);
             self.fit = true;
             self.pad = 0;
         }
         self.active = true;
+    }
+
+    /// Passe à un autre clip sans déplacer la vue.
+    fn enter(&mut self, clip: u64) {
+        self.clip = Some(clip);
+        self.selected.clear();
+        self.drag = None;
+        self.marquee = None;
+        self.stroke = None;
     }
 
     pub fn close(&mut self) {
@@ -171,6 +239,12 @@ impl PianoRoll {
         self.drag = None;
         self.marquee = None;
         self.stroke = None;
+        self.steps = None;
+    }
+
+    /// Vrai pendant la saisie pas à pas.
+    pub fn is_stepping(&self) -> bool {
+        self.is_open() && self.steps.is_some()
     }
 
     pub fn is_open(&self) -> bool {
@@ -224,6 +298,71 @@ impl PianoRoll {
             clip.quantize(&map, self.grid, |index| {
                 self.selected.is_empty() || self.selected.contains(&index)
             });
+        }
+    }
+
+    /// Rangs des notes choisies, ou de toutes si aucune ne l'est.
+    fn targets(&self, count: usize) -> Vec<usize> {
+        if self.selected.is_empty() {
+            (0..count).collect()
+        } else {
+            self.selected
+                .iter()
+                .copied()
+                .filter(|i| *i < count)
+                .collect()
+        }
+    }
+
+    /// Gamme à respecter.
+    fn kept_scale(&self, project: &Project) -> Option<Scale> {
+        project.scale.filter(|_| self.locked)
+    }
+
+    /// Un pas vers le haut ou le bas : un degré de la gamme à respecter, sinon un
+    /// demi-ton ; ou une octave.
+    fn shift(&self, project: &Project, up: bool, octave: bool) -> Shift {
+        let sign = if up { 1 } else { -1 };
+        match self.kept_scale(project) {
+            _ if octave => Shift::Semitones(12 * sign),
+            Some(scale) => Shift::Degrees(sign, scale),
+            None => Shift::Semitones(sign),
+        }
+    }
+
+    fn transpose(&self, project: &mut Project, shift: Shift) {
+        if let Some(notes) = self.notes_mut(project) {
+            let chosen = self.targets(notes.len());
+            harmony::transpose(notes, &chosen, shift);
+        }
+    }
+
+    fn invert(&self, project: &mut Project, up: bool) {
+        if let Some(notes) = self.notes_mut(project) {
+            let chosen = self.targets(notes.len());
+            harmony::invert(notes, &chosen, up);
+        }
+    }
+
+    fn fit_scale(&mut self, project: &mut Project, scale: Scale) {
+        if let Some(notes) = self.notes_mut(project) {
+            let chosen = self.targets(notes.len());
+            let count = notes.len();
+            harmony::fit_scale(notes, &chosen, scale);
+            if notes.len() != count {
+                // Les rangs ont changé.
+                self.selected.clear();
+            }
+        }
+    }
+
+    fn humanize(&mut self, project: &mut Project) {
+        if let Some(clip) = self.clip_mut(project) {
+            let heard = clip.offset..clip.offset + clip.length;
+            if let Some(notes) = &mut clip.notes {
+                let chosen = self.targets(notes.len());
+                harmony::humanize(notes, &chosen, self.human, heard, &mut self.random);
+            }
         }
     }
 
@@ -318,6 +457,248 @@ impl PianoRoll {
         }
     }
 
+    /// Commence la saisie à la tête de lecture, si elle est dans le clip, ou la finit.
+    fn toggle_steps(&mut self, project: &Project, playhead: f64, request: &mut Request) {
+        self.release_steps(|_| true, request);
+        if self.steps.take().is_some() {
+            return;
+        }
+        let map = project.tempo_map();
+        let found = self.clip.and_then(|id| project.find(id));
+        if let Some((track, clip)) = found {
+            let clip = &project.tracks[track].clips[clip];
+            let inside = (clip.start..clip.end()).contains(&playhead);
+            let from = if inside { playhead } else { clip.start };
+            let cursor = map.around(map.quarters(from) + 1.0e-6, self.grid).0;
+            self.steps = Some(Steps::new(cursor.max(map.quarters(clip.start))));
+            self.active = true;
+        }
+    }
+
+    /// Touche d'un clavier MIDI, pendant la saisie pas à pas.
+    pub fn play_step(
+        &mut self,
+        project: &mut Project,
+        (pitch, velocity): (u8, Option<f32>),
+    ) -> Request {
+        let mut request = Request::default();
+        let source = Source::Midi(pitch);
+        match velocity {
+            Some(velocity) => self.press_step(project, source, pitch, velocity, &mut request),
+            None => {
+                self.release_steps(|released| released == source, &mut request);
+                self.finish_step(project);
+            }
+        }
+        request
+    }
+
+    fn press_step(
+        &mut self,
+        project: &Project,
+        source: Source,
+        pitch: u8,
+        velocity: f32,
+        request: &mut Request,
+    ) {
+        let pitches = self.chord_on(project.scale, pitch.min(MAX_PITCH));
+        let (Some(track), Some(steps)) = (self.track(project), &mut self.steps) else {
+            return;
+        };
+        if let (Some(low), Some(high)) = (pitches.iter().min(), pitches.iter().max()) {
+            self.reveal = Some((*low, *high));
+        }
+        if !steps.is_held() {
+            steps.track = track;
+        }
+        for pitch in steps.press(source, pitches, velocity) {
+            request.commands.push(Command::PlayNote {
+                track,
+                pitch,
+                velocity,
+            });
+        }
+    }
+
+    fn release_steps(&mut self, released: impl Fn(Source) -> bool, request: &mut Request) {
+        if let Some(steps) = &mut self.steps {
+            let track = steps.track;
+            let silenced = steps.release(released).into_iter();
+            let stops = silenced.map(|pitch| Command::StopNote { track, pitch });
+            request.commands.extend(stops);
+        }
+    }
+
+    /// Pose l'accord dont toutes les touches sont relâchées, et avance.
+    fn finish_step(&mut self, project: &mut Project) {
+        let (Some(id), Some(steps)) = (self.clip, &mut self.steps) else {
+            return;
+        };
+        let Some((chord, count)) = steps.finish() else {
+            return;
+        };
+        let map = project.tempo_map();
+        let Some(clip) = project.clip_mut(id) else {
+            return;
+        };
+        let start = steps.cursor.max(map.quarters(clip.start));
+        let length = self.grid * f64::from(count);
+        steps.cursor = start + length;
+        steps.entries.push(Entry {
+            clip: id,
+            start,
+            end: steps.cursor,
+            pitches: chord.iter().map(|(pitch, _)| *pitch).collect(),
+        });
+        let notes = chord.into_iter().map(|(pitch, velocity)| Note {
+            start,
+            length,
+            pitch,
+            velocity,
+        });
+        let notes = notes.collect();
+        self.insert(project, &map, notes);
+    }
+
+    /// Efface le dernier pas posé, si le curseur est juste après, ou recule.
+    fn step_back(&mut self, project: &mut Project, erase: bool) {
+        let map = project.tempo_map();
+        let grid = self.grid;
+        let (Some(id), Some(steps)) = (self.clip, &mut self.steps) else {
+            return;
+        };
+        let Some(clip) = project.clip_mut(id) else {
+            return;
+        };
+        let cursor = steps.cursor;
+        let last = |entry: &mut Entry| entry.clip == id && (entry.end - cursor).abs() < 1.0e-6;
+        if erase && let Some(entry) = steps.entries.pop_if(last) {
+            let shift = clip.start - clip.offset;
+            let mut left = entry.pitches;
+            if let Some(notes) = &mut clip.notes {
+                // Une note déplacée depuis n'est plus celle du pas.
+                notes.retain(|note| {
+                    let same = (map.quarters(note.start + shift) - entry.start).abs() < 1.0e-6;
+                    let found = left.iter().position(|pitch| same && *pitch == note.pitch);
+                    found.map(|index| left.remove(index)).is_none()
+                });
+            }
+            self.selected.clear();
+            steps.cursor = entry.start;
+        } else {
+            let before = map.around(cursor - 1.0e-6, grid).0;
+            steps.cursor = before.max(map.quarters(clip.start));
+        }
+        self.reveal.get_or_insert((MAX_PITCH, 0));
+    }
+
+    /// Touches du clavier de l'ordinateur, à relever avant les raccourcis de
+    /// l'application. `allowed` : faux si un texte ou une question les attend.
+    pub fn keys(&mut self, ctx: &Context, project: &mut Project, allowed: bool) -> Request {
+        let mut request = Request::default();
+        if !self.is_open() {
+            return request;
+        }
+        if !allowed || !self.active || !ctx.input(|input| input.focused) {
+            // Le relâchement d'une touche pourrait ne jamais arriver.
+            let lost = |source| match source {
+                Source::Midi(_) => !allowed,
+                Source::Computer(_) => true,
+                Source::Mouse => false,
+            };
+            self.release_steps(lost, &mut request);
+            self.finish_step(project);
+            return request;
+        }
+        if !self.selected.is_empty() {
+            for (modifiers, octave) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
+                for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+                    if ctx.input_mut(|input| input.consume_key(modifiers, key)) {
+                        self.transpose(project, self.shift(project, up, octave));
+                    }
+                }
+            }
+        }
+        if self.steps.is_none() {
+            return request;
+        }
+        // Dans l'ordre où elles ont été tapées : prolonger suppose une touche tenue.
+        let mut typed = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                } = event
+                else {
+                    return true;
+                };
+                if *pressed && (modifiers.command || modifiers.ctrl || modifiers.alt) {
+                    return true;
+                }
+                // La place de la touche compte, pas la lettre écrite dessus.
+                let place = physical_key.unwrap_or(*key);
+                if piano_key(place).is_some() {
+                    if !repeat {
+                        typed.push((place, *pressed));
+                    }
+                    return false;
+                }
+                let moves_cursor = matches!(
+                    key,
+                    Key::ArrowLeft | Key::ArrowRight | Key::Backspace | Key::PageUp | Key::PageDown
+                );
+                if moves_cursor && *pressed {
+                    typed.push((*key, true));
+                }
+                !moves_cursor
+            });
+        });
+        for (key, pressed) in typed {
+            let source = Source::Computer(key);
+            if piano_key(key).is_none() {
+                self.move_cursor(project, key);
+            } else if !pressed {
+                self.release_steps(|released| released == source, &mut request);
+                self.finish_step(project);
+            } else if let (Some(steps), Some(above)) = (&self.steps, piano_key(key)) {
+                let pitch = steps.octave + above;
+                self.press_step(project, source, pitch, self.velocity, &mut request);
+            }
+        }
+        request
+    }
+
+    fn move_cursor(&mut self, project: &mut Project, key: Key) {
+        let Some(steps) = &mut self.steps else {
+            return;
+        };
+        match key {
+            Key::ArrowRight if steps.is_held() => steps.count += 1,
+            Key::ArrowRight => {
+                steps.cursor += self.grid;
+                self.reveal.get_or_insert((MAX_PITCH, 0));
+            }
+            // Tenir un accord : sa durée change, rien d'autre.
+            Key::ArrowLeft if steps.is_held() => steps.count = (steps.count - 1).max(1),
+            Key::Backspace if steps.is_held() => {}
+            Key::ArrowLeft => self.step_back(project, false),
+            Key::Backspace => self.step_back(project, true),
+            Key::PageUp => steps.move_octave(true),
+            Key::PageDown => steps.move_octave(false),
+            _ => {}
+        }
+    }
+
+    /// Notes que pose `pitch` : l'accord choisi, ou elle seule.
+    fn chord_on(&self, scale: Option<Scale>, pitch: u8) -> Vec<u8> {
+        self.chord
+            .map_or_else(|| vec![pitch], |chord| chord.pitches(pitch, scale))
+    }
+
     /// Dessine l'éditeur. `playhead` en secondes.
     pub fn show(
         &mut self,
@@ -333,6 +714,7 @@ impl PianoRoll {
         let Some((track, clip)) = found.filter(|found| is_midi(*found)) else {
             // Supprimé, ou annulé.
             self.silence(&mut request);
+            self.release_steps(|_| true, &mut request);
             self.close();
             return request;
         };
@@ -351,15 +733,17 @@ impl PianoRoll {
                 eframe::egui::ScrollArea::vertical()
                     .id_salt("instrument")
                     .show(ui, |ui| {
-                        heard = self.controls(ui, project, plugins, media, (track, clip));
+                        heard = self.controls(ui, project, plugins, media, playhead, &mut request);
                     });
             },
         );
         if let Some(pitch) = heard {
-            self.sound(track, pitch, &mut request);
+            self.sound(track, vec![pitch], &mut request);
         }
         ui.allocate_rect(area, Sense::hover());
-        if self.is_open() && roll.width() > KEYS_WIDTH + 40.0 {
+        // Un autre clip a pu être choisi dans la liste.
+        let found = self.clip.and_then(|id| project.find(id));
+        if let Some((track, clip)) = found.filter(|_| roll.width() > KEYS_WIDTH + 40.0) {
             self.roll(ui, roll, project, (track, clip), playhead, &mut request);
         }
         let (pressed, pointer, down) = ui.input(|input| {
@@ -374,6 +758,8 @@ impl PianoRoll {
         }
         if !down {
             self.silence(&mut request);
+            self.release_steps(|s| s == Source::Mouse, &mut request);
+            self.finish_step(project);
         }
         request
     }
@@ -385,17 +771,36 @@ impl PianoRoll {
         project: &mut Project,
         plugins: &mut Plugins,
         media: &Media,
-        (track, clip): (usize, usize),
+        playhead: f64,
+        request: &mut Request,
     ) -> Option<u8> {
+        let (track, clip) = self.clip.and_then(|id| project.find(id))?;
         ui.horizontal(|ui| {
-            ui.strong(&project.tracks[track].name);
+            self.clip_choice(ui, project, (track, clip));
             if ui
                 .small_button("×")
                 .on_hover_text("Fermer l'éditeur de notes")
                 .clicked()
             {
+                self.release_steps(|_| true, request);
                 self.close();
             }
+        });
+        // Fermé, ou passé à un autre clip : dessiné à la prochaine image.
+        if self.clip != Some(project.tracks[track].clips[clip].id) {
+            ui.ctx().request_repaint();
+            return None;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Autour");
+            ComboBox::from_id_salt("around")
+                .selected_text(self.around.name())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for around in Around::ALL {
+                        ui.selectable_value(&mut self.around, around, around.name());
+                    }
+                });
         });
         ui.horizontal(|ui| {
             ui.label("Grille");
@@ -419,7 +824,11 @@ impl PianoRoll {
                 self.quantize(project);
             }
         });
+        self.step_control(ui, project, playhead, request);
         self.velocity_control(ui, project, track, clip);
+        self.scale_control(ui, project);
+        self.chord_control(ui, project.scale);
+        self.edit_control(ui, project);
         self.curve_control(ui, &mut project.tracks[track].clips[clip]);
         ui.separator();
         let next_id = project.next_plugin_id();
@@ -435,8 +844,180 @@ impl PianoRoll {
             }
         }
         ui.separator();
+        if self.steps.is_some() {
+            ui.weak(STEP_HELP);
+            ui.add_space(6.0);
+        }
         ui.weak(HELP);
         heard
+    }
+
+    /// Liste de tous les clips de notes.
+    fn clip_choice(&mut self, ui: &mut Ui, project: &Project, (track, clip): (usize, usize)) {
+        let map = project.tempo_map();
+        let name = |track: usize, clip: &Clip| {
+            let bar = map.position(clip.start).bar;
+            format!("{} · mesure {bar}", project.tracks[track].name)
+        };
+        let shown = &project.tracks[track].clips[clip];
+        let mut chosen = shown.id;
+        ComboBox::from_id_salt("clip")
+            .selected_text(name(track, shown))
+            .width(170.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (index, content) in project.tracks.iter().enumerate() {
+                    let mut clips: Vec<_> = content.clips.iter().filter(|c| c.is_midi()).collect();
+                    clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    for clip in clips {
+                        ui.selectable_value(&mut chosen, clip.id, name(index, clip));
+                    }
+                }
+            });
+        if chosen != shown.id {
+            self.open(chosen);
+        }
+    }
+
+    fn step_control(
+        &mut self,
+        ui: &mut Ui,
+        project: &Project,
+        playhead: f64,
+        request: &mut Request,
+    ) {
+        ui.horizontal(|ui| {
+            let button = ui
+                .selectable_label(self.steps.is_some(), "Pas à pas")
+                .on_hover_text(STEP_HELP);
+            if button.clicked() {
+                self.toggle_steps(project, playhead, request);
+            }
+            if let Some(steps) = &self.steps {
+                let map = project.tempo_map();
+                let place = map.position(map.seconds(steps.cursor));
+                let octave = key_name(steps.octave);
+                ui.weak(format!("{}.{} · {octave}", place.bar, place.beat))
+                    .on_hover_text("Mesure et temps du curseur, et do de gauche des lettres");
+            }
+        });
+    }
+
+    fn scale_control(&mut self, ui: &mut Ui, project: &mut Project) {
+        ui.horizontal(|ui| {
+            ui.label("Gamme");
+            let mut root = project.scale.map(|scale| scale.root);
+            let mut mode = project.scale.map_or(Mode::Major, |scale| scale.mode);
+            ComboBox::from_id_salt("root")
+                .selected_text(root.map_or("Aucune", |root| NOTE_NAMES[usize::from(root)]))
+                .width(60.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut root, None, "Aucune");
+                    for (index, name) in (0..).zip(NOTE_NAMES) {
+                        ui.selectable_value(&mut root, Some(index), name);
+                    }
+                });
+            if root.is_some() {
+                ComboBox::from_id_salt("mode")
+                    .selected_text(mode.name())
+                    .width(90.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for choice in Mode::ALL {
+                            ui.selectable_value(&mut mode, choice, choice.name());
+                        }
+                    });
+            }
+            project.scale = root.map(|root| Scale { root, mode });
+        });
+        if project.scale.is_some() {
+            ui.checkbox(&mut self.locked, "Rester dans la gamme")
+                .on_hover_text("Pose et déplace les notes sur la gamme ; Alt pour en sortir");
+        }
+    }
+
+    fn chord_control(&mut self, ui: &mut Ui, scale: Option<Scale>) {
+        if scale.is_none() {
+            self.chord = self.chord.filter(|chord| !chord.follows_scale());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Accord");
+            ComboBox::from_id_salt("chord")
+                .selected_text(self.chord.map_or("Note seule", Chord::name))
+                .width(130.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.chord, None, "Note seule");
+                    for chord in Chord::ALL {
+                        if scale.is_some() || !chord.follows_scale() {
+                            ui.selectable_value(&mut self.chord, Some(chord), chord.name());
+                        }
+                    }
+                });
+        });
+    }
+
+    /// Transformations des notes choisies, ou de toutes.
+    fn edit_control(&mut self, ui: &mut Ui, project: &mut Project) {
+        ui.menu_button("Transformer", |ui| {
+            ui.weak("Les notes choisies, ou toutes");
+            let step = if self.kept_scale(project).is_some() {
+                "d'un degré"
+            } else {
+                "d'un demi-ton"
+            };
+            for (octave, by, keys) in [
+                (false, step, ["Haut", "Bas"]),
+                (true, "d'une octave", ["Maj+Haut", "Maj+Bas"]),
+            ] {
+                for (up, verb, keys) in [(true, "Monter", keys[0]), (false, "Descendre", keys[1])] {
+                    let button = Button::new(format!("{verb} {by}")).shortcut_text(keys);
+                    if ui.add(button).clicked() {
+                        self.transpose(project, self.shift(project, up, octave));
+                    }
+                }
+            }
+            ui.separator();
+            for (up, name) in [
+                (true, "Renverser les accords vers le haut"),
+                (false, "Renverser les accords vers le bas"),
+            ] {
+                if ui.button(name).clicked() {
+                    self.invert(project, up);
+                }
+            }
+            if let Some(scale) = project.scale
+                && ui.button("Ramener dans la gamme").clicked()
+            {
+                self.fit_scale(project, scale);
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .button("Humaniser")
+                .on_hover_text("Décale un peu les notes choisies, ou toutes, et varie leur force")
+                .clicked()
+            {
+                self.humanize(project);
+            }
+            ui.add(
+                DragValue::new(&mut self.human.timing_ms)
+                    .range(0.0..=MAX_TIMING_MS)
+                    .speed(0.2)
+                    .max_decimals(0)
+                    .prefix("±")
+                    .suffix(" ms"),
+            );
+            let mut percent = self.human.velocity * 100.0;
+            let control = DragValue::new(&mut percent)
+                .range(0.0..=MAX_VELOCITY_SPREAD * 100.0)
+                .speed(0.2)
+                .max_decimals(0)
+                .prefix("±")
+                .suffix(" %");
+            if ui.add(control).changed() {
+                self.human.velocity = percent / 100.0;
+            }
+        });
     }
 
     /// Où ranger des fichiers audio lâchés en `at` : la piste et, au-dessus du
@@ -559,7 +1140,7 @@ impl PianoRoll {
         ui: &mut Ui,
         area: Rect,
         project: &mut Project,
-        (track, clip): (usize, usize),
+        (track, mut clip): (usize, usize),
         playhead: f64,
         request: &mut Request,
     ) {
@@ -595,9 +1176,11 @@ impl PianoRoll {
             self.origin = (self.origin - f64::from(delta.x) / self.scale).max(0.0);
             self.scroll -= delta.y;
         }
+        self.follow_cursor(grid, &map);
         self.scroll = self.scroll.clamp(0.0, max_scroll(grid));
 
-        let content = &mut project.tracks[track].clips[clip];
+        let scale = self.kept_scale(project);
+        let chord_scale = project.scale;
         let input = ui.input(|input| Pointer {
             at: input.pointer.latest_pos(),
             primary: input.pointer.primary_pressed(),
@@ -607,10 +1190,24 @@ impl PianoRoll {
             free: input.modifiers.alt,
             extend: input.modifiers.command || input.modifiers.shift,
         });
+        if input.primary
+            && !input.extend
+            && response.contains_pointer()
+            && let Some(at) = input.at
+            && let Some(other) = self.neighbour(grid, &project.tracks[track], clip, at)
+        {
+            self.enter(project.tracks[track].clips[other].id);
+            clip = other;
+        }
+        let content = &mut project.tracks[track].clips[clip];
         if let Some(at) = input.at {
             if response.contains_pointer() {
                 if input.primary {
-                    self.press(grid, content, at, &input, &map);
+                    let tones = Tones {
+                        kept: scale.filter(|_| !input.free),
+                        scale: chord_scale,
+                    };
+                    self.press(grid, content, at, &input, &map, tones);
                 } else if input.erasing {
                     self.erase(grid, content, at);
                 }
@@ -623,16 +1220,16 @@ impl PianoRoll {
                     None => CursorIcon::Crosshair,
                 });
             }
-            self.apply_drag(grid, content, at, input.free, &map);
-            if let Some(pitch) = self.dragged_pitch(content) {
-                self.sound(track, pitch, request);
+            self.apply_drag(grid, content, at, &input, &map, scale);
+            if let Some(pitches) = self.dragged_pitches(content) {
+                self.sound(track, pitches, request);
             }
         }
         if !input.primary_down
             && let Some(drag) = self.drag.take()
         {
             let notes = content.notes.as_deref().unwrap_or_default();
-            if notes.get(drag.grabbed) == drag.original() {
+            if !drag.placed && notes.get(drag.grabbed) == drag.original() {
                 // Simple clic : ne garde que cette note d'un groupe.
                 self.selected = [drag.grabbed].into();
             }
@@ -642,12 +1239,16 @@ impl PianoRoll {
             content.cover(end, &map);
         }
 
-        self.paint_grid(ui, grid, ruler, content, &map);
+        let content = &project.tracks[track].clips[clip];
+        self.paint_grid(ui, grid, ruler, content, &map, project.scale);
         self.paint_pads(ui, grid, &project.tracks[track]);
+        self.paint_neighbours(ui, grid, ruler, project, (track, clip));
+        self.paint_steps(ui, grid, &map);
         let content = &mut project.tracks[track].clips[clip];
         self.paint_notes(ui, grid, content);
         self.marquee(ui, grid, content, &input);
-        self.keyboard(ui, keys, track, request);
+        self.keyboard(ui, keys, project, track, request);
+        let content = &mut project.tracks[track].clips[clip];
         if let Some(controller) = self.curve {
             self.curve_lane(ui, lane, content, controller, &input);
         }
@@ -655,13 +1256,50 @@ impl PianoRoll {
         if ruler_response.clicked()
             && let Some(pointer) = ruler_response.interact_pointer_pos()
         {
-            request.seek = Some(self.time(grid, pointer.x).max(0.0));
+            let time = self.time(grid, pointer.x).max(0.0);
+            request.seek = Some(time);
+            if let Some(steps) = self.steps.as_mut().filter(|steps| !steps.is_held()) {
+                steps.cursor = map.around(map.quarters(time) + 1.0e-6, self.grid).0;
+            }
         }
         ui.painter_at(right).vline(
             self.x(grid, playhead),
             right.y_range(),
             Stroke::new(1.5, PLAYHEAD),
         );
+    }
+
+    /// Autre clip de notes de la piste, là où celui qui est ouvert n'est pas.
+    fn neighbour(&self, grid: Rect, track: &Track, open: usize, at: Pos2) -> Option<usize> {
+        let time = self.time(grid, at.x);
+        let covers = |clip: &Clip| (clip.start..clip.end()).contains(&time);
+        let current = &track.clips[open];
+        if self.around == Around::Nothing
+            || covers(current)
+            || self.hit(grid, current, at).is_some()
+        {
+            return None;
+        }
+        let mut clips = track.clips.iter();
+        clips.position(|clip| clip.is_midi() && covers(clip))
+    }
+
+    /// Garde visibles le curseur et les notes qu'il vient de poser.
+    fn follow_cursor(&mut self, grid: Rect, map: &TempoMap) {
+        let Some(((low, high), steps)) = self.reveal.take().zip(self.steps.as_ref()) else {
+            return;
+        };
+        let cursor = map.seconds(steps.cursor);
+        let next = map.seconds(steps.cursor + self.grid);
+        let width = f64::from(grid.width()) / self.scale;
+        if cursor < self.origin || next > self.origin + width {
+            self.origin = (cursor - width * 0.2).max(0.0);
+        }
+        if low <= high {
+            let top = f32::from(MAX_PITCH - high) * ROW_HEIGHT;
+            let bottom = f32::from(MAX_PITCH - low + 1) * ROW_HEIGHT;
+            self.scroll = self.scroll.max(bottom - grid.height()).min(top);
+        }
     }
 
     /// Place prise par la courbe sous les notes.
@@ -831,7 +1469,15 @@ impl PianoRoll {
 
     /// Bouton gauche : attrape une note, ou en pose une. Avec Ctrl ou Maj, change
     /// la sélection.
-    fn press(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, input: &Pointer, map: &TempoMap) {
+    fn press(
+        &mut self,
+        grid: Rect,
+        clip: &mut Clip,
+        at: Pos2,
+        input: &Pointer,
+        map: &TempoMap,
+        tones: Tones,
+    ) {
         let time = self.time(grid, at.x);
         let pitch = self.pitch(grid, at.y);
         let hit = self.hit(grid, clip, at);
@@ -839,6 +1485,7 @@ impl PianoRoll {
         let Some(notes) = &mut clip.notes else {
             return;
         };
+        let mut placed = false;
         let (grabbed, kind) = match hit {
             Some((index, _)) if input.extend => {
                 if !self.selected.remove(&index) {
@@ -866,13 +1513,19 @@ impl PianoRoll {
                 }
                 let end = map.seconds(start + self.length);
                 let start = map.seconds(start);
-                notes.push(Note {
+                let pitch = pitch.min(MAX_PITCH);
+                let pitch = tones.kept.map_or(pitch, |scale| scale.nearest(pitch));
+                let first = notes.len();
+                let chord = self.chord_on(tones.scale, pitch).into_iter();
+                notes.extend(chord.map(|pitch| Note {
                     start: (start - shift).max(0.0),
                     length: end - start,
-                    pitch: pitch.min(MAX_PITCH),
+                    pitch,
                     velocity: self.velocity,
-                });
-                (notes.len() - 1, DragKind::Move)
+                }));
+                self.selected = (first..notes.len()).collect();
+                placed = true;
+                (first, DragKind::Move)
             }
         };
         // Attraper une note déjà choisie garde toute la sélection.
@@ -889,6 +1542,7 @@ impl PianoRoll {
             originals: originals.collect(),
             grabbed,
             from: (time, pitch),
+            placed,
         });
     }
 
@@ -903,7 +1557,16 @@ impl PianoRoll {
         }
     }
 
-    fn apply_drag(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, free: bool, map: &TempoMap) {
+    fn apply_drag(
+        &mut self,
+        grid: Rect,
+        clip: &mut Clip,
+        at: Pos2,
+        input: &Pointer,
+        map: &TempoMap,
+        scale: Option<Scale>,
+    ) {
+        let free = input.free;
         let Some(drag) = &self.drag else {
             return;
         };
@@ -941,6 +1604,21 @@ impl PianoRoll {
                     -lowest.unwrap_or(0),
                     i32::from(MAX_PITCH) - highest.unwrap_or(0),
                 );
+                let shift = match scale.filter(|_| !free && rows != 0) {
+                    None => Shift::Semitones(rows),
+                    Some(scale) => {
+                        // Borné juste au-dessus.
+                        let target = scale.nearest((i32::from(grabbed.pitch) + rows) as u8);
+                        let mut degrees = scale.degrees(grabbed.pitch, target);
+                        // Tout le groupe reste sur le clavier.
+                        let fits =
+                            |degrees| group().all(|note| scale.step(note.pitch, degrees).is_some());
+                        while degrees != 0 && !fits(degrees) {
+                            degrees -= degrees.signum();
+                        }
+                        Shift::Degrees(degrees, scale)
+                    }
+                };
                 for (index, original) in &drag.originals {
                     if let Some(note) = notes.get_mut(*index) {
                         *note = *original;
@@ -952,8 +1630,7 @@ impl PianoRoll {
                                 note.length = end - note.start;
                             }
                         }
-                        // Borné juste au-dessus.
-                        note.pitch = (i32::from(original.pitch) + rows) as u8;
+                        note.pitch = shift.apply(original.pitch).unwrap_or(original.pitch);
                     }
                 }
             }
@@ -976,29 +1653,42 @@ impl PianoRoll {
         }
     }
 
-    /// Hauteur à faire entendre pendant un déplacement.
-    fn dragged_pitch(&self, clip: &Clip) -> Option<u8> {
+    /// Hauteurs à faire entendre pendant un déplacement : la note attrapée et celles
+    /// de son accord.
+    fn dragged_pitches(&self, clip: &Clip) -> Option<Vec<u8>> {
         let drag = self.drag.as_ref()?;
-        let note = clip.notes.as_ref()?.get(drag.grabbed)?;
-        (drag.kind == DragKind::Move).then_some(note.pitch)
+        let notes = clip.notes.as_ref()?;
+        let grabbed = notes.get(drag.grabbed)?;
+        let moved = drag.originals.iter();
+        let moved = moved.filter_map(|(index, _)| notes.get(*index));
+        let together = moved.filter(|note| (note.start - grabbed.start).abs() < 1.0e-6);
+        let pitches: BTreeSet<u8> = together.map(|note| note.pitch).collect();
+        (drag.kind == DragKind::Move).then(|| pitches.into_iter().collect())
     }
 
-    fn sound(&mut self, track: usize, pitch: u8, request: &mut Request) {
-        if self.sounding == Some((track, pitch)) {
+    fn sound(&mut self, track: usize, pitches: Vec<u8>, request: &mut Request) {
+        let sounding = Some((track, pitches));
+        if self.sounding == sounding {
             return;
         }
         self.silence(request);
-        self.sounding = Some((track, pitch));
-        request.commands.push(Command::PlayNote {
-            track,
-            pitch,
-            velocity: self.velocity,
-        });
+        self.sounding = sounding;
+        let velocity = self.velocity;
+        if let Some((track, pitches)) = &self.sounding {
+            let notes = pitches.iter().map(|pitch| Command::PlayNote {
+                track: *track,
+                pitch: *pitch,
+                velocity,
+            });
+            request.commands.extend(notes);
+        }
     }
 
     fn silence(&mut self, request: &mut Request) {
-        if let Some((track, pitch)) = self.sounding.take() {
-            request.commands.push(Command::StopNote { track, pitch });
+        if let Some((track, pitches)) = self.sounding.take() {
+            let stops = pitches.into_iter();
+            let stops = stops.map(|pitch| Command::StopNote { track, pitch });
+            request.commands.extend(stops);
         }
     }
 
@@ -1039,16 +1729,31 @@ impl PianoRoll {
         lowest..=highest
     }
 
-    fn paint_grid(&self, ui: &Ui, grid: Rect, ruler: Rect, clip: &Clip, map: &TempoMap) {
+    fn paint_grid(
+        &self,
+        ui: &Ui,
+        grid: Rect,
+        ruler: Rect,
+        clip: &Clip,
+        map: &TempoMap,
+        scale: Option<Scale>,
+    ) {
         let painter = ui.painter_at(grid);
         let visuals = ui.visuals();
         painter.rect_filled(grid, CornerRadius::ZERO, visuals.extreme_bg_color);
         let line = visuals.widgets.noninteractive.bg_stroke.color;
         for pitch in self.visible_pitches(grid) {
             let top = self.row_top(grid, pitch);
-            if is_black(pitch) {
+            // Avec une gamme : foncé hors d'elle, coloré sur la tonique.
+            let color = match scale {
+                Some(scale) if scale.is_root(pitch) => Some(CURSOR.gamma_multiply(0.18)),
+                Some(scale) if !scale.contains(pitch) => Some(line.gamma_multiply(0.45)),
+                None if is_black(pitch) => Some(line.gamma_multiply(0.3)),
+                _ => None,
+            };
+            if let Some(color) = color {
                 let row = grid.with_min_y(top).with_max_y(top + ROW_HEIGHT);
-                painter.rect_filled(row, CornerRadius::ZERO, line.gamma_multiply(0.3));
+                painter.rect_filled(row, CornerRadius::ZERO, color);
             }
             if pitch.is_multiple_of(12) {
                 painter.hline(grid.x_range(), top + ROW_HEIGHT, (1.0, line));
@@ -1088,6 +1793,79 @@ impl PianoRoll {
         }
     }
 
+    /// Notes des autres clips, en transparence, et places des clips de la piste.
+    fn paint_neighbours(
+        &self,
+        ui: &Ui,
+        grid: Rect,
+        ruler: Rect,
+        project: &Project,
+        (track, clip): (usize, usize),
+    ) {
+        let painter = ui.painter_at(grid);
+        let (from, to) = (self.origin, self.time(grid, grid.right()));
+        for (index, shown) in project.tracks.iter().enumerate() {
+            let color = match self.around {
+                _ if index == track => NOTE_COLOR,
+                Around::Everything => CLIP_COLORS[index % CLIP_COLORS.len()],
+                _ => continue,
+            };
+            for (rank, other) in shown.clips.iter().enumerate() {
+                let current = (index, rank) == (track, clip);
+                if !other.is_midi() || other.end() < from || other.start > to {
+                    continue;
+                }
+                if index == track {
+                    let bar = Rect::from_x_y_ranges(
+                        self.x(grid, other.start) + 1.0..=self.x(grid, other.end()) - 1.0,
+                        ruler.bottom() - 3.0..=ruler.bottom(),
+                    );
+                    let strength = if current { 1.0 } else { 0.35 };
+                    ui.painter_at(ruler).rect_filled(
+                        bar,
+                        CornerRadius::ZERO,
+                        color.gamma_multiply(strength),
+                    );
+                }
+                if current || self.around == Around::Nothing {
+                    continue;
+                }
+                let heard = other.offset..other.offset + other.length;
+                let end = self.x(grid, other.end());
+                for note in other.notes.iter().flatten() {
+                    let rect = self.note_rect(grid, other, note);
+                    if heard.contains(&note.start) && rect.intersects(grid) {
+                        painter.rect_filled(
+                            rect.with_max_x(rect.right().min(end))
+                                .shrink2(vec2(0.0, 2.0)),
+                            CornerRadius::same(2),
+                            color.gamma_multiply(0.35),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Curseur de la saisie pas à pas, et accord tenu.
+    fn paint_steps(&self, ui: &Ui, grid: Rect, map: &TempoMap) {
+        let Some(steps) = &self.steps else {
+            return;
+        };
+        let painter = ui.painter_at(grid);
+        let end = steps.cursor + self.grid * f64::from(steps.count);
+        let x = |quarters: f64| self.x(grid, map.seconds(quarters));
+        let columns = x(steps.cursor)..=x(end);
+        let cell = Rect::from_x_y_ranges(columns.clone(), grid.y_range());
+        painter.rect_filled(cell, CornerRadius::ZERO, CURSOR.gamma_multiply(0.15));
+        painter.vline(cell.left(), grid.y_range(), Stroke::new(2.0, CURSOR));
+        for (pitch, _) in &steps.chord {
+            let top = self.row_top(grid, *pitch);
+            let note = Rect::from_x_y_ranges(columns.clone(), top..=top + ROW_HEIGHT);
+            painter.rect_filled(note, CornerRadius::same(2), CURSOR.gamma_multiply(0.7));
+        }
+    }
+
     fn paint_notes(&self, ui: &Ui, grid: Rect, clip: &Clip) {
         let painter = ui.painter_at(grid);
         let notes = clip.notes.as_deref().unwrap_or_default();
@@ -1114,12 +1892,23 @@ impl PianoRoll {
     }
 
     /// Clavier à gauche : appuyer fait entendre la note.
-    fn keyboard(&mut self, ui: &Ui, keys: Rect, track: usize, request: &mut Request) {
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        keys: Rect,
+        project: &Project,
+        track: usize,
+        request: &mut Request,
+    ) {
         let painter = ui.painter_at(keys);
         for pitch in self.visible_pitches(keys) {
             let top = self.row_top(keys, pitch);
             let key = keys.with_min_y(top).with_max_y(top + ROW_HEIGHT);
-            let pressed = self.sounding == Some((track, pitch));
+            let sounding = self.sounding.iter();
+            let mut sounding = sounding.flat_map(|(_, pitches)| pitches);
+            let chord = self.steps.iter().flat_map(|steps| &steps.chord);
+            let pressed = sounding.any(|sounding| *sounding == pitch)
+                || chord.into_iter().any(|(held, _)| *held == pitch);
             self.paint_key(&painter, key, pitch, pressed);
         }
         let response = ui.interact(keys, ui.scope_id().with("keys"), Sense::click_and_drag());
@@ -1128,7 +1917,19 @@ impl PianoRoll {
             && let Some(at) = response.interact_pointer_pos()
             && let Ok(pitch) = u8::try_from(self.pitch(keys, at.y))
         {
-            self.sound(track, pitch.min(MAX_PITCH), request);
+            let pitch = pitch.min(MAX_PITCH);
+            if self.steps.is_none() {
+                self.sound(track, vec![pitch], request);
+            }
+        }
+        // Un clic bref commence et finit dans la même image.
+        if self.steps.is_some()
+            && response.contains_pointer()
+            && ui.input(|input| input.pointer.primary_pressed())
+            && let Some(at) = ui.input(|input| input.pointer.latest_pos())
+            && let Ok(pitch) = u8::try_from(self.pitch(keys, at.y))
+        {
+            self.press_step(project, Source::Mouse, pitch, self.velocity, request);
         }
     }
 
@@ -1151,6 +1952,14 @@ impl PianoRoll {
             );
         }
     }
+}
+
+/// Hauteurs permises à une note posée.
+struct Tones {
+    /// Gamme à respecter.
+    kept: Option<Scale>,
+    /// Gamme du projet, pour ses accords.
+    scale: Option<Scale>,
 }
 
 struct Pointer {
@@ -1294,6 +2103,8 @@ mod tests {
             let mut commands = Vec::new();
             self.ctx
                 .run_ui(input, |ui| {
+                    let request = self.roll.keys(ui.ctx(), &mut self.project, true);
+                    commands.extend(request.commands);
                     let request = self.roll.show(
                         ui,
                         &mut self.project,
@@ -1355,6 +2166,222 @@ mod tests {
                 .map(|note| (round(note.start), round(note.length), note.pitch))
                 .collect()
         }
+    }
+
+    impl Harness {
+        fn key(&mut self, key: Key, pressed: bool, modifiers: Modifiers) {
+            let event = Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            self.frame(vec![event], modifiers);
+        }
+
+        fn tap(&mut self, key: Key) {
+            self.key(key, true, Modifiers::NONE);
+            self.key(key, false, Modifiers::NONE);
+        }
+
+        /// Commence la saisie au début du clip.
+        fn step(&mut self) {
+            let mut request = Request::default();
+            self.roll.toggle_steps(&self.project, 0.0, &mut request);
+            self.roll.grid = 0.5;
+        }
+
+        /// Joue sur un clavier MIDI.
+        fn midi(&mut self, pitch: u8, velocity: Option<f32>) {
+            let request = self.roll.play_step(&mut self.project, (pitch, velocity));
+            self.commands.extend(request.commands);
+        }
+
+        /// Touches encore entendues.
+        fn sounding(&self) -> Vec<u8> {
+            let mut sounding = Vec::new();
+            for command in &self.commands {
+                match command {
+                    Command::PlayNote { pitch, .. } => sounding.push(*pitch),
+                    Command::StopNote { pitch, .. } => sounding.retain(|known| known != pitch),
+                    _ => {}
+                }
+            }
+            sounding
+        }
+    }
+
+    #[test]
+    fn chords_are_entered_step_by_step_from_the_letters() {
+        let mut harness = Harness::new();
+        harness.step();
+        // Do et mi ensemble : posés au relâchement de la dernière touche.
+        harness.key(Key::A, true, Modifiers::NONE);
+        harness.key(Key::D, true, Modifiers::NONE);
+        assert_eq!(harness.sounding(), [60, 64]);
+        harness.key(Key::A, false, Modifiers::NONE);
+        assert_eq!((harness.notes().len(), harness.sounding()), (0, vec![64]));
+        harness.key(Key::D, false, Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.0, 0.25, 60), (0.0, 0.25, 64)]);
+        assert!(harness.sounding().is_empty());
+
+        // Un silence, puis un sol tenu trois pas.
+        harness.tap(Key::ArrowRight);
+        harness.key(Key::G, true, Modifiers::NONE);
+        harness.tap(Key::ArrowRight);
+        harness.tap(Key::ArrowRight);
+        harness.key(Key::G, false, Modifiers::NONE);
+        assert_eq!(harness.notes()[2..], [(0.5, 0.75, 67)]);
+
+        // Effacer le dernier pas revient à son début ; reculer n'efface rien.
+        harness.tap(Key::Backspace);
+        assert_eq!(harness.notes().len(), 2);
+        harness.tap(Key::ArrowLeft);
+        harness.tap(Key::PageUp);
+        harness.tap(Key::S);
+        assert_eq!(harness.notes()[2..], [(0.25, 0.25, 74)]);
+        harness.tap(Key::Backspace);
+        harness.tap(Key::Backspace);
+        assert_eq!(harness.notes(), [], "deux pas effacés");
+        harness.tap(Key::Backspace);
+        harness.tap(Key::S);
+        assert_eq!(harness.notes(), [(0.0, 0.25, 74)], "bord du clip");
+    }
+
+    #[test]
+    fn a_short_click_on_the_keyboard_enters_a_step() {
+        let mut harness = Harness::new();
+        harness.step();
+        let y = harness.roll.row_top(GRID, 62) + ROW_HEIGHT / 2.0;
+        let pos = pos2(GRID.left() - 5.0, y);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        harness.frame(vec![Event::PointerMoved(pos)], Modifiers::NONE);
+        harness.frame(vec![button(true), button(false)], Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.0, 0.25, 62)]);
+        // Et un clic long n'en fait qu'un.
+        harness.stroke(PointerButton::Primary, pos, pos, Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.0, 0.25, 62), (0.25, 0.25, 62)]);
+        assert!(harness.sounding().is_empty());
+    }
+
+    #[test]
+    fn step_entry_leaves_shortcuts_and_lost_keys_alone() {
+        let mut harness = Harness::new();
+        harness.step();
+        harness.key(Key::A, true, Modifiers::COMMAND);
+        harness.key(Key::A, false, Modifiers::COMMAND);
+        assert_eq!(harness.notes(), []);
+        // Un texte prend la main : la touche n'est plus tenue.
+        harness.key(Key::A, true, Modifiers::NONE);
+        let ctx = harness.ctx.clone();
+        let request = harness.roll.keys(&ctx, &mut harness.project, false);
+        harness.commands.extend(request.commands);
+        assert_eq!((harness.sounding(), harness.notes().len()), (vec![], 1));
+        // Hors de la saisie, les lettres ne jouent plus.
+        let mut request = Request::default();
+        harness
+            .roll
+            .toggle_steps(&harness.project, 0.0, &mut request);
+        harness.tap(Key::S);
+        assert_eq!(harness.notes().len(), 1);
+    }
+
+    #[test]
+    fn a_midi_keyboard_enters_its_velocity_and_whole_chords() {
+        let mut harness = Harness::new();
+        harness.step();
+        harness.project.scale = Some(C_MAJOR);
+        harness.roll.chord = Some(Chord::Triad);
+        harness.midi(62, Some(0.4));
+        // Le moteur joue déjà la touche enfoncée ; pas le reste de l'accord.
+        assert_eq!(harness.sounding(), [65, 69]);
+        harness.midi(62, None);
+        assert!(harness.sounding().is_empty());
+        let notes = harness.project.tracks[0].clips[0].notes.clone().unwrap();
+        let played: Vec<_> = notes.iter().map(|n| (n.pitch, n.velocity)).collect();
+        assert_eq!(played, [(62, 0.4), (65, 0.4), (69, 0.4)]);
+        // Vingt pas plus loin, le clip s'est allongé et la vue a suivi.
+        harness.roll.chord = None;
+        for _ in 0..20 {
+            harness.midi(20, Some(0.5));
+            harness.midi(20, None);
+        }
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let clip = &harness.project.tracks[0].clips[0];
+        assert_eq!(clip.end(), 8.0);
+        let cursor = harness.roll.x(GRID, 1.0 + 21.0 * 0.25);
+        assert!(GRID.x_range().contains(cursor), "{cursor}");
+        let top = harness.roll.row_top(GRID, 20);
+        assert!(top >= GRID.top() && top + ROW_HEIGHT <= GRID.bottom());
+    }
+
+    const C_MAJOR: Scale = Scale {
+        root: 0,
+        mode: Mode::Major,
+    };
+
+    #[test]
+    fn notes_stay_in_the_scale_unless_alt_frees_them() {
+        let mut harness = Harness::new();
+        harness.project.scale = Some(C_MAJOR);
+        harness.click((1.6, 61), Modifiers::NONE);
+        assert_eq!(harness.notes(), [(0.5, 0.25, 60)]);
+        // Un accord entier : ré fa la, puis d'un degré plus haut.
+        harness.roll.chord = Some(Chord::Triad);
+        harness.click((2.1, 62), Modifiers::NONE);
+        assert_eq!(harness.roll.selected.len(), 3);
+        harness.drag((2.1, 65), (2.1, 67), Modifiers::NONE);
+        let pitches = |harness: &Harness| -> Vec<u8> {
+            harness.notes().iter().map(|(_, _, pitch)| *pitch).collect()
+        };
+        assert_eq!(pitches(&harness), [60, 64, 67, 71]);
+        harness.key(Key::ArrowDown, true, Modifiers::NONE);
+        assert_eq!(pitches(&harness), [60, 62, 65, 69]);
+        harness.key(Key::ArrowUp, true, Modifiers::SHIFT);
+        assert_eq!(pitches(&harness), [60, 74, 77, 81]);
+
+        harness.roll.chord = None;
+        harness.click((1.1, 61), Modifiers::ALT);
+        assert_eq!(pitches(&harness).last(), Some(&61));
+        harness.roll.locked = false;
+        harness.key(Key::ArrowUp, true, Modifiers::NONE);
+        harness.key(Key::ArrowUp, true, Modifiers::NONE);
+        assert_eq!(pitches(&harness).last(), Some(&63));
+        harness.roll.selected.clear();
+        harness.roll.fit_scale(&mut harness.project, C_MAJOR);
+        assert_eq!(pitches(&harness), [60, 74, 77, 81, 62]);
+    }
+
+    #[test]
+    fn clicking_the_next_clip_of_the_track_opens_it_in_place() {
+        let mut harness = Harness::new();
+        harness.click((1.6, 60), Modifiers::NONE);
+        let second = harness.project.add_midi_clip(0, 4.0, 2.0).unwrap();
+        let first = harness.roll.clip.unwrap();
+        harness.roll.around = Around::Nothing;
+        harness.frame(Vec::new(), Modifiers::NONE);
+        harness.roll.around = Around::Track;
+        let origin = harness.roll.origin;
+        harness.click((4.6, 62), Modifiers::NONE);
+        assert_eq!(harness.roll.clip, Some(second));
+        assert_eq!(harness.roll.origin, origin, "la vue ne bouge pas");
+        let clips = &harness.project.tracks[0].clips;
+        let count = |clip: &Clip| clip.notes.as_ref().unwrap().len();
+        assert_eq!((count(&clips[0]), count(&clips[1])), (1, 1));
+        assert_eq!(
+            (clips[0].length, clips[1].notes.as_ref().unwrap()[0].start),
+            (2.0, 0.5)
+        );
+        // Retour au premier, dont la note se laisse attraper aussitôt.
+        harness.drag((1.6, 60), (1.6, 65), Modifiers::NONE);
+        assert_eq!(harness.roll.clip, Some(first));
+        assert_eq!(harness.notes(), [(0.5, 0.25, 65)]);
     }
 
     #[test]

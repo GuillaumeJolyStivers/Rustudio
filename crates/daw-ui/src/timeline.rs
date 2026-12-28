@@ -61,7 +61,8 @@ const CURVE: Color32 = Color32::from_rgb(150, 85, 200);
 const LOOP: Color32 = Color32::from_rgb(90, 160, 90);
 const RECORDING: Color32 = Color32::from_rgb(220, 60, 60);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
-const CLIP_COLORS: [Color32; 6] = [
+/// Une par piste, à tour de rôle.
+pub const CLIP_COLORS: [Color32; 6] = [
     Color32::from_rgb(70, 130, 180),
     Color32::from_rgb(95, 150, 95),
     Color32::from_rgb(170, 115, 70),

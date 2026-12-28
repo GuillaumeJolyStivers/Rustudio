@@ -29,6 +29,9 @@ mixage, effets, plugins CLAP et enregistrement.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
   enregistrés, puis dessinés sous les notes. Quantification.
+- **Écriture** : gammes, accords, transposition, renversements et humanisation dans l'éditeur
+  de notes, avec les autres clips en transparence. « Pas à pas » entre les notes une à une,
+  au clavier MIDI ou avec les lettres du clavier.
 - **Tempo** : toutes les mesures, changements de tempo et de mesure en cours de route, avec
   un clic droit sur la règle.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
@@ -102,6 +105,8 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Maj+M | Poser un repère à la tête de lecture |
 | Ctrl+← / Ctrl+→ | Repère précédent / suivant |
 | Q | Quantifier les notes sur la grille |
+| ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj |
+| → / ← / Retour arrière | Pas à pas : silence ou note plus longue / reculer / effacer le dernier pas |
 | S | Scinder à la tête de lecture |
 | Ctrl+D | Dupliquer |
 | Ctrl en tirant la fin d'un clip audio | L'étirer au lieu de le rogner |

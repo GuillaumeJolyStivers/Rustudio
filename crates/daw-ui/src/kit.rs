@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::harmony::NOTE_NAMES;
 use crate::media::{Media, file_name};
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, fader_gain};
 
@@ -274,10 +275,7 @@ fn clamp(value: f32, range: RangeInclusive<f32>) -> f32 {
 
 /// Nom français d'une touche : 60 est le do 3.
 pub fn key_name(key: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "Do", "Do#", "Ré", "Ré#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si",
-    ];
-    let name = NAMES[usize::from(key % 12)];
+    let name = NOTE_NAMES[usize::from(key % 12)];
     format!("{name}{}", i32::from(key) / 12 - 2)
 }
 

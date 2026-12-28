@@ -32,6 +32,7 @@
 | 26. Prises | Chaque passage d'une boucle devient une prise calée, au micro comme au clavier ; montage en glissant sur les prises, joints fondus sur 10 ms ; région à enregistrer (« Punch ») ; plusieurs pistes à la fois, chacune avec son entrée. Reste à valider : une interface à plus de deux entrées, et un vrai clavier en boucle |
 | 27. Étirement et hauteur | Durée de 25 à 400 % sans changer la hauteur, hauteur de ±12 demi-tons sans changer la durée, par le menu du clip ou avec Ctrl en tirant sa fin ; clips audio qui suivent le tempo, d'après celui du fichier. Une boucle amenée de 90 à 120 BPM garde ses coups à moins d'une milliseconde de la grille |
 | 28. Mixage avancé | Effets, plugins et courbes sur le mixage général ; compresseur d'une piste, d'un bus ou du mixage piloté par une autre piste, même muette ; saturation et porte de bruit ; niveau de la sortie en LUFS pendant la lecture. Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
+| 29. Écriture MIDI | Les autres clips en transparence dans l'éditeur, et le clip suivant de la piste ouvert d'un clic ; gamme du projet, accords posés d'un geste, transposition par degré, demi-ton ou octave, renversements, humanisation ; saisie pas à pas depuis un clavier MIDI, l'écran ou les lettres. Un accompagnement s'écrit sans quitter l'éditeur |
 
 ## À valider avec du vrai matériel
 
@@ -57,7 +58,6 @@ donné la version 0.2.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.3 : façonner le son** | | |
-| 29. Écriture MIDI | Plusieurs clips dans l'éditeur, gammes et accords, humanisation, transposition, notes entrées pas à pas au clavier | Un accompagnement complet s'écrit sans quitter l'éditeur de notes |
 | **Version 0.4 : partout** | | |
 | 30. Plugins partout | Fenêtres des plugins sous Linux et macOS, préréglages CLAP, plugins à plusieurs sorties, recherche par nom et favoris | Le même plugin s'ouvre avec sa fenêtre sur les trois systèmes |
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, avis de nouvelle version, paquets signés si les certificats sont achetés | Une mise à jour s'installe par-dessus l'ancienne sans perdre de réglage |
@@ -177,3 +177,11 @@ Points délicats connus :
   qui le suit. Un export limité à des clips choisis n'entend que ceux-là, pilotes compris.
 - Le moteur ne publie que l'énergie de chaque dixième de seconde (`Weighting`). L'historique et
   le calcul des LUFS (`LoudnessHistory`) restent côté interface.
+- L'éditeur de notes ne modifie qu'un clip à la fois ; les autres sont seulement dessinés. Les
+  calculs sur les notes (`harmony.rs`) ne connaissent ni l'écran ni le projet.
+- La gamme est enregistrée avec le projet, mais ne change rien au son : seul l'éditeur la lit.
+- Le pas à pas (`steps.rs`) a son propre curseur : la tête de lecture ne dépasse pas la fin du
+  projet. Un accord se pose au relâchement de sa dernière touche : une seule annulation, et
+  le moteur n'est pas réglé pendant qu'il sonne.
+- Les lettres du pas à pas comptent par leur place, pas par leur nom : la même disposition
+  sert en AZERTY et en QWERTY. `PianoRoll::keys` passe donc avant les raccourcis.

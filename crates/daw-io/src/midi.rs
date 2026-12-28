@@ -29,6 +29,8 @@ const EARLY_SECONDS: f64 = 0.15;
 struct Router {
     live: LiveInput,
     take: Option<Sender<(Instant, KeyEvent)>>,
+    /// Saisie pas à pas, qui n'attend que les notes.
+    steps: Option<Sender<PlayedKey>>,
     /// Dernière position des molettes.
     controls: ControlValues,
 }
@@ -38,10 +40,14 @@ impl Router {
         Self {
             live,
             take: None,
+            steps: None,
             controls: controls_at_rest(),
         }
     }
 }
+
+/// Touche enfoncée, avec sa vélocité de 0 à 1, ou relâchée.
+pub type PlayedKey = (u8, Option<f32>);
 
 type SharedRouter = Arc<Mutex<Router>>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -92,6 +98,11 @@ fn route(router: &SharedRouter, at: Instant, event: KeyEvent) {
         // La prise vient de se terminer : ses notes sont déjà comptées.
         let _ = take.send((at, event));
     }
+    if let KeyEvent::Note { pitch, velocity } = event
+        && let Some(steps) = &router.steps
+    {
+        let _ = steps.send((pitch, velocity));
+    }
 }
 
 impl Drop for Keyboard {
@@ -116,6 +127,7 @@ pub struct MidiInputs {
     wake: Waker,
     ports: Vec<Port>,
     searched: Option<Instant>,
+    steps: Option<Receiver<PlayedKey>>,
 }
 
 impl MidiInputs {
@@ -127,6 +139,7 @@ impl MidiInputs {
             wake: Arc::new(wake),
             ports: Vec::new(),
             searched: None,
+            steps: None,
         }
     }
 
@@ -186,6 +199,20 @@ impl MidiInputs {
         self.ports
             .iter()
             .map(|port| (port.name.as_str(), port.connection.is_some()))
+    }
+
+    /// Relève ou non les notes jouées, pour la saisie pas à pas.
+    pub fn listen(&mut self, on: bool) {
+        if on != self.steps.is_some() {
+            let (sender, receiver) = on.then(channel).unzip();
+            lock(&self.router).steps = sender;
+            self.steps = receiver;
+        }
+    }
+
+    /// Notes jouées depuis le dernier appel.
+    pub fn played(&self) -> impl Iterator<Item = PlayedKey> {
+        self.steps.iter().flat_map(Receiver::try_iter)
     }
 
     /// Commence à noter ce qui est joué. `output` date la lecture. `looped` :
@@ -593,6 +620,32 @@ mod tests {
         for (note, time) in notes.iter().zip(times) {
             assert!((note.start - time).abs() < 0.001, "{note:?} {time}");
         }
+    }
+
+    #[test]
+    fn played_keys_are_heard_only_while_listened_to() {
+        let mut studio = Studio::new();
+        let mut inputs = MidiInputs {
+            router: Arc::clone(&studio.router),
+            wake: Arc::new(|| {}),
+            ports: Vec::new(),
+            searched: None,
+            steps: None,
+        };
+        let now = studio.origin;
+        studio.keyboard.receive(&[0x90, 60, 127], now);
+        assert_eq!(inputs.played().count(), 0);
+        inputs.listen(true);
+        studio.keyboard.receive(&[0x90, 62, 127], now);
+        studio.keyboard.receive(&[0xe0, 0, 80], now);
+        studio.keyboard.receive(&[0x80, 62, 0], now);
+        // Rappelé à chaque image : rien ne se perd.
+        inputs.listen(true);
+        let played: Vec<_> = inputs.played().collect();
+        assert_eq!(played, [(62, Some(1.0)), (62, None)]);
+        inputs.listen(false);
+        studio.keyboard.receive(&[0x90, 64, 127], now);
+        assert_eq!(inputs.played().count(), 0);
     }
 
     #[test]
