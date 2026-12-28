@@ -39,6 +39,44 @@
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application sur un Mac (étape 23).
 
+Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
+0.1.x.
+
+## À venir
+
+L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
+autres systèmes. Chaque groupe donne une version publiée.
+
+| Étape | Contenu | Terminé quand |
+|---|---|---|
+| **Version 0.2 : finir un morceau** | | |
+| 24. Confort quotidien | Projets récents, repères nommés sur la règle, gain par clip, normaliser et inverser un clip, rassembler tous les fichiers d'un projet dans son dossier | Un projet rassemblé puis déplacé sur un autre PC s'ouvre complet |
+| 25. Export complet | Tout, la boucle ou la sélection ; une piste ou un bus par fichier ; WAV 16, 24 et 32 bits, FLAC ; niveau visé en LUFS ; export en `.mid` | Les fichiers séparés, additionnés, redonnent un mixage sans effet de bus ni limiteur |
+| 26. Prises | Enregistrer en boucle en gardant chaque passage, choisir le meilleur par morceaux, n'enregistrer qu'entre deux points, plusieurs pistes à la fois | Quatre passages en boucle donnent quatre prises calées, et un montage sans clic |
+| **Version 0.3 : façonner le son** | | |
+| 27. Étirement et hauteur | Changer la durée d'un clip audio sans sa hauteur, et l'inverse ; clips audio qui suivent le tempo | Une boucle de batterie passe de 90 à 120 BPM en restant calée, sans claquement |
+| 28. Mixage avancé | Effets et plugins sur le mixage général, compresseur piloté par une autre piste, saturation, porte de bruit, mesure LUFS | Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
+| 29. Écriture MIDI | Plusieurs clips dans l'éditeur, gammes et accords, humanisation, transposition, notes entrées pas à pas au clavier | Un accompagnement complet s'écrit sans quitter l'éditeur de notes |
+| **Version 0.4 : partout** | | |
+| 30. Plugins partout | Fenêtres des plugins sous Linux et macOS, préréglages CLAP, plugins à plusieurs sorties, recherche par nom et favoris | Le même plugin s'ouvre avec sa fenêtre sur les trois systèmes |
+| 31. Distribution suivante | Double-clic sur un projet sous macOS, avis de nouvelle version, paquets signés si les certificats sont achetés | Une mise à jour s'installe par-dessus l'ancienne sans perdre de réglage |
+
+Points délicats connus :
+
+- **24** : rassembler copie aussi les sons des kits et les rendus gelés, sans jamais toucher
+  aux originaux ; deux fichiers de même nom doivent rester distincts.
+- **25** : les départs vers un bus commun sont à répartir. Chaque piste exportée emporte sa
+  part de réverbération ou non : c'est un choix à montrer à l'utilisateur.
+- **26** : `AudioInput` écrit aujourd'hui un seul fichier, pour une seule piste armée. Une
+  prise écartée reste sur le disque tant que l'annulation peut la rappeler.
+- **27** : l'étirement est trop lourd pour le callback. Le clip est rendu dans un fichier
+  par un thread de travail, comme une piste gelée, et l'ancien joue en attendant.
+- **28** : toutes les pistes sont calculées avant les bus et ont le même retard. Une piste
+  qui en pilote une autre impose un ordre entre elles, et interdit les cercles.
+- **30** : il faut intégrer la fenêtre X11 ou Cocoa du plugin, et tester sur un vrai Mac.
+
+Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
+
 ## Règles à conserver
 
 - Le callback audio n'alloue pas, ne libère pas et ne verrouille pas. En debug,
