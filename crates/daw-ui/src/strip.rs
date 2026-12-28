@@ -2,12 +2,14 @@
 
 use daw_core::Strip;
 use daw_core::effects::EffectSettings;
+use daw_io::InputChannels;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
     Button, Color32, Key, Label, PointerButton, Popup, Response, RichText, Sense, Slider, TextEdit,
     Ui,
 };
 
+use crate::audio_panel::{channel_options, channels_label};
 use crate::automation::{self, Curves, Target};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
@@ -30,6 +32,10 @@ pub struct Panel<'a> {
     pub editing: &'a mut Option<Strip>,
     /// En secondes : un réglage suit sa courbe à l'écran aussi.
     pub playhead: f64,
+    /// Canaux de l'entrée ouverte ; 0 si elle ne l'a pas encore été.
+    pub inputs: u16,
+    /// Les prises de la piste sont dépliées ; `None` si elle n'en a pas.
+    pub takes: Option<bool>,
 }
 
 /// Ce que l'utilisateur demande pour une piste entière.
@@ -42,6 +48,8 @@ pub enum TrackAction {
     MoveDown,
     Freeze,
     Thaw,
+    /// Déplie ou replie ses prises.
+    Takes,
 }
 
 /// Dessine la tranche d'une piste.
@@ -71,16 +79,20 @@ pub fn show(
                 }
                 let frozen = track.frozen.is_some();
                 Popup::context_menu(&response).show(|ui| {
-                    action = track_menu(ui, frozen, index > 0, index < last).or(action);
+                    let chosen = track_menu(ui, frozen, panel.takes, index > 0, index < last);
+                    action = chosen.or(action);
                 });
             }
         });
         let hint = if track.is_midi() {
             "Armer : le clavier MIDI joue cette piste et s'y enregistre"
         } else {
-            "Armer pour l'enregistrement du micro"
+            "Armer pour l'enregistrement. Clic droit : choisir l'entrée de cette piste"
         };
-        toggle(ui, armed, "R", hint, ARM_COLOR);
+        let record = toggle(ui, armed, "R", hint, ARM_COLOR);
+        if !track.is_midi() {
+            Popup::context_menu(&record).show(|ui| input_menu(ui, &mut track.input, panel.inputs));
+        }
         mute_button(ui, &mut track.muted);
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         if ui
@@ -111,7 +123,25 @@ pub fn show(
     action
 }
 
-fn track_menu(ui: &mut Ui, frozen: bool, up: bool, down: bool) -> Option<TrackAction> {
+/// Entrée enregistrée par une piste audio.
+fn input_menu(ui: &mut Ui, input: &mut Option<InputChannels>, available: u16) {
+    ui.weak("Entrée de cette piste");
+    ui.selectable_value(input, None, "Celle des réglages audio");
+    if available == 0 {
+        ui.weak("Armez la piste pour voir les autres");
+    }
+    for option in channel_options(available).map(Some) {
+        ui.selectable_value(input, option, channels_label(option));
+    }
+}
+
+fn track_menu(
+    ui: &mut Ui,
+    frozen: bool,
+    takes: Option<bool>,
+    up: bool,
+    down: bool,
+) -> Option<TrackAction> {
     let freeze = if frozen {
         (
             TrackAction::Thaw,
@@ -126,6 +156,16 @@ fn track_menu(ui: &mut Ui, frozen: bool, up: bool, down: bool) -> Option<TrackAc
     };
     let mut chosen = None;
     for (action, name, enabled, hint) in [
+        (
+            TrackAction::Takes,
+            if takes == Some(true) {
+                "Masquer les prises"
+            } else {
+                "Montrer les prises"
+            },
+            takes.is_some(),
+            "Sous la piste, une ligne par prise : glisser sur l'une d'elles la fait jouer à cet endroit",
+        ),
         freeze,
         (
             TrackAction::MoveUp,
@@ -281,15 +321,17 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
         .double_clicked()
 }
 
-fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) {
+fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) -> Response {
     let mut button = Button::selectable(*value, label);
     if *value {
         button = Button::selectable(true, RichText::new(label).color(Color32::BLACK).strong())
             .fill(active);
     }
-    if ui.add(button).on_hover_text(hint).clicked() {
+    let response = ui.add(button).on_hover_text(hint);
+    if response.clicked() {
         *value = !*value;
     }
+    response
 }
 
 pub fn format_pan(pan: f64) -> String {

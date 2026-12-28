@@ -30,7 +30,6 @@ struct Plan {
     /// Une place par piste, jusqu'à la dernière qui a servi.
     playlists: Vec<Option<Arc<Playlist>>>,
     loop_range: Option<Range<u64>>,
-    recording: bool,
     seek: Option<(u64, Instant)>,
     stopped: bool,
 }
@@ -75,7 +74,6 @@ impl Streamer {
                     needs_worker = playlist.as_ref().is_some_and(|p| p.reads_disk());
                 }
                 Command::SetLoop(range) => plan.loop_range.clone_from(range),
-                Command::SetRecording(recording) => plan.recording = *recording,
                 Command::Seek(frame) => plan.seek = Some((*frame, Instant::now())),
                 Command::Play => {}
                 _ => return,
@@ -126,8 +124,7 @@ fn run(state: &State, shared: &Shared, sample_rate: u32) {
             {
                 starts.push(frame);
             }
-            let loop_range = plan.loop_range.clone().filter(|_| !plan.recording);
-            (plan.playlists.clone(), loop_range)
+            (plan.playlists.clone(), plan.loop_range.clone())
         };
 
         // Pages voulues, la plus urgente d'abord.

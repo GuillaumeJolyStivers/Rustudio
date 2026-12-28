@@ -1,11 +1,13 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
 use daw_io::{
-    AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, Performance,
-    RecordedTake, StreamError, Take, bounce_wav, load_midi, measure_latency, save_midi,
+    AudioChoice, AudioInput, AudioOutput, DeviceRef, InputChannels, MidiInputs, NoteTake,
+    Performance, RecordedTake, StreamError, Take, bounce_wav, load_midi, measure_latency,
+    save_midi,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -23,11 +25,12 @@ use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Project, Track, fader_gain};
+use crate::project::{Clip, Clipboard, LoopRange, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
 use crate::settings::{Settings, recovery_folder};
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
+use crate::takes::{Looped, passes};
 use crate::tempo;
 use crate::timeline::{Playback, Timeline};
 
@@ -59,11 +62,6 @@ struct Session {
     device: Option<DeviceRef>,
 }
 
-enum Capture {
-    Audio(Take),
-    Notes(Box<NoteTake>),
-}
-
 /// Piste en train d'être rendue pour être gelée.
 struct Freezing {
     /// La piste seule, telle que le rendu l'a prise.
@@ -82,10 +80,21 @@ struct Collecting {
 
 /// Prise en cours, ou en train d'être finalisée.
 struct Recording {
-    capture: Capture,
-    track: usize,
+    /// Toutes les pistes audio armées, dans l'ordre des fichiers.
+    audio: Option<(Take, Vec<usize>)>,
+    /// Notes jouées, et leur piste.
+    notes: Option<(Box<NoteTake>, usize)>,
     /// Position de la tête de lecture au départ, en secondes.
     from: f64,
+    /// Boucle répétée pendant la prise.
+    looped: Option<Looped>,
+    /// Seule partie du projet à garder.
+    zone: Option<Range<f64>>,
+    /// Retours au début de la boucle, comptés sur la tête de lecture.
+    turns: u32,
+    playhead: f64,
+    /// Ce qui a déjà été posé, à annoncer avec le reste.
+    placed: Option<String>,
     requested: Instant,
     /// La lecture a démarré ; avant, le micro s'ouvre.
     rolling: bool,
@@ -132,6 +141,7 @@ enum Action {
     Paste,
     SelectAll,
     ToggleLoop,
+    TogglePunch,
     LoopSelection,
     ToggleMetronome,
     Quantize,
@@ -152,7 +162,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 20] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 21] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -174,6 +184,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 20] = [
     (Modifiers::COMMAND, Key::A, Action::SelectAll),
     (Modifiers::COMMAND, Key::L, Action::LoopSelection),
     (Modifiers::NONE, Key::L, Action::ToggleLoop),
+    (Modifiers::NONE, Key::P, Action::TogglePunch),
     (Modifiers::NONE, Key::M, Action::ToggleMetronome),
     (Modifiers::NONE, Key::Q, Action::Quantize),
     (Modifiers::NONE, Key::R, Action::Record),
@@ -548,17 +559,8 @@ impl App {
                 break;
             }
             let clip = Clip {
-                id: project.next_id(),
-                start: 0.0,
-                offset: 0.0,
                 length: audio.duration(),
-                fade_in: 0.0,
-                fade_out: 0.0,
-                gain_db: 0.0,
-                inverted: false,
-                source: path.clone(),
-                notes: None,
-                curves: Vec::new(),
+                ..Clip::audio(project.next_id(), path.clone(), 0.0)
             };
             project.tracks.push(Track {
                 name: file_name(&path),
@@ -622,15 +624,14 @@ impl App {
         self.freezing = None;
         self.collecting = None;
         self.media.clear();
-        for clip in self.document.project.clips() {
-            if !clip.is_midi() {
-                self.media.request(&clip.source);
-            }
+        for source in self.document.project.clips().flat_map(Clip::sources) {
+            self.media.request(source);
         }
         self.timeline.selected.clear();
+        self.timeline.unfolded.clear();
         self.timeline.curves.clear();
         // Sinon la piste de même rang ouvrirait le micro.
-        self.timeline.armed = None;
+        self.timeline.armed.clear();
         self.fit_when_loaded = true;
         self.notice = None;
     }
@@ -764,16 +765,31 @@ impl App {
             .into_owned()
     }
 
-    fn armed_track(&self) -> Option<&Track> {
-        self.document.project.tracks.get(self.timeline.armed?)
+    /// Pistes armées de ce genre, dans l'ordre où elles l'ont été.
+    fn armed_tracks(&self, midi: bool) -> impl Iterator<Item = (usize, &Track)> {
+        let tracks = &self.document.project.tracks;
+        let armed = self.timeline.armed.iter();
+        armed
+            .filter_map(|index| Some((*index, tracks.get(*index)?)))
+            .filter(move |(_, track)| track.is_midi() == midi)
+    }
+
+    /// Piste à travers laquelle l'entrée s'écoute : la dernière armée.
+    fn listening_track(&self) -> Option<(usize, &Track)> {
+        self.armed_tracks(false).last()
+    }
+
+    /// Canaux de l'entrée qu'enregistre cette piste.
+    fn input_choice(&self, track: &Track) -> Option<InputChannels> {
+        track.input.or(self.settings.audio.channels)
     }
 
     /// Piste jouée par les claviers : la piste MIDI armée, sinon celle de
     /// l'éditeur de notes.
     fn live_track(&self) -> Option<usize> {
-        self.timeline
-            .armed
-            .filter(|_| self.armed_track().is_some_and(Track::is_midi))
+        self.armed_tracks(true)
+            .next()
+            .map(|(index, _)| index)
             .or_else(|| self.piano.track(&self.document.project))
     }
 
@@ -799,17 +815,12 @@ impl App {
         }
     }
 
-    /// Ouvre ou libère le micro selon la piste armée.
+    /// Ouvre ou libère le micro selon les pistes armées.
     fn update_input(&mut self) {
-        if self
-            .timeline
-            .armed
-            .is_some_and(|track| track >= self.document.project.tracks.len())
-        {
-            self.timeline.armed = None;
-        }
+        let count = self.document.project.tracks.len();
+        self.timeline.armed.retain(|track| *track < count);
         // Une piste MIDI n'a pas besoin du micro.
-        if self.armed_track().is_none_or(Track::is_midi) {
+        if self.listening_track().is_none() {
             self.input = None;
         } else if self.input.is_none()
             && let Some(session) = &mut self.session
@@ -818,11 +829,13 @@ impl App {
                 Ok((input, listener)) => {
                     // File pleine : rouvert à la prochaine image.
                     if session.engine.send(Command::SetMonitor(listener)).is_ok() {
+                        self.timeline.inputs = input.info().channels;
                         self.input = Some(input);
                     }
                 }
                 Err(error) => {
-                    self.timeline.armed = None;
+                    let tracks = &self.document.project.tracks;
+                    self.timeline.armed.retain(|track| tracks[*track].is_midi());
                     self.fail(format!("Enregistrement impossible : {error}."));
                 }
             }
@@ -832,9 +845,12 @@ impl App {
     /// Fait entendre l'entrée à travers la piste armée. Pendant une mesure de
     /// latence, le métronome y reviendrait en écho.
     fn update_monitoring(&mut self) {
-        let wanted = self
-            .timeline
-            .armed
+        let listening = self.listening_track();
+        if let (Some(input), Some((_, track))) = (&self.input, listening) {
+            input.monitor(self.input_choice(track));
+        }
+        let wanted = listening
+            .map(|(index, _)| index)
             .filter(|_| self.monitoring && self.input.is_some() && self.calibration.is_none());
         // En cas d'échec, renvoyé à la prochaine image.
         if let Some(session) = &mut self.session
@@ -917,32 +933,123 @@ impl App {
         if self.media.pending() > 0 {
             return Err("Attendez la fin du chargement avant d'enregistrer.".to_owned());
         }
-        if self.timeline.armed.is_none() {
-            self.timeline.armed = self.piano.track(&self.document.project);
+        let range = self.document.project.loop_range;
+        let zone = (range.punch && range.is_set()).then_some(range.start..range.end);
+        if zone.as_ref().is_some_and(|zone| from >= zone.end) {
+            return Err("La tête de lecture est après la région à enregistrer.".to_owned());
         }
-        if let Some(track) = self.timeline.armed
-            && self.armed_track().is_some_and(Track::is_midi)
-        {
-            return self.start_note_recording(track, from);
+        if self.timeline.armed.is_empty() {
+            let edited = self.piano.track(&self.document.project);
+            self.timeline.armed.extend(edited);
         }
-        // Les prises sont rangées à côté du projet : il lui faut un dossier.
-        if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : les prises vont à côté.".to_owned());
-        }
-        if self.timeline.armed.is_none() {
+        if self.timeline.armed.is_empty() {
+            // Les prises vont à côté du projet : inutile d'ajouter une piste sans lui.
+            self.require_folder()?;
             let project = &mut self.document.project;
             if project.tracks.len() >= MAX_TRACKS {
                 return Err("Armez une piste avec son bouton R.".to_owned());
             }
             project.add_track();
-            self.timeline.armed = Some(project.tracks.len() - 1);
+            self.timeline.armed.push(project.tracks.len() - 1);
         }
+        let looped = self.looped(range, from);
+        // Le clavier d'abord : s'il manque, aucun fichier n'est créé.
+        let played = self.armed_tracks(true).next().map(|(index, _)| index);
+        if played.is_some() {
+            self.update_keyboards();
+        }
+        let keyboards = self.session.as_ref().map(|session| &session.keyboards);
+        let ready = keyboards.is_some_and(|keyboards| keyboards.names().any(|(_, open)| open));
+        if played.is_some() && !ready {
+            return Err(
+                "Branchez un clavier MIDI, ou désarmez la piste MIDI pour enregistrer les autres."
+                    .to_owned(),
+            );
+        }
+        let waits = self.listening_track().is_some();
+        if waits {
+            self.require_folder()?;
+        }
+        if looped.is_some() {
+            // Une boucle qui reviendrait pendant l'ouverture du micro fausserait le compte
+            // des passages.
+            let start = self.frames(from);
+            self.send([Command::Pause, Command::Seek(start)]);
+        }
+        let notes = match (&self.session, played) {
+            (Some(session), Some(track)) => {
+                let frames = looped.map(|looped| self.frames(looped.length));
+                let take = session.keyboards.start_take(&session.output, frames)?;
+                Some((Box::new(take), track))
+            }
+            _ => None,
+        };
+        let audio = if waits {
+            match self.start_audio(ctx, looped)? {
+                Some(audio) => Some(audio),
+                // L'erreur est déjà affichée.
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+        self.recording = Some(Recording {
+            audio,
+            notes,
+            from,
+            looped,
+            zone,
+            turns: 0,
+            playhead: from,
+            placed: None,
+            requested: Instant::now(),
+            rolling: !waits,
+            stopping: false,
+        });
+        self.notice = None;
+        if !waits {
+            self.roll();
+        }
+        Ok(())
+    }
+
+    fn frames(&self, seconds: f64) -> u64 {
+        let session = self.session.as_ref();
+        let rate = session.map_or(48_000, |session| session.engine.sample_rate());
+        (seconds * f64::from(rate)).round() as u64
+    }
+
+    /// Boucle que répétera une prise partie de `from`.
+    fn looped(&self, range: LoopRange, from: f64) -> Option<Looped> {
+        let rate = self.session.as_ref()?.engine.sample_rate();
+        let frames = range.frames(rate)?;
+        let length = (frames.end - frames.start) as f64 / f64::from(rate);
+        (from < range.end).then_some(Looped {
+            start: range.start,
+            end: range.end,
+            length,
+        })
+    }
+
+    /// Les prises sont rangées à côté du projet : il lui faut un dossier.
+    fn require_folder(&mut self) -> Result<(), String> {
+        if self.document.path().is_none() && !self.save(false) {
+            return Err("Enregistrez d'abord le projet : les prises vont à côté.".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Commence à écrire un fichier par piste audio armée. Rien si l'entrée ne s'ouvre
+    /// pas.
+    fn start_audio(
+        &mut self,
+        ctx: &Context,
+        looped: Option<Looped>,
+    ) -> Result<Option<(Take, Vec<usize>)>, String> {
         self.update_input();
-        let (Some(track), Some(input), Some(session)) =
-            (self.timeline.armed, &self.input, &self.session)
-        else {
+        let (Some(input), Some(session)) = (&self.input, &self.session) else {
             // `update_input` a déjà expliqué pourquoi.
-            return Ok(());
+            return Ok(None);
         };
         let folder = self
             .document
@@ -951,47 +1058,52 @@ impl App {
             .unwrap_or(Path::new(""))
             .join(TAKES_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        let path = take_path(&folder, &self.document.project.tracks[track].name);
+        let mut files: Vec<(PathBuf, Range<usize>)> = Vec::new();
+        let mut tracks = Vec::new();
+        for (index, track) in self.armed_tracks(false) {
+            let taken = |path: &Path| files.iter().any(|(known, _)| known == path);
+            let path = take_path(&folder, &track.name, taken);
+            files.push((path, input.channels(self.input_choice(track))));
+            tracks.push(index);
+        }
         let ctx = ctx.clone();
+        let frames = looped.map(|looped| self.frames(looped.length));
         let take = input
-            .start_take(&session.output, &path, move || ctx.request_repaint())
+            .start_take(&session.output, files, frames, move || {
+                ctx.request_repaint()
+            })
             .map_err(|error| format!("Enregistrement impossible : {error}."))?;
-        self.recording = Some(Recording {
-            capture: Capture::Audio(take),
-            track,
-            from,
-            requested: Instant::now(),
-            rolling: false,
-            stopping: false,
-        });
-        self.notice = None;
-        Ok(())
+        Ok(Some((take, tracks)))
     }
 
-    fn start_note_recording(&mut self, track: usize, from: f64) -> Result<(), String> {
-        self.update_keyboards();
-        let Some(session) = &self.session else {
-            return Ok(());
+    /// Tait ce que la prise va remplacer sur les pistes audio, pour ne pas chanter
+    /// par-dessus l'ancienne version.
+    fn mute_replaced(&mut self) {
+        let (Some(recording), Some(session)) = (&self.recording, &mut self.session) else {
+            return;
         };
-        if !session.keyboards.names().any(|(_, open)| open) {
-            return Err("Branchez un clavier MIDI pour enregistrer sur cette piste.".to_owned());
+        let Some((_, tracks)) = &recording.audio else {
+            return;
+        };
+        let place = match (&recording.zone, recording.looped) {
+            (Some(zone), _) => zone.clone(),
+            (None, Some(looped)) => recording.from.min(looped.start)..looped.end,
+            (None, None) => recording.from..f64::INFINITY,
+        };
+        let (project, engine) = (&self.document.project, &mut session.engine);
+        for track in tracks {
+            // File pleine : l'ancienne version s'entendra, sans autre dommage.
+            let _ = session
+                .sync
+                .mute_part(project, *track, &place, &self.media, |command| {
+                    engine.send(command)
+                });
         }
-        let take = session.keyboards.start_take(&session.output)?;
-        self.recording = Some(Recording {
-            capture: Capture::Notes(Box::new(take)),
-            track,
-            from,
-            requested: Instant::now(),
-            rolling: true,
-            stopping: false,
-        });
-        self.notice = None;
-        self.roll();
-        Ok(())
     }
 
     /// Lance la lecture d'une prise.
     fn roll(&mut self) {
+        self.mute_replaced();
         // Une mesure, au départ de la prise.
         let from = self.recording.as_ref().map_or(0.0, |take| take.from);
         let map = self.document.project.tempo_map();
@@ -1012,17 +1124,18 @@ impl App {
             return;
         };
         self.send([Command::Pause, Command::SetRecording(false)]);
-        match recording.capture {
-            Capture::Audio(take) => {
-                // Reste à écrire la fin du fichier.
-                take.stop();
-                recording.capture = Capture::Audio(take);
-                recording.stopping = true;
-                self.recording = Some(recording);
-            }
-            Capture::Notes(take) => {
-                self.place_notes(&take.finish(recording.from), recording.track);
-            }
+        if let Some((take, track)) = recording.notes.take() {
+            let played = take.finish(recording.from);
+            let placed = self.place_notes(&played, track, &recording);
+            recording.placed = Some(placed);
+        }
+        if let Some((take, _)) = &recording.audio {
+            // Reste à écrire la fin des fichiers.
+            take.stop();
+            recording.stopping = true;
+            self.recording = Some(recording);
+        } else {
+            self.notice = recording.placed.map(Notice::Info);
         }
     }
 
@@ -1031,20 +1144,18 @@ impl App {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        let result = match &mut recording.capture {
-            Capture::Audio(take) => take.poll(),
-            Capture::Notes(take) => {
-                take.poll();
-                None
-            }
-        };
+        if let Some((notes, _)) = &mut recording.notes {
+            notes.poll();
+        }
+        let result = recording.audio.as_ref().and_then(|(take, _)| take.poll());
         if let Some(result) = result {
-            let (track, from) = (recording.track, recording.from);
             // Interrompue d'elle-même (disque plein…) : arrête aussi la lecture.
             self.stop_recording();
-            self.recording = None;
+            let Some(recording) = self.recording.take() else {
+                return;
+            };
             match result {
-                Ok(take) => self.place_take(take, track, from),
+                Ok(take) => self.place_take(take, &recording),
                 Err(error) => self.fail(format!("Prise perdue : {error}.")),
             }
             return;
@@ -1058,7 +1169,7 @@ impl App {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        if let Capture::Audio(take) = &recording.capture
+        if let Some((take, _)) = &recording.audio
             && !recording.rolling
             && !recording.stopping
         {
@@ -1141,9 +1252,39 @@ impl App {
         self.calibration = None;
     }
 
-    fn place_take(&mut self, mut take: RecordedTake, track: usize, from: f64) {
+    /// Compte les retours de la boucle pendant une prise.
+    fn follow_recording(&mut self, playhead: f64) {
+        if let Some(recording) = &mut self.recording
+            && !recording.stopping
+        {
+            if playhead < recording.playhead - 1.0e-3 {
+                recording.turns += 1;
+            }
+            recording.playhead = playhead;
+        }
+    }
+
+    /// Partie que la prise en cours a couverte pendant ce passage.
+    fn recorded_part(&self) -> Option<(f64, f64)> {
+        let recording = self.recording.as_ref()?;
+        let mut from = recording.from;
+        if let Some(looped) = recording.looped.filter(|_| recording.turns > 0) {
+            from = looped.start;
+        }
+        let to = recording.playhead;
+        Some(match &recording.zone {
+            Some(zone) => (from.max(zone.start), to.min(zone.end)),
+            None => (from, to),
+        })
+    }
+
+    /// Pose les prises audio, toutes découpées aux mêmes instants.
+    fn place_take(&mut self, take: RecordedTake, recording: &Recording) {
+        let Some((_, tracks)) = &recording.audio else {
+            return;
+        };
         let latency = self.latency().unwrap_or(0.0);
-        take.start = take.start.map(|start| start - latency);
+        let start = take.start.map_or(recording.from, |start| start - latency);
         let mut warnings = Vec::new();
         if let Some(error) = &take.interrupted {
             warnings.push(format!("prise interrompue ({error})"));
@@ -1157,38 +1298,70 @@ impl App {
                 take.missing * 1_000.0
             ));
         }
-        let project = &mut self.document.project;
-        let id = project.next_id();
-        let Some(clip) = take_clip(&take, from, id) else {
-            self.fail("Prise trop courte : rien n'a été gardé sur la piste.");
+        // Ce qui a été capté avant le départ reste dans le fichier, rogné : on peut le
+        // retrouver en tirant le bord du clip.
+        let found = passes(
+            recording.from.max(start),
+            start + take.duration,
+            recording.looped,
+            recording.zone.clone(),
+        );
+        if found.lead.is_none() && found.turns.is_empty() {
+            self.fail(if recording.zone.is_some() {
+                "Rien à garder : la prise n'a pas atteint la région à enregistrer."
+            } else {
+                "Prise trop courte : rien n'a été gardé sur la piste."
+            });
             return;
-        };
-        if let Some(track) = project.tracks.get_mut(track) {
-            track.clips.push(clip);
         }
-        self.media.request(&take.path);
-        self.timeline.selected = [id].into();
-        let name = file_name(&take.path);
+        let project = &mut self.document.project;
+        // Les notes déjà posées restent choisies.
+        if recording.placed.is_none() {
+            self.timeline.selected.clear();
+        }
+        for (path, track) in take.paths.iter().zip(tracks) {
+            self.media.request(path);
+            let clips = project.add_recorded(*track, path, start, &found);
+            self.timeline.selected.extend(clips);
+            if !found.turns.is_empty() {
+                self.timeline.unfolded.insert(*track);
+            }
+        }
+        let mut text = match &take.paths[..] {
+            [path] => format!("Prise ajoutée : {}", file_name(path)),
+            paths => format!("Prise ajoutée sur {} pistes", paths.len()),
+        };
+        if !found.turns.is_empty() {
+            text.push_str(&format!(", {} passages", found.turns.len()));
+        }
+        if let Some(placed) = &recording.placed {
+            text = format!("{placed} · {text}");
+        }
         self.notice = Some(if warnings.is_empty() {
-            Notice::Info(format!("Prise ajoutée : {name}"))
+            Notice::Info(text)
         } else {
-            Notice::Error(format!("{name} : {}.", warnings.join(" ; ")))
+            Notice::Error(format!("{text} : {}.", warnings.join(" ; ")))
         });
     }
 
-    /// Écrit ce qui a été joué dans la piste, en une seule étape d'annulation.
-    fn place_notes(&mut self, played: &Performance, track: usize) {
-        let (notes, moves) = (played.notes.len(), played.controls.len());
-        if notes + moves == 0 {
-            self.notice = Some(Notice::Info("Aucune note jouée.".to_owned()));
-            return;
+    /// Écrit ce qui a été joué dans la piste et renvoie de quoi l'annoncer.
+    fn place_notes(&mut self, played: &Performance, track: usize, recording: &Recording) -> String {
+        let project = &mut self.document.project;
+        let (from, looped) = (recording.from, recording.looped);
+        let placed = project.add_played(track, played, from, looped, recording.zone.clone());
+        if placed.clips.is_empty() {
+            return "Aucune note à garder".to_owned();
         }
-        self.timeline.selected = self.document.project.record(track, played);
-        let mut text = format!("Prise ajoutée : {notes} note(s)");
-        if moves > 0 {
-            text.push_str(&format!(", {moves} mouvement(s) de molette"));
+        self.timeline.selected = placed.clips;
+        let mut text = format!("Prise ajoutée : {} note(s)", placed.notes);
+        if placed.moves > 0 {
+            text.push_str(&format!(", {} mouvement(s) de molette", placed.moves));
         }
-        self.notice = Some(Notice::Info(text));
+        if placed.passes > 1 {
+            text.push_str(&format!(", {} passages", placed.passes));
+            self.timeline.unfolded.insert(track);
+        }
+        text
     }
 
     fn can_export(&self) -> bool {
@@ -1314,7 +1487,7 @@ impl App {
         let folder = self.document.path().and_then(Path::parent);
         let folder = folder.unwrap_or(Path::new("")).join(FROZEN_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        let path = take_path(&folder, &source.tracks[0].name);
+        let path = take_path(&folder, &source.tracks[0].name, |_| false);
         let (sender, receiver) = channel();
         let (target, ctx) = (path.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -1464,14 +1637,13 @@ impl App {
                 if !self.clipboard.is_empty() {
                     *selected = project.paste(&self.clipboard, playhead);
                     // Les clips peuvent venir d'un projet fermé depuis.
-                    for clip in self.clipboard.clips() {
-                        if !clip.is_midi() {
-                            self.media.request(&clip.source);
-                        }
+                    for source in self.clipboard.clips().flat_map(Clip::sources) {
+                        self.media.request(source);
                     }
                 }
             }
             Action::ToggleLoop => project.toggle_loop(selected),
+            Action::TogglePunch => project.toggle_punch(selected),
             Action::LoopSelection => project.loop_selection(selected),
             Action::ToggleMetronome => self.metronome = !self.metronome,
             Action::Quantize => {
@@ -1689,16 +1861,19 @@ impl App {
             ui.separator();
 
             let size = vec2(76.0, 28.0);
+            // Une prise s'arrête aussi quand elle seule fait avancer la lecture : le reste
+            // du projet peut être vide, ou tu le temps qu'elle le remplace.
+            let can_play = status.has_content || recording;
             let label = if status.playing { "Pause" } else { "Lecture" };
             if ui
-                .add_enabled(status.has_content, Button::new(label).min_size(size))
+                .add_enabled(can_play, Button::new(label).min_size(size))
                 .on_hover_text("Espace")
                 .clicked()
             {
                 self.toggle_playback(status.playing);
             }
             if ui
-                .add_enabled(status.has_content, Button::new("Stop").min_size(size))
+                .add_enabled(can_play, Button::new("Stop").min_size(size))
                 .clicked()
             {
                 self.stop_recording();
@@ -1711,7 +1886,7 @@ impl App {
             }
             if ui
                 .add_enabled(self.session.is_some(), record)
-                .on_hover_text("R - enregistre sur la piste armée : le micro, ou le clavier MIDI pour une piste MIDI")
+                .on_hover_text("R - enregistre sur les pistes armées : le micro, ou le clavier MIDI pour une piste MIDI. En boucle, chaque passage devient une prise")
                 .clicked()
             {
                 action = Some(Action::Record);
@@ -1719,7 +1894,7 @@ impl App {
             if ui
                 .add(Button::selectable(self.monitoring, "Écoute").min_size(vec2(0.0, size.y)))
                 .on_hover_text(
-                    "Fait entendre le micro à travers la piste armée, avec ses effets. Mettez un casque : sur haut-parleurs, le son siffle.",
+                    "Fait entendre le micro à travers la dernière piste armée, avec ses effets. Mettez un casque : sur haut-parleurs, le son siffle.",
                 )
                 .clicked()
             {
@@ -1768,6 +1943,14 @@ impl App {
                 .clicked()
             {
                 action = Some(Action::ToggleLoop);
+            }
+            let punch = self.document.project.loop_range.punch;
+            if ui
+                .add_enabled(!recording, Button::selectable(punch, "Punch"))
+                .on_hover_text("P - n'enregistre que dans la région tracée au-dessus de la règle. Partez d'avant pour prendre de l'élan")
+                .clicked()
+            {
+                action = Some(Action::TogglePunch);
             }
             if ui
                 .add(Button::selectable(self.metronome, "Métronome"))
@@ -1826,6 +2009,8 @@ impl App {
                 curves: &mut self.timeline.curves,
                 editing: &mut self.editing,
                 playhead,
+                inputs: 0,
+                takes: None,
             };
             mixer::show_buses(ui, project, &self.bus_meters, &mut panel);
         });
@@ -1886,7 +2071,7 @@ impl App {
                         );
                     }
                 }
-                if self.timeline.armed.is_some() && session.keyboards.names().next().is_none() {
+                if !self.timeline.armed.is_empty() && session.keyboards.names().next().is_none() {
                     ui.weak("Aucun clavier MIDI branché");
                 }
             }
@@ -1898,7 +2083,9 @@ impl App {
                 ui.weak(format!(
                     "Entrée : {} · {} · {} Hz · latence {latency}",
                     info.device,
-                    channels_text(input.channels()),
+                    self.listening_track().map_or(String::new(), |(_, track)| {
+                        channels_text(input.channels(self.input_choice(track)))
+                    }),
                     info.sample_rate
                 ));
                 if self.calibration.is_some() {
@@ -1917,9 +2104,13 @@ impl App {
                     reopen = self.recording.is_none() && ui.button("Rouvrir l'entrée").clicked();
                 }
             }
-            if self.recording.as_ref().is_some_and(|r| r.stopping) {
-                ui.spinner();
-                ui.label("Finalisation de la prise");
+            if let Some(recording) = &self.recording {
+                if recording.stopping {
+                    ui.spinner();
+                    ui.label("Finalisation de la prise");
+                } else if recording.looped.is_some() {
+                    ui.strong(format!("Passage {}", recording.turns + 1));
+                }
             }
             if self.session.is_some() && self.media.pending() > 0 {
                 ui.spinner();
@@ -2024,11 +2215,21 @@ impl App {
             *shown = measured.max(*shown * 0.9);
         }
         self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
-        // Une piste armée montre ce que capte le micro.
-        if let (Some(input), Some(track)) = (&self.input, self.timeline.armed)
-            && let Some(meter) = self.track_meters.get_mut(track)
-        {
-            meter.update(input.take_peak(), now);
+        // Une piste armée montre ce que capte son entrée.
+        if let Some(input) = &self.input {
+            let peaks = input.take_peaks();
+            let project = &self.document.project;
+            for track in &self.timeline.armed {
+                let Some(settings) = project.tracks.get(*track).filter(|t| !t.is_midi()) else {
+                    continue;
+                };
+                let choice = settings.input.or(self.settings.audio.channels);
+                let channels = input.channels(choice);
+                let peak = |index: usize| peaks.get(index).copied().unwrap_or(0.0);
+                if let Some(meter) = self.track_meters.get_mut(*track) {
+                    meter.update([peak(channels.start), peak(channels.end - 1)], now);
+                }
+            }
         }
         let transport = session.engine.transport();
         let rate = f64::from(session.engine.sample_rate());
@@ -2210,6 +2411,7 @@ impl eframe::App for App {
         }
 
         let status = self.poll_engine();
+        self.follow_recording(status.playhead);
         self.resume_position(status.has_content);
         let shortcut = self.shortcuts(&ctx, status);
 
@@ -2263,7 +2465,7 @@ impl eframe::App for App {
                 let playback = Playback {
                     playing: status.playing,
                     playhead: status.playhead,
-                    recording_from: self.recording.as_ref().map(|recording| recording.from),
+                    recording: self.recorded_part(),
                 };
                 if self.recording.is_some() {
                     ui.disable();
@@ -2359,13 +2561,14 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     })
 }
 
-/// Premier nom libre : « Voix 1.wav », « Voix 2.wav »…
-fn take_path(folder: &Path, track: &str) -> PathBuf {
+/// Premier nom libre : « Voix 1.wav », « Voix 2.wav »… `taken` : noms promis à une
+/// autre piste, dont le fichier n'existe pas encore.
+fn take_path(folder: &Path, track: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let name = safe_name(track);
     let mut number = 1;
     loop {
         let path = folder.join(format!("{name} {number}.wav"));
-        if !path.exists() {
+        if !path.exists() && !taken(&path) {
             return path;
         }
         number += 1;
@@ -2387,27 +2590,6 @@ fn safe_name(name: &str) -> String {
     name.trim().trim_end_matches('.').to_owned()
 }
 
-/// Place une prise. Ce qui a été capté avant le départ reste dans le fichier,
-/// rogné : on peut le retrouver en tirant le bord du clip.
-fn take_clip(take: &RecordedTake, from: f64, id: u64) -> Option<Clip> {
-    let start = take.start.unwrap_or(from);
-    let trimmed = (from - start).max(0.0);
-    let length = take.duration - trimmed;
-    (length >= MIN_CLIP_SECONDS).then(|| Clip {
-        id,
-        source: take.path.clone(),
-        notes: None,
-        curves: Vec::new(),
-        start: start + trimmed,
-        offset: trimmed,
-        length,
-        fade_in: 0.0,
-        fade_out: 0.0,
-        gain_db: 0.0,
-        inverted: false,
-    })
-}
-
 fn format_time(seconds: f64) -> String {
     let tenths = (seconds * 10.0) as u64;
     format!(
@@ -2423,36 +2605,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn takes_start_at_the_playhead() {
-        let mut take = RecordedTake {
-            path: "prise.wav".into(),
-            start: Some(-0.25),
-            duration: 3.0,
-            missing: 0.0,
-            interrupted: None,
-        };
-        let place = |take: &RecordedTake, from| {
-            let clip = take_clip(take, from, 1)?;
-            Some((clip.start, clip.offset, clip.length))
-        };
-        assert_eq!(place(&take, 0.0), Some((0.0, 0.25, 2.75)));
-        // Départ pendant la lecture : la prise commence après la tête.
-        take.start = Some(4.5);
-        assert_eq!(place(&take, 4.0), Some((4.5, 0.0, 3.0)));
-        take.start = None;
-        assert_eq!(place(&take, 4.0), Some((4.0, 0.0, 3.0)));
-        take.start = Some(0.0);
-        assert_eq!(place(&take, 3.0), None);
-    }
-
-    #[test]
     fn take_names_are_free_and_valid() {
         let folder = std::env::temp_dir().join(format!("rustudio-prises-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Voix_ Léa 1.wav"), "").unwrap();
-        let path = take_path(&folder, "Voix: Léa ");
+        let path = take_path(&folder, "Voix: Léa ", |_| false);
+        let other = take_path(&folder, "Voix: Léa ", |taken| taken == path);
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(path, folder.join("Voix_ Léa 2.wav"));
+        // Une seconde piste du même nom, enregistrée en même temps.
+        assert_eq!(other, folder.join("Voix_ Léa 3.wav"));
     }
 
     #[test]

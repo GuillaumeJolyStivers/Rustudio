@@ -37,7 +37,8 @@ pub fn measure_latency(choice: &AudioChoice) -> Result<f64, String> {
     // Reste d'une mesure interrompue par un plantage.
     let _ = std::fs::remove_file(&path);
 
-    let take = input.start_take(&output, &path, || {})?;
+    let files = vec![(path.clone(), input.channels(choice.channels))];
+    let take = input.start_take(&output, files, None, || {})?;
     let started = Instant::now();
     while !take.is_receiving() && started.elapsed() < START_TIMEOUT {
         std::thread::sleep(Duration::from_millis(10));

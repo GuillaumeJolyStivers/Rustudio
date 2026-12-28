@@ -29,6 +29,7 @@
 | 23. Distribution | Installateur Windows sans droits d'administrateur, projets ouverts par un double-clic ; paquet Debian et archive Linux (glibc 2.35) ; image disque macOS pour puces Apple et Intel ; icône et licences des dépendances. Paquets non signés |
 | 24. Confort quotidien | Dix projets récents ; repères nommés au-dessus de la règle, qui suivent les mesures ; gain, normalisation à -1 dB et inversion par clip ; fichiers rassemblés à côté du projet, sons des kits et rendus gelés compris. Un projet rassemblé, déplacé sans ses originaux, s'ouvre complet |
 | 25. Export complet | Tout, la boucle ou les clips choisis ; un fichier par piste, ou par piste directe et par bus ; WAV 16, 24 et 32 bits flottants, FLAC 16 et 24 bits ; niveau visé en LUFS, crêtes sous -1 dB ; notes en `.mid`. Les fichiers de pistes directes et de bus, additionnés, redonnent le mixage sans limiteur |
+| 26. Prises | Chaque passage d'une boucle devient une prise calée, au micro comme au clavier ; montage en glissant sur les prises, joints fondus sur 10 ms ; région à enregistrer (« Punch ») ; plusieurs pistes à la fois, chacune avec son entrée. Reste à valider : une interface à plus de deux entrées, et un vrai clavier en boucle |
 
 ## À valider avec du vrai matériel
 
@@ -38,6 +39,7 @@
   et 17) ;
 - quelques plugins CLAP du commerce, instruments et effets (étape 13) ;
 - une prise micro d'une heure (étape 9) ;
+- deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application sur un Mac (étape 23).
 
@@ -47,12 +49,11 @@ Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sor
 ## À venir
 
 L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
-autres systèmes. Chaque groupe donne une version publiée.
+autres systèmes. Chaque groupe donne une version publiée. Le premier, étapes 24 à 26, est
+terminé : la version 0.2 reste à publier.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.2 : finir un morceau** | | |
-| 26. Prises | Enregistrer en boucle en gardant chaque passage, choisir le meilleur par morceaux, n'enregistrer qu'entre deux points, plusieurs pistes à la fois | Quatre passages en boucle donnent quatre prises calées, et un montage sans clic |
 | **Version 0.3 : façonner le son** | | |
 | 27. Étirement et hauteur | Changer la durée d'un clip audio sans sa hauteur, et l'inverse ; clips audio qui suivent le tempo | Une boucle de batterie passe de 90 à 120 BPM en restant calée, sans claquement |
 | 28. Mixage avancé | Effets et plugins sur le mixage général, compresseur piloté par une autre piste, saturation, porte de bruit, mesure LUFS | Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
@@ -63,8 +64,6 @@ autres systèmes. Chaque groupe donne une version publiée.
 
 Points délicats connus :
 
-- **26** : `AudioInput` écrit aujourd'hui un seul fichier, pour une seule piste armée. Une
-  prise écartée reste sur le disque tant que l'annulation peut la rappeler.
 - **27** : l'étirement est trop lourd pour le callback. Le clip est rendu dans un fichier
   par un thread de travail, comme une piste gelée, et l'ancien joue en attendant.
 - **28** : toutes les pistes sont calculées avant les bus et ont le même retard. Une piste
@@ -145,3 +144,15 @@ Points délicats connus :
   exactement le mixage. Les fichiers séparés ignorent toujours le limiteur général.
 - Le niveau visé passe par un rendu intermédiaire en virgule flottante, à côté du fichier
   demandé. La crête est celle des échantillons, pas la crête vraie entre deux échantillons.
+- Une prise écrit un seul fichier par piste, tous passages bout à bout, et tous les fichiers
+  ont le même nombre d'échantillons : rien ne se passe au retour de la boucle.
+  `takes::passes` les découpe après coup, d'après les repères de lecture.
+- Un clip garde toutes ses prises (`Clip::takes`), et son propre contenu est la copie à jour
+  de la prise choisie : on ne change de prise que par `Clip::choose_take`. Un montage, ce
+  sont des clips jointifs qui ont chacun leur choix.
+- `Track::regions` fond les joints entre deux prises avec le son enregistré au-delà du
+  joint : c'est la seule source des régions, en lecture, au gel et à l'export.
+- Rustudio n'efface jamais un fichier de prise, même oubliée : l'annulation peut la rappeler.
+- Pendant une prise, `EngineSync::mute_part` tait ce qu'elle remplace. Le moteur peut alors
+  se croire vide : les boutons d'arrêt ne dépendent pas de lui.
+- L'écoute du micro ne passe que par la dernière piste audio armée.

@@ -64,7 +64,7 @@ pub(crate) struct Transport {
     sample_rate: f64,
     tempo: Arc<TempoMap>,
     loop_range: Option<Range<u64>>,
-    /// Enregistrement : ni boucle, ni arrêt à la fin du contenu.
+    /// Enregistrement : aucun arrêt à la fin du contenu.
     recording: bool,
     count_in: CountIn,
     fade_position: usize,
@@ -176,7 +176,7 @@ impl Transport {
     fn upcoming_loop(&self) -> Option<&Range<u64>> {
         self.loop_range
             .as_ref()
-            .filter(|range| !self.recording && self.playhead < range.end)
+            .filter(|range| self.playhead < range.end)
     }
 
     fn seam_length(&self, range: &Range<u64>) -> u64 {

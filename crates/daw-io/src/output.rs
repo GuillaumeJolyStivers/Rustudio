@@ -28,6 +28,8 @@ pub struct AudioOutput {
     /// Lu seulement par le thread d'écriture d'une prise. Le callback n'a que
     /// l'autre bout de la file : il ne touche jamais ce verrou.
     pub(crate) anchors: Arc<Mutex<Consumer<Anchor>>>,
+    /// Les mêmes repères, pour les claviers : les deux peuvent enregistrer ensemble.
+    pub(crate) note_anchors: Arc<Mutex<Consumer<Anchor>>>,
 }
 
 impl AudioOutput {
@@ -49,8 +51,10 @@ impl AudioOutput {
         let (handle, processor) = create_engine(config.sample_rate);
         let status = Arc::new(Status::default());
         let (anchor_tx, anchor_rx) = RingBuffer::new(ANCHOR_CAPACITY);
+        let (note_tx, note_rx) = RingBuffer::new(ANCHOR_CAPACITY);
+        let feeds = [anchor_tx, note_tx];
         let build = for_format!(format, build_stream);
-        let stream = build(&device, config, processor, anchor_tx, Arc::clone(&status))?;
+        let stream = build(&device, config, processor, feeds, Arc::clone(&status))?;
         stream.play()?;
 
         Ok((
@@ -59,6 +63,7 @@ impl AudioOutput {
                 info,
                 status,
                 anchors: Arc::new(Mutex::new(anchor_rx)),
+                note_anchors: Arc::new(Mutex::new(note_rx)),
             },
             handle,
         ))
@@ -87,7 +92,7 @@ fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     processor: AudioProcessor,
-    mut anchors: Producer<Anchor>,
+    mut anchors: [Producer<Anchor>; 2],
     status: Arc<Status>,
 ) -> Result<Stream, cpal::Error>
 where
@@ -107,7 +112,9 @@ where
                     let heard =
                         nanos(info.timestamp().playback) + frames_to_nanos(frames, sample_rate);
                     // File pleine : aucune prise en cours ne la lit.
-                    let _ = anchors.push(Anchor { heard, position });
+                    for feed in &mut anchors {
+                        let _ = feed.push(Anchor { heard, position });
+                    }
                 }
             });
         },

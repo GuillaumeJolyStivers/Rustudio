@@ -14,7 +14,7 @@ use daw_core::{
     ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
     MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark, fade_curve,
 };
-use daw_io::{MidiControl, MidiFile, MidiNote, MidiTrack, Performance};
+use daw_io::{InputChannels, MidiControl, MidiFile, MidiNote, MidiTrack, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +22,7 @@ use crate::automation::{self, Automation, PluginAutomation, Target};
 use crate::curve::{Curve, Point};
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
+use crate::takes::ClipTake;
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
 use daw_core::dsp::{db_to_gain, gain_to_db};
@@ -44,8 +45,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 6 : contrôleurs MIDI. 7 : automation.
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
-/// 12 : gain des clips et repères.
-const FILE_VERSION: u32 = 12;
+/// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
+const FILE_VERSION: u32 = 13;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -101,7 +102,8 @@ pub struct Clip {
     pub curves: Vec<Curve>,
     /// Position sur la timeline.
     pub start: f64,
-    /// Début de la portion dans le fichier.
+    /// Début de la portion dans le fichier. Négatif si la prise choisie commence après
+    /// le clip : du silence d'abord.
     pub offset: f64,
     pub length: f64,
     /// Durée des fondus.
@@ -115,6 +117,16 @@ pub struct Clip {
     /// Signal retourné, pour remettre deux micros en phase.
     #[serde(default)]
     pub inverted: bool,
+    /// Versions du même passage, s'il y en a plusieurs. Celle de rang `take` est
+    /// jouée : le contenu du clip en est une copie, seule à jour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<ClipTake>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub take: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Réglage du niveau des clips audio choisis.
@@ -178,9 +190,47 @@ impl Clip {
     /// Clip MIDI vide, de longueur nulle.
     fn midi(id: u64, start: f64) -> Self {
         Self {
-            id,
-            source: PathBuf::new(),
             notes: Some(Vec::new()),
+            ..Self::audio(id, PathBuf::new(), start)
+        }
+    }
+
+    /// Fichiers audio du clip, prises comprises.
+    pub fn sources(&self) -> impl Iterator<Item = &Path> {
+        let takes = self.takes.iter().map(|take| &take.source);
+        let sources = std::iter::once(&self.source).chain(takes);
+        sources.map(PathBuf::as_path).filter(|_| !self.is_midi())
+    }
+
+    /// Vrai si une coupe laisse de quoi faire deux clips.
+    pub fn can_split(&self, time: f64) -> bool {
+        time - self.start >= MIN_CLIP_SECONDS && self.end() - time >= MIN_CLIP_SECONDS
+    }
+
+    /// Garde ce qui précède `time` et renvoie la suite.
+    pub fn split(&mut self, time: f64, id: u64) -> Self {
+        let left = time - self.start;
+        let mut right = Self {
+            id,
+            start: time,
+            offset: self.offset + left,
+            length: self.length - left,
+            fade_in: 0.0,
+            ..self.clone()
+        };
+        right.limit_fades();
+        self.length = left;
+        self.fade_out = 0.0;
+        self.limit_fades();
+        right
+    }
+
+    /// Début d'un fichier, de longueur nulle.
+    pub fn audio(id: u64, source: PathBuf, start: f64) -> Self {
+        Self {
+            id,
+            source,
+            notes: None,
             curves: Vec::new(),
             start,
             offset: 0.0,
@@ -189,6 +239,8 @@ impl Clip {
             fade_out: 0.0,
             gain_db: 0.0,
             inverted: false,
+            takes: Vec::new(),
+            take: 0,
         }
     }
 
@@ -216,13 +268,17 @@ impl Clip {
         let shift = self.start - self.offset;
         let origin = moved(shift);
         let (start, end) = (moved(self.start), moved(self.end()));
-        for note in self.notes.iter_mut().flatten() {
-            let (from, to) = (moved(note.start + shift), moved(note.end() + shift));
-            note.start = from - origin;
-            note.length = to - from;
-        }
-        for point in self.curves.iter_mut().flat_map(|curve| &mut curve.points) {
-            point.time = moved(point.time + shift) - origin;
+        let takes = self.takes.iter_mut();
+        let takes = takes.map(|take| (&mut take.notes, &mut take.curves));
+        for (notes, curves) in takes.chain([(&mut self.notes, &mut self.curves)]) {
+            for note in notes.iter_mut().flatten() {
+                let (from, to) = (moved(note.start + shift), moved(note.end() + shift));
+                note.start = from - origin;
+                note.length = to - from;
+            }
+            for point in curves.iter_mut().flat_map(|curve| &mut curve.points) {
+                point.time = moved(point.time + shift) - origin;
+            }
         }
         self.start = start;
         self.offset = start - origin;
@@ -286,14 +342,16 @@ impl Clip {
 
     pub fn region(&self, audio: &LoadedAudio) -> Region {
         let frames = |seconds: f64| (seconds * f64::from(audio.sample_rate)).round() as u64;
-        let start = frames(self.start);
+        // Du silence jusqu'au début du fichier.
+        let silence = (-self.offset).max(0.0);
+        let start = frames(self.start + silence);
         Region {
             clip: audio.clip.clone(),
             start,
-            offset: frames(self.offset) as usize,
+            offset: frames(self.offset.max(0.0)) as usize,
             // Calculée depuis la fin : deux clips jointifs le restent.
-            length: (frames(self.end()) - start) as usize,
-            fade_in: frames(self.fade_in) as usize,
+            length: frames(self.end()).saturating_sub(start) as usize,
+            fade_in: frames((self.fade_in - silence).max(0.0)) as usize,
             fade_out: frames(self.fade_out) as usize,
             gain: self.gain(),
         }
@@ -334,6 +392,9 @@ pub struct Track {
     /// panoramique, sortie et départs agissent toujours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<PathBuf>,
+    /// Canaux de l'entrée à enregistrer ; sinon, ceux des réglages audio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputChannels>,
     pub clips: Vec<Clip>,
 }
 
@@ -357,10 +418,8 @@ impl Track {
             .iter()
             .filter(|curve| is_after_freeze(curve));
         let audio = Clip {
-            source: path.clone(),
-            notes: None,
             length: media.get(path).map_or(0.0, LoadedAudio::duration),
-            ..Clip::midi(0, 0.0)
+            ..Clip::audio(0, path.clone(), 0.0)
         };
         Cow::Owned(Self {
             name: String::new(),
@@ -381,6 +440,7 @@ impl Track {
             plugins: Vec::new(),
             automation: curves.cloned().collect(),
             frozen: None,
+            input: None,
             clips: vec![audio],
         })
     }
@@ -517,10 +577,13 @@ pub struct Bus {
     pub automation: Vec<Automation>,
 }
 
-/// Région répétée. Garde sa place quand elle est désactivée.
+/// Région répétée, ou seule enregistrée. Garde sa place quand elle est désactivée.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct LoopRange {
     pub enabled: bool,
+    /// N'enregistre que dans la région.
+    #[serde(default)]
+    pub punch: bool,
     pub start: f64,
     pub end: f64,
 }
@@ -531,6 +594,7 @@ impl LoopRange {
     pub fn between(a: f64, b: f64) -> Option<Self> {
         let range = Self {
             enabled: true,
+            punch: false,
             start: a.min(b).max(0.0),
             end: a.max(b),
         };
@@ -698,7 +762,7 @@ impl Project {
             .iter()
             .filter_map(|track| track.frozen.as_deref());
         clips
-            .map(|clip| clip.source.as_path())
+            .flat_map(Clip::sources)
             .chain(kits.flat_map(Kit::files))
             .chain(frozen)
     }
@@ -708,7 +772,11 @@ impl Project {
             let clips = track.clips.iter_mut().filter(|clip| !clip.is_midi());
             let kit = track.kit.iter_mut().flat_map(Kit::files_mut);
             let frozen = track.frozen.iter_mut();
-            clips.map(|clip| &mut clip.source).chain(kit).chain(frozen)
+            let sources = clips.flat_map(|clip| {
+                let takes = clip.takes.iter_mut().map(|take| &mut take.source);
+                std::iter::once(&mut clip.source).chain(takes)
+            });
+            sources.chain(kit).chain(frozen)
         })
     }
 
@@ -836,8 +904,22 @@ impl Project {
         let start = clips().map(|clip| clip.start).fold(f64::INFINITY, f64::min);
         let end = clips().map(Clip::end).fold(0.0, f64::max);
         if let Some(range) = LoopRange::between(start, end).filter(|_| start.is_finite()) {
-            self.loop_range = range;
+            self.loop_range = LoopRange {
+                punch: self.loop_range.punch,
+                ..range
+            };
         }
+    }
+
+    /// Limite l'enregistrement à la région, ou lève cette limite. Sans région définie,
+    /// en trace une comme `toggle_loop`, sans la répéter.
+    pub fn toggle_punch(&mut self, selection: &Selection) {
+        if !self.loop_range.is_set() {
+            self.toggle_loop(selection);
+            self.loop_range.enabled = false;
+            self.loop_range.punch = false;
+        }
+        self.loop_range.punch = !self.loop_range.punch;
     }
 
     /// Active ou coupe la boucle ; sans région définie, prend la sélection, sinon
@@ -851,6 +933,7 @@ impl Project {
         if !self.loop_range.is_set() {
             self.loop_range = LoopRange {
                 enabled: true,
+                punch: self.loop_range.punch,
                 start: 0.0,
                 end: self.tempo_map().bars_later(0.0, 4),
             };
@@ -1426,9 +1509,7 @@ impl Project {
     /// Scinde les clips choisis qui passent sous `time` ; s'il n'y en a aucun,
     /// tous les clips qui y passent. La partie gauche garde l'identifiant.
     pub fn split_at(&mut self, time: f64, selection: &Selection) {
-        let crosses = |clip: &Clip| {
-            time - clip.start >= MIN_CLIP_SECONDS && clip.end() - time >= MIN_CLIP_SECONDS
-        };
+        let crosses = |clip: &Clip| clip.can_split(time);
         let restricted = self
             .clips()
             .any(|clip| selection.contains(&clip.id) && crosses(clip));
@@ -1439,21 +1520,8 @@ impl Project {
                 if !crosses(clip) || (restricted && !selection.contains(&clip.id)) {
                     continue;
                 }
-                let left = time - clip.start;
-                let mut right = Clip {
-                    id: next_id,
-                    start: time,
-                    offset: clip.offset + left,
-                    length: clip.length - left,
-                    fade_in: 0.0,
-                    ..clip.clone()
-                };
-                right.limit_fades();
-                created.push(right);
+                created.push(clip.split(time, next_id));
                 next_id += 1;
-                clip.length = left;
-                clip.fade_out = 0.0;
-                clip.limit_fades();
             }
             track.clips.append(&mut created);
         }
@@ -1576,20 +1644,13 @@ impl Project {
                     clip.source = folder.join(&clip.source);
                     clip.curves.clear();
                 }
-                clip.curves.retain(|curve| curve.controller.is_valid());
-                clip.curves.sort_by_key(|curve| curve.controller);
-                clip.curves.dedup_by_key(|curve| curve.controller);
-                for curve in &mut clip.curves {
-                    curve.sanitize(MAX_START_SECONDS);
-                }
-                for note in clip.notes.iter_mut().flatten() {
-                    note.start = note.start.clamp(0.0, MAX_START_SECONDS);
-                    note.length = note.length.clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS);
-                    note.pitch = note.pitch.min(synth::MAX_PITCH);
-                    note.velocity = note.velocity.clamp(0.01, 1.0);
-                }
+                sanitize_notes(&mut clip.notes, &mut clip.curves);
+                clip.sanitize_takes(folder);
                 clip.start = clip.start.clamp(0.0, MAX_START_SECONDS);
-                clip.offset = clip.offset.max(0.0);
+                // Seule une prise audio peut commencer après son clip.
+                let silent = !clip.takes.is_empty() && !clip.is_midi();
+                let earliest = if silent { -MAX_START_SECONDS } else { 0.0 };
+                clip.offset = clip.offset.max(earliest);
                 clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
@@ -1602,23 +1663,52 @@ impl Project {
     }
 }
 
+/// Rend sûrs les notes et les contrôleurs d'un clip lu sur disque.
+fn sanitize_notes(notes: &mut Option<Vec<Note>>, curves: &mut Vec<Curve>) {
+    curves.retain(|curve| curve.controller.is_valid());
+    curves.sort_by_key(|curve| curve.controller);
+    curves.dedup_by_key(|curve| curve.controller);
+    for curve in curves {
+        curve.sanitize(MAX_START_SECONDS);
+    }
+    for note in notes.iter_mut().flatten() {
+        note.start = note.start.clamp(0.0, MAX_START_SECONDS);
+        note.length = note.length.clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS);
+        note.pitch = note.pitch.min(synth::MAX_PITCH);
+        note.velocity = note.velocity.clamp(0.01, 1.0);
+    }
+}
+
+impl Clip {
+    fn sanitize_takes(&mut self, folder: &Path) {
+        let midi = self.is_midi();
+        let mixed = self.takes.iter().any(|take| take.notes.is_some() != midi);
+        if mixed || self.take >= self.takes.len() {
+            self.flatten();
+        }
+        for take in &mut self.takes {
+            if midi {
+                take.source = PathBuf::new();
+                (take.gain_db, take.inverted, take.origin) = (0.0, false, 0.0);
+            } else {
+                take.source = folder.join(&take.source);
+                take.curves.clear();
+            }
+            take.gain_db = take.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+            take.origin = take.origin.clamp(-MAX_START_SECONDS, MAX_START_SECONDS);
+            sanitize_notes(&mut take.notes, &mut take.curves);
+        }
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
 
     pub fn clip(id: u64, start: f64, length: f64) -> Clip {
         Clip {
-            id,
-            source: PathBuf::from("clip.wav"),
-            notes: None,
-            curves: Vec::new(),
-            start,
-            offset: 0.0,
             length,
-            fade_in: 0.0,
-            fade_out: 0.0,
-            gain_db: 0.0,
-            inverted: false,
+            ..Clip::audio(id, PathBuf::from("clip.wav"), start)
         }
     }
 
@@ -1707,6 +1797,21 @@ pub mod tests {
         };
         assert_eq!((left.fade_in, left.fade_out), (2.0, 0.0));
         assert_eq!((right.fade_in, right.fade_out), (0.0, 1.0));
+    }
+
+    #[test]
+    fn the_recorded_region_is_separate_from_the_loop() {
+        let mut project = project(vec![vec![clip(1, 1.0, 2.0)]]);
+        let selection = Selection::from([1]);
+        project.toggle_punch(&selection);
+        let range = project.loop_range;
+        assert_eq!((range.start, range.end), (1.0, 3.0));
+        assert!(range.punch && !range.enabled);
+        project.toggle_loop(&selection);
+        project.loop_selection(&selection);
+        assert!(project.loop_range.punch && project.loop_range.enabled);
+        project.toggle_punch(&selection);
+        assert!(!project.loop_range.punch && project.loop_range.enabled);
     }
 
     #[test]
@@ -1831,6 +1936,7 @@ pub mod tests {
             velocity: note.velocity,
         });
         Performance {
+            end: 0.0,
             notes: notes.collect(),
             controls: Vec::new(),
         }

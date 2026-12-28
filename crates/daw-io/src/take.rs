@@ -6,6 +6,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -55,22 +56,49 @@ pub(crate) struct Anchor {
     pub position: u64,
 }
 
+/// Déplie les repères d'une boucle de `looped` échantillons : chaque passage suit
+/// le précédent, au lieu de revenir en arrière.
+pub(crate) fn unroll(anchors: &mut [Anchor], looped: Option<u64>, sample_rate: u32) {
+    let Some(length) = looped.filter(|length| *length > 0) else {
+        return;
+    };
+    let mut turns = 0;
+    let mut last: Option<Anchor> = None;
+    for anchor in anchors {
+        if let Some(last) = last {
+            let elapsed = (anchor.heard as f64 - last.heard as f64) / 1.0e9;
+            let expected = last.position as f64 + elapsed * f64::from(sample_rate);
+            // Le nombre de tours qui rend l'avance la plus plausible.
+            let passed = (expected - anchor.position as f64) / length as f64;
+            turns = turns.max(passed.round() as u64);
+        }
+        anchor.position += turns * length;
+        last = Some(*anchor);
+    }
+}
+
 pub(crate) struct TakeSource {
     pub feed: Arc<Mutex<Feed>>,
     pub capturing: Arc<AtomicBool>,
     pub anchors: Arc<Mutex<Consumer<Anchor>>>,
+    /// Canaux entrelacés dans `feed`.
     pub channels: usize,
     pub input_rate: u32,
     pub output_rate: u32,
+    /// Durée de la boucle lue pendant la prise, en échantillons de la sortie.
+    pub looped: Option<u64>,
 }
 
 /// Prise terminée.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecordedTake {
-    pub path: PathBuf,
+    /// Un fichier par piste, dans l'ordre demandé. Tous ont la même place et la
+    /// même durée, à l'échantillon près.
+    pub paths: Vec<PathBuf>,
     /// Position sur la timeline du premier échantillon, en secondes ; négative
     /// si la capture a commencé avant le projet. `None` si les pilotes n'ont pas
-    /// donné de quoi la calculer.
+    /// donné de quoi la calculer. Dans une boucle, les passages se suivent dans le
+    /// fichier comme si la lecture n'était jamais revenue.
     pub start: Option<f64>,
     pub duration: f64,
     /// Durée perdue par le pilote ou le disque, remplacée par du silence.
@@ -87,8 +115,9 @@ pub struct Take {
 }
 
 impl Take {
+    /// `files` : fichiers à créer et canaux que chacun garde.
     pub(crate) fn start(
-        path: &Path,
+        files: Vec<(PathBuf, Range<usize>)>,
         source: TakeSource,
         on_finished: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
@@ -101,15 +130,15 @@ impl Take {
             while feed.samples.pop().is_ok() {}
             while anchors.pop().is_ok() {}
         }
-        let writer = TakeWriter::create(path, source.channels, source.input_rate)?;
+        let writer = TakeWriter::create(files, source.channels, source.input_rate)?;
         source.capturing.store(true, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, result) = channel();
         let receiving = Arc::new(AtomicBool::new(false));
-        let (stop_flag, path) = (Arc::clone(&stop), path.to_owned());
+        let stop_flag = Arc::clone(&stop);
         let receiving_flag = Arc::clone(&receiving);
         std::thread::spawn(move || {
-            let take = record(&path, writer, &source, &stop_flag, &receiving_flag);
+            let take = record(writer, &source, &stop_flag, &receiving_flag);
             source.capturing.store(false, Ordering::Release);
             // Rend les files avant d'annoncer la fin.
             drop(source);
@@ -152,7 +181,6 @@ impl Drop for Take {
 }
 
 fn record(
-    path: &Path,
     mut writer: TakeWriter,
     source: &TakeSource,
     stop: &AtomicBool,
@@ -182,7 +210,7 @@ fn record(
             interrupted = Some(error);
         } else if last_header.elapsed() >= HEADER_INTERVAL {
             last_header = Instant::now();
-            interrupted = writer.wav.flush().err().map(|error| error.to_string());
+            interrupted = writer.flush().err();
         }
         receiving.store(writer.frames > 0, Ordering::Relaxed);
         if finished || interrupted.is_some() {
@@ -196,26 +224,31 @@ fn record(
 
     let frames = writer.frames;
     let missing = writer.missing as f64 / f64::from(source.input_rate);
+    unroll(&mut anchors, source.looped, source.output_rate);
     let alignment = align(
         &writer.packets,
         &anchors,
         source.input_rate,
         source.output_rate,
     );
-    writer.wav.finalize().map_err(|error| error.to_string())?;
+    let paths = writer.finalize()?;
     if frames == 0 {
-        let _ = std::fs::remove_file(path);
+        for path in &paths {
+            let _ = std::fs::remove_file(path);
+        }
         return Err(interrupted.unwrap_or_else(|| "aucun son reçu de l'entrée audio".to_owned()));
     }
     let mut duration = frames as f64 / f64::from(source.input_rate);
     if let Some(alignment) = alignment
         && alignment.stretch != 1.0
     {
-        stretch_file(path, alignment.stretch)?;
+        for path in &paths {
+            stretch_file(path, alignment.stretch)?;
+        }
         duration *= alignment.stretch;
     }
     Ok(RecordedTake {
-        path: path.to_owned(),
+        paths,
         start: alignment.map(|alignment| alignment.start),
         duration,
         missing,
@@ -223,9 +256,39 @@ fn record(
     })
 }
 
-struct TakeWriter {
+/// Fichier d'une piste.
+struct TrackFile {
+    path: PathBuf,
     wav: WavWriter<BufWriter<File>>,
+    /// Canaux gardés parmi ceux de l'entrée.
+    channels: Range<usize>,
+}
+
+impl TrackFile {
+    fn create(path: PathBuf, channels: Range<usize>, sample_rate: u32) -> Result<Self, String> {
+        // `create_new` : n'écrase jamais une prise existante.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        let spec = wav_spec(channels.len(), sample_rate);
+        let wav = WavWriter::new(BufWriter::new(file), spec).map_err(|error| error.to_string())?;
+        Ok(Self {
+            path,
+            wav,
+            channels,
+        })
+    }
+}
+
+/// Répartit l'entrée entre les fichiers des pistes, tous de même longueur.
+struct TakeWriter {
+    files: Vec<TrackFile>,
+    /// Canaux de l'entrée.
     channels: usize,
+    /// Tampon en cours de répartition.
+    buffer: Vec<f32>,
     sample_rate: u32,
     frames: u64,
     missing: u64,
@@ -237,18 +300,29 @@ struct TakeWriter {
 }
 
 impl TakeWriter {
-    fn create(path: &Path, channels: usize, sample_rate: u32) -> Result<Self, String> {
-        // `create_new` : n'écrase jamais une prise existante.
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|error| error.to_string())?;
-        let spec = wav_spec(channels, sample_rate);
-        let wav = WavWriter::new(BufWriter::new(file), spec).map_err(|error| error.to_string())?;
+    /// Tous les fichiers, ou aucun.
+    fn create(
+        wanted: Vec<(PathBuf, Range<usize>)>,
+        channels: usize,
+        sample_rate: u32,
+    ) -> Result<Self, String> {
+        let mut files: Vec<TrackFile> = Vec::with_capacity(wanted.len());
+        for (path, kept) in wanted {
+            match TrackFile::create(path, kept, sample_rate) {
+                Ok(file) => files.push(file),
+                Err(error) => {
+                    for TrackFile { path, wav, .. } in files {
+                        drop(wav);
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+            }
+        }
         Ok(Self {
-            wav,
+            files,
             channels,
+            buffer: Vec::new(),
             sample_rate,
             frames: 0,
             missing: 0,
@@ -266,9 +340,33 @@ impl TakeWriter {
                 .samples
                 .read_chunk(count)
                 .map_err(|_| "file de capture incohérente".to_owned())?;
-            self.write(chunk.into_iter())?;
+            let mut buffer = std::mem::take(&mut self.buffer);
+            buffer.clear();
+            buffer.extend(chunk);
+            let written = self.write(&buffer);
+            self.buffer = buffer;
+            written?;
         }
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        let mut files = self.files.iter_mut();
+        files
+            .try_for_each(|file| file.wav.flush())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Termine tous les fichiers et renvoie leurs chemins.
+    fn finalize(self) -> Result<Vec<PathBuf>, String> {
+        let files = self.files.into_iter().map(|file| {
+            let finalized = file.wav.finalize();
+            finalized.map_err(|error| error.to_string())?;
+            Ok(file.path)
+        });
+        // Un échec n'empêche pas de terminer les autres.
+        let files: Vec<Result<_, String>> = files.collect();
+        files.into_iter().collect()
     }
 
     /// Comble par du silence ce que le pilote ou une file pleine a perdu, pour
@@ -286,17 +384,36 @@ impl TakeWriter {
         }
         let lost = (gap / 1.0e9 * f64::from(self.sample_rate)).round() as u64;
         self.missing += lost;
-        self.write(std::iter::repeat_n(0.0, lost as usize * self.channels))
+        self.make_room(lost)?;
+        for file in &mut self.files {
+            for _ in 0..lost * file.channels.len() as u64 {
+                write_sample(&mut file.wav, 0.0).map_err(|error| error.to_string())?;
+            }
+        }
+        self.frames += lost;
+        Ok(())
     }
 
-    fn write(&mut self, samples: impl ExactSizeIterator<Item = f32>) -> Result<(), String> {
-        let frames = (samples.len() / self.channels) as u64;
-        let bytes = (self.frames + frames) * self.channels as u64 * u64::from(BITS / 8);
-        if bytes > MAX_BYTES {
+    /// Vérifie que `frames` de plus tiennent dans chaque fichier.
+    fn make_room(&self, frames: u64) -> Result<(), String> {
+        let widest = self.files.iter().map(|file| file.channels.len()).max();
+        let frame_bytes = widest.unwrap_or(0) as u64 * u64::from(BITS / 8);
+        if (self.frames + frames) * frame_bytes > MAX_BYTES {
             return Err("taille maximale d'un fichier WAV atteinte (4 Go)".to_owned());
         }
-        for sample in samples {
-            write_sample(&mut self.wav, sample).map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// `samples` : tous les canaux de l'entrée, entrelacés.
+    fn write(&mut self, samples: &[f32]) -> Result<(), String> {
+        let frames = (samples.len() / self.channels) as u64;
+        self.make_room(frames)?;
+        for file in &mut self.files {
+            for frame in samples.chunks_exact(self.channels) {
+                for sample in &frame[file.channels.clone()] {
+                    write_sample(&mut file.wav, *sample).map_err(|error| error.to_string())?;
+                }
+            }
         }
         self.frames += frames;
         Ok(())
@@ -505,6 +622,29 @@ mod tests {
     }
 
     #[test]
+    fn the_passes_of_a_loop_follow_each_other_in_the_file() {
+        // Départ à 3 s, puis boucle de 0,7 s entre 3,1 et 3,8 s.
+        let (start, length) = (148_800, 33_600);
+        let mut looped = anchors(10, 48_000.0);
+        let straight = looped.clone();
+        for anchor in &mut looped {
+            if anchor.position >= start + length {
+                anchor.position = start + (anchor.position - start) % length;
+            }
+        }
+        unroll(&mut looped, Some(length), RATE);
+        for (found, expected) in looped.iter().zip(&straight) {
+            assert_eq!(found.position, expected.position);
+        }
+        let found = align(&packets(9.0, 0.2, 1.0), &looped, RATE, RATE).unwrap();
+        assert!((found.start - 2.8).abs() < 0.0005, "{found:?}");
+        assert_eq!(found.stretch, 1.0);
+        // Sans boucle, rien ne bouge.
+        unroll(&mut looped, None, RATE);
+        assert_eq!(looped[0].position, straight[0].position);
+    }
+
+    #[test]
     fn an_hour_with_two_clocks_stays_in_place() {
         // 80 millionièmes d'écart : 0,29 s de décalage en une heure sans correction.
         let speed = 1.000_08;
@@ -522,12 +662,12 @@ mod tests {
         let path = temp("etirement");
         let wave = |time: f64| (time * 440.0 * std::f64::consts::TAU).sin() as f32 * 0.5;
         for (stretch, length) in [(1.000_5, 200_100), (0.999_5, 199_900)] {
-            let mut writer = TakeWriter::create(&path, 2, RATE).unwrap();
+            let mut writer = TakeWriter::create(vec![(path.clone(), 0..2)], 2, RATE).unwrap();
             let samples: Vec<f32> = (0..200_000)
                 .flat_map(|i| [wave(f64::from(i) / 48_000.0), 0.25])
                 .collect();
-            writer.write(samples.into_iter()).unwrap();
-            writer.wav.finalize().unwrap();
+            writer.write(&samples).unwrap();
+            writer.finalize().unwrap();
             stretch_file(&path, stretch).unwrap();
             let output = read(&path);
             std::fs::remove_file(&path).unwrap();
@@ -547,7 +687,7 @@ mod tests {
         capturing: Arc<AtomicBool>,
     }
 
-    fn source() -> (Driver, TakeSource) {
+    fn source(channels: usize) -> (Driver, TakeSource) {
         let (packet_tx, packets) = RingBuffer::new(1_000);
         let (sample_tx, samples) = RingBuffer::new(500_000);
         let (anchor_tx, anchor_rx) = RingBuffer::new(1_000);
@@ -562,21 +702,29 @@ mod tests {
             feed: Arc::new(Mutex::new(Feed { packets, samples })),
             capturing,
             anchors: Arc::new(Mutex::new(anchor_rx)),
-            channels: 1,
+            channels,
             input_rate: RATE,
             output_rate: RATE,
+            looped: None,
         };
         (driver, source)
     }
 
     #[test]
     fn a_whole_take_is_written_and_lost_buffers_become_silence() {
-        let (mut driver, source) = source();
+        // Trois canaux : le deuxième sur une piste, les deux autres sur deux autres.
+        let (mut driver, source) = source(3);
         let path = temp("prise");
+        let others = [temp("prise-2"), temp("prise-3")];
+        let files = vec![
+            (path.clone(), 1..2),
+            (others[0].clone(), 0..1),
+            (others[1].clone(), 1..3),
+        ];
         // Reste d'une prise précédente : ignoré.
         driver.samples.push(0.9).unwrap();
         let (sender, finished) = channel();
-        let take = Take::start(&path, source, move || sender.send(()).unwrap()).unwrap();
+        let take = Take::start(files, source, move || sender.send(()).unwrap()).unwrap();
         assert!(driver.capturing.load(Ordering::Acquire));
         for anchor in anchors(2, 48_000.0) {
             driver.anchors.push(anchor).unwrap();
@@ -587,7 +735,9 @@ mod tests {
                 continue;
             }
             for _ in 0..480 {
-                driver.samples.push(0.5).unwrap();
+                for sample in [0.1, 0.5, 0.3] {
+                    driver.samples.push(sample).unwrap();
+                }
             }
             let packet = Packet {
                 captured,
@@ -599,7 +749,19 @@ mod tests {
         finished.recv_timeout(Duration::from_secs(5)).unwrap();
         let recorded = take.poll().unwrap().unwrap();
         let samples = read(&path);
-        std::fs::remove_file(&path).unwrap();
+        let [first, pair] = [read(&others[0]), read(&others[1])];
+        for path in [&path, &others[0], &others[1]] {
+            std::fs::remove_file(path).unwrap();
+        }
+        // Les pistes sont calées entre elles à l'échantillon près.
+        assert_eq!(
+            (first.len(), pair.len()),
+            (samples.len(), samples.len() * 2)
+        );
+        assert_eq!(recorded.paths, [path, others[0].clone(), others[1].clone()]);
+        assert!((first[23_999] - 0.1).abs() < 1.0e-6);
+        assert!((pair[47_998] - 0.5).abs() < 1.0e-6);
+        assert!((pair[47_999] - 0.3).abs() < 1.0e-6);
 
         assert!(take.is_receiving());
         assert!(!driver.capturing.load(Ordering::Acquire));
@@ -618,10 +780,16 @@ mod tests {
     #[test]
     fn takes_never_overwrite_and_empty_ones_vanish() {
         let path = temp("vide");
-        let (_driver, first) = source();
-        let take = Take::start(&path, first, || {}).unwrap();
-        let (_driver, second) = source();
-        assert!(Take::start(&path, second, || {}).is_err());
+        let files = || vec![(path.clone(), 0..1)];
+        let (_driver, first) = source(1);
+        let take = Take::start(files(), first, || {}).unwrap();
+        let (_driver, second) = source(1);
+        // Un seul nom pris, et aucun fichier n'est créé.
+        let free = temp("libre");
+        let mut both = files();
+        both.insert(0, (free.clone(), 0..1));
+        assert!(Take::start(both, second, || {}).is_err());
+        assert!(!free.exists() && path.exists());
         take.stop();
         let result = loop {
             if let Some(result) = take.poll() {

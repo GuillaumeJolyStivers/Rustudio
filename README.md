@@ -16,7 +16,11 @@ mixage, effets, plugins CLAP et enregistrement.
   sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
 - **Enregistrement** : micro, avec mesure et compensation de la latence, écoute à travers
-  la piste armée, et décompte d'une mesure.
+  la dernière piste armée, et décompte d'une mesure. Plusieurs pistes à la fois : clic droit
+  sur R pour choisir l'entrée de chacune.
+- **Prises** : en boucle, chaque passage est gardé. Sous la piste, glissez sur une prise pour
+  la choisir à cet endroit ; les joints sont fondus. Enregistrer sur un clip audio garde
+  l'ancien comme prise. « Punch » n'enregistre que dans la région de la règle.
 - **Périphériques** : choix de la sortie, de l'entrée, de ses canaux et du tampon, sans
   redémarrer.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
@@ -40,7 +44,7 @@ mixage, effets, plugins CLAP et enregistrement.
 
 ### Reste à valider
 
-- Une prise micro d'une heure.
+- Une prise micro d'une heure, et une interface audio à plus de deux entrées.
 - Des plugins CLAP du commerce : seuls des plugins de test ont été essayés.
 - Un vrai clavier MIDI : les tests utilisent un clavier simulé.
 
@@ -84,8 +88,9 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Touche | Action |
 |---|---|
 | Espace | Lecture, pause |
-| R | Enregistrer sur la piste armée |
+| R | Enregistrer sur les pistes armées |
 | L / Ctrl+L | Activer la boucle / boucler sur la sélection |
+| P | N'enregistrer que dans la région de la boucle |
 | M | Métronome |
 | Maj+M | Poser un repère à la tête de lecture |
 | Ctrl+← / Ctrl+→ | Repère précédent / suivant |

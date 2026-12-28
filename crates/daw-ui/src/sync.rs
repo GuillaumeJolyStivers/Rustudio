@@ -57,6 +57,27 @@ impl EngineSync {
         }
     }
 
+    /// Fait taire une piste audio dans `place`, le temps de l'y enregistrer. La
+    /// prochaine mise à jour, une fois la prise posée, lui rend ses clips.
+    pub fn mute_part<E>(
+        &mut self,
+        project: &Project,
+        index: usize,
+        place: &Range<f64>,
+        media: &Media,
+        mut send: impl FnMut(Command) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let Some(track) = project.tracks.get(index).filter(|t| t.frozen.is_none()) else {
+            return Ok(());
+        };
+        let kept = track.without(place);
+        if kept.clips != track.clips {
+            send(playlist_command(index, &kept, media, self.sample_rate))?;
+            self.tracks[index].settings.clips = kept.clips;
+        }
+        Ok(())
+    }
+
     /// Envoie les différences. `settled` est faux pendant un geste :
     /// les clips attendent, car changer le contenu d'une piste interrompt
     /// brièvement le son, et la boucle aussi, car elle pourrait éjecter la lecture. Si l'envoi
@@ -242,11 +263,7 @@ fn automation_command(strip: Strip, curves: &[AutomationLane]) -> Command {
 }
 
 fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32) -> Command {
-    let regions: Vec<_> = track
-        .clips
-        .iter()
-        .filter_map(|clip| Some(clip.region(media.get(&clip.source)?)))
-        .collect();
+    let regions = track.regions(media);
     let clips = track.clips.iter();
     let notes: Vec<_> = clips
         .flat_map(|clip| clip.placed_notes(sample_rate))
@@ -428,6 +445,41 @@ mod tests {
         // Piste supprimée : son emplacement redevient neutre.
         project.tracks.clear();
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+    }
+
+    #[test]
+    fn a_replaced_part_is_silent_until_the_take_is_placed() {
+        let mut media = Media::default();
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![0.5; 96_000]), 48_000);
+        media.insert(Path::new("clip.wav"), audio);
+        let project = project(vec![vec![clip(1, 0.0, 2.0)]]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        let mut sent = Vec::new();
+        let mut mute = |place: Range<f64>, sync: &mut EngineSync| {
+            sync.mute_part(&project, 0, &place, &media, |command| {
+                sent.push(command);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            std::mem::take(&mut sent)
+        };
+        // Rien à taire là : rien n'est interrompu.
+        assert!(mute(3.0..4.0, &mut sync).is_empty());
+        let commands = mute(0.5..1.0, &mut sync);
+        let mut heard = Vec::new();
+        render_offline(48_000, commands, 1.0, |left, _| {
+            heard.extend_from_slice(left);
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(
+            (heard[12_000], heard[36_000], heard[60_000]),
+            (0.5, 0.0, 0.5)
+        );
+        // Pendant la prise, la piste reste ainsi ; après, elle retrouve ses clips.
+        assert!(changes(&mut sync, &project, &media, false).is_empty());
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
     }
 
     #[test]

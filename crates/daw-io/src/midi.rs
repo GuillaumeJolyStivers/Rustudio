@@ -15,7 +15,7 @@ use rtrb::Consumer;
 
 use crate::keys::{KeyEvent, Keys};
 use crate::output::AudioOutput;
-use crate::take::Anchor;
+use crate::take::{Anchor, unroll};
 
 const CLIENT: &str = "Rustudio";
 /// Cadence de recherche des claviers branchés ou débranchés.
@@ -188,11 +188,17 @@ impl MidiInputs {
             .map(|port| (port.name.as_str(), port.connection.is_some()))
     }
 
-    /// Commence à noter ce qui est joué. `output` date la lecture.
-    pub fn start_take(&self, output: &AudioOutput) -> Result<NoteTake, String> {
+    /// Commence à noter ce qui est joué. `output` date la lecture. `looped` :
+    /// durée de la boucle lue pendant la prise, en échantillons.
+    pub fn start_take(
+        &self,
+        output: &AudioOutput,
+        looped: Option<u64>,
+    ) -> Result<NoteTake, String> {
         let clock = (Instant::now(), output.now());
-        let anchors = Arc::clone(&output.anchors);
-        NoteTake::start(&self.router, anchors, clock, output.info().sample_rate)
+        let anchors = Arc::clone(&output.note_anchors);
+        let sample_rate = output.info().sample_rate;
+        NoteTake::start(&self.router, anchors, clock, sample_rate, looped)
     }
 }
 
@@ -218,6 +224,8 @@ pub struct RecordedControl {
 pub struct Performance {
     pub notes: Vec<RecordedNote>,
     pub controls: Vec<RecordedControl>,
+    /// Position entendue à l'arrêt ; 0 si rien n'a été lu.
+    pub end: f64,
 }
 
 /// Enregistrement de notes en cours. Le détruire l'abandonne.
@@ -231,6 +239,7 @@ pub struct NoteTake {
     /// Le même instant sur l'horloge du système et sur celle du flux audio.
     clock: (Instant, u64),
     sample_rate: u32,
+    looped: Option<u64>,
 }
 
 impl NoteTake {
@@ -239,6 +248,7 @@ impl NoteTake {
         feed: Arc<Mutex<Consumer<Anchor>>>,
         clock: (Instant, u64),
         sample_rate: u32,
+        looped: Option<u64>,
     ) -> Result<Self, String> {
         {
             // Oublie les repères d'avant la prise.
@@ -261,6 +271,7 @@ impl NoteTake {
             anchors: Vec::new(),
             clock,
             sample_rate,
+            looped,
         })
     }
 
@@ -274,11 +285,13 @@ impl NoteTake {
     }
 
     /// Termine la prise, commencée à la position `from` en secondes. Les touches
-    /// encore enfoncées s'arrêtent maintenant.
+    /// encore enfoncées s'arrêtent maintenant. Dans une boucle, chaque passage est
+    /// daté à la suite du précédent, comme si la lecture n'était jamais revenue.
     pub fn finish(mut self, from: f64) -> Performance {
         let stopped = Instant::now();
         lock(&self.router).take = None;
         self.poll();
+        unroll(&mut self.anchors, self.looped, self.sample_rate);
         let mut recorded = Vec::new();
         let mut controls = Vec::new();
         // Dernière position de chaque molette avant le début.
@@ -326,9 +339,11 @@ impl NoteTake {
             }
         }
         controls.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let end = self.anchors.last().map_or(0, |anchor| anchor.position);
         Performance {
             notes: recorded,
             controls,
+            end: end as f64 / f64::from(self.sample_rate),
         }
     }
 
@@ -467,8 +482,13 @@ mod tests {
         }
 
         fn take(&self) -> NoteTake {
+            self.looped_take(None)
+        }
+
+        fn looped_take(&self, looped: Option<u64>) -> NoteTake {
             let clock = (self.origin, 0);
-            NoteTake::start(&self.router, Arc::clone(&self.feed), clock, RATE).unwrap()
+            let feed = Arc::clone(&self.feed);
+            NoteTake::start(&self.router, feed, clock, RATE, looped).unwrap()
         }
     }
 
@@ -543,6 +563,36 @@ mod tests {
         };
         let replayed = first(&replay.output, 1.15);
         assert!((replayed - 1.234_5).abs() < 0.002, "{replayed}");
+    }
+
+    #[test]
+    fn every_pass_of_a_loop_follows_the_previous_one() {
+        let mut studio = Studio::new();
+        // Une boucle de 0,75 s, entre 0,5 et 1,25 s.
+        studio.send(Command::SetLoop(Some(24_000..60_000)));
+        studio.send(Command::SetRecording(true));
+        studio.send(Command::Play);
+        let mut take = studio.looped_take(Some(36_000));
+        // Au même endroit de quatre passages : juste avant et juste après le retour.
+        let times: Vec<f64> = (0..4)
+            .map(|pass| 0.75 * f64::from(pass))
+            .flat_map(|shift| [0.51 + shift, 1.24 + shift])
+            .collect();
+        for time in &times {
+            studio.render_until(time + DELAY);
+            let at = studio.at(time + DELAY);
+            studio.keyboard.receive(&[0x90, 60, 100], at);
+            studio.keyboard.receive(&[0x80, 60, 0], at);
+        }
+        studio.render_until(4.0);
+        take.poll();
+        let played = take.finish(0.0);
+        assert!((played.end - 4.0).abs() < 0.02, "{}", played.end);
+        let notes = played.notes;
+        assert_eq!(notes.len(), times.len());
+        for (note, time) in notes.iter().zip(times) {
+            assert!((note.start - time).abs() < 0.001, "{note:?} {time}");
+        }
     }
 
     #[test]

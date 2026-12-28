@@ -2,6 +2,8 @@
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
+use std::ops::Range;
 
 use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
@@ -31,6 +33,8 @@ const MARKER_HEIGHT: f32 = 17.0;
 const MARKER_WIDTH: f32 = 160.0;
 const MARKER: Color32 = Color32::from_rgb(80, 150, 200);
 const LANE_HEIGHT: f32 = 96.0;
+/// Ligne d'une prise, sous sa piste.
+const TAKE_HEIGHT: f32 = 34.0;
 const FROZEN: Color32 = Color32::from_rgb(120, 190, 235);
 const CLIP_HEADER: f32 = 16.0;
 /// Largeur de la zone de rognage à chaque bord d'un clip.
@@ -71,8 +75,8 @@ pub struct Playback {
     pub playing: bool,
     /// En secondes.
     pub playhead: f64,
-    /// Début de la prise en cours sur la piste armée.
-    pub recording_from: Option<f64>,
+    /// Partie que l'enregistrement en cours couvre, vide tant qu'il n'a rien gardé.
+    pub recording: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -193,7 +197,14 @@ impl LoopDrag {
         match self.kind {
             LoopDragKind::Create => {
                 // Un geste plus court qu'un temps garde l'ancienne boucle.
-                LoopRange::between(place(self.grabbed), place(time)).unwrap_or(self.original)
+                let range = LoopRange::between(place(self.grabbed), place(time));
+                let punch = self.original.punch;
+                range.map_or(self.original, |range| LoopRange {
+                    punch,
+                    // Tracer la région où enregistrer ne lance pas de boucle.
+                    enabled: !punch || self.original.enabled,
+                    ..range
+                })
             }
             LoopDragKind::Move => {
                 let shift = (place(start + moved) - start).max(-start);
@@ -213,6 +224,23 @@ impl LoopDrag {
             },
         }
     }
+}
+
+/// Geste sur la ligne d'une prise, pour la choisir à cet endroit.
+struct Swipe {
+    track: usize,
+    take: usize,
+    from: f64,
+}
+
+/// Ce que le menu d'un clip demande pour ses prises.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TakeEdit {
+    Choose(usize),
+    /// Montre ou masque toutes les prises de la piste.
+    Unfold,
+    /// Ne garde que les prises choisies.
+    Flatten,
 }
 
 /// Rectangle de sélection en cours, ancré au contenu et non à l'écran.
@@ -245,9 +273,21 @@ pub struct Timeline {
     pub curves: Curves,
     /// Haut de la première piste à l'image précédente, défilement compris.
     rows_top: f32,
+    /// Haut de chaque piste sous `rows_top`, puis le bas de la dernière.
+    tops: Vec<f32>,
     pub selected: Selection,
-    /// Piste qui recevra la prochaine prise.
-    pub armed: Option<usize>,
+    /// Pistes qui recevront la prochaine prise, dans l'ordre où elles ont été armées.
+    /// Une seule piste MIDI à la fois : les claviers n'en jouent qu'une.
+    pub armed: Vec<usize>,
+    /// Pistes dont les prises sont montrées.
+    pub unfolded: BTreeSet<usize>,
+    /// Canaux de la dernière entrée ouverte ; 0 si aucune.
+    pub inputs: u16,
+    swipe: Option<Swipe>,
+    /// Prise à jouer : piste, place et rang.
+    picked: Option<(usize, Range<f64>, usize)>,
+    /// Clip et réglage demandé dans son menu.
+    take_edit: Option<(u64, TakeEdit)>,
     /// Clip MIDI à ouvrir dans l'éditeur de notes.
     pub opened: Option<u64>,
     /// Double-clic dans le vide : piste et instant.
@@ -276,8 +316,14 @@ impl Timeline {
             point_drag: None,
             curves: Curves::new(),
             rows_top: 0.0,
+            tops: Vec::new(),
             selected: Selection::new(),
-            armed: None,
+            armed: Vec::new(),
+            unfolded: BTreeSet::new(),
+            inputs: 0,
+            swipe: None,
+            picked: None,
+            take_edit: None,
             opened: None,
             blank: None,
             moving: None,
@@ -336,6 +382,47 @@ impl Timeline {
         self.playhead_was_visible = (0.0..=self.width).contains(&position);
     }
 
+    /// Hauteur d'une piste, avec ses prises si elles sont dépliées.
+    fn track_height(&self, project: &Project, index: usize) -> f32 {
+        let takes = if self.unfolded.contains(&index) {
+            project.tracks[index].take_count()
+        } else {
+            0
+        };
+        LANE_HEIGHT + takes as f32 * TAKE_HEIGHT
+    }
+
+    fn measure_rows(&mut self, project: &Project) {
+        self.unfolded.retain(|index| {
+            let track = project.tracks.get(*index);
+            track.is_some_and(|track| track.has_takes())
+        });
+        self.tops.clear();
+        let mut top = 0.0;
+        self.tops.push(top);
+        for index in 0..project.tracks.len() {
+            top += self.track_height(project, index);
+            self.tops.push(top);
+        }
+    }
+
+    /// Rang de la piste à cette hauteur ; au moins leur nombre sous la dernière.
+    fn row_at(&self, y: f32) -> usize {
+        let y = y - self.rows_top;
+        self.tops.partition_point(|top| *top <= y).saturating_sub(1)
+    }
+
+    /// Arme ou désarme une piste.
+    pub fn arm(&mut self, project: &Project, index: usize, armed: bool) {
+        let midi = |index: &usize| project.tracks.get(*index).is_some_and(|t| t.is_midi());
+        let replaced = armed && midi(&index);
+        self.armed
+            .retain(|other| *other != index && !(replaced && midi(other)));
+        if armed {
+            self.armed.push(index);
+        }
+    }
+
     /// Dessine la timeline et renvoie la position demandée pour la lecture.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -356,6 +443,7 @@ impl Timeline {
         self.width = f64::from(lanes.width().max(1.0));
         self.navigate(ui, lanes);
         self.follow(playback);
+        self.measure_rows(project);
         self.apply_drag(ui, lanes, project, media);
         // Annuler ou supprimer une piste a pu faire disparaître des clips.
         self.selected.retain(|id| project.find(*id).is_some());
@@ -379,7 +467,7 @@ impl Timeline {
         {
             seek = Some(self.time(ruler, pointer.x));
         }
-        if playback.recording_from.is_none() {
+        if playback.recording.is_none() {
             if ruler_response.secondary_clicked()
                 && let Some(pointer) = ruler_response.interact_pointer_pos()
             {
@@ -402,19 +490,19 @@ impl Timeline {
             .show(ui, |ui| {
                 self.rows_top = ui.cursor().top();
                 for (index, meter) in meters.iter().enumerate().take(project.tracks.len()) {
-                    let (row, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), LANE_HEIGHT),
-                        Sense::hover(),
-                    );
-                    if !ui.is_rect_visible(row) {
+                    let height = self.track_height(project, index);
+                    let size = vec2(ui.available_width(), height);
+                    let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
+                    if !ui.is_rect_visible(whole) {
                         continue;
                     }
+                    let row = whole.with_max_y(whole.top() + LANE_HEIGHT);
                     let split = row.left() + STRIP_WIDTH;
                     let builder = UiBuilder::new()
                         .id_salt(("strip", index))
                         .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
                     // `new_child` n'alloue rien : la place est déjà réservée.
-                    let mut armed = self.armed == Some(index);
+                    let mut armed = self.armed.contains(&index);
                     let was_armed = armed;
                     let strip_ui = &mut ui.new_child(builder);
                     let mut panel = Panel {
@@ -422,31 +510,42 @@ impl Timeline {
                         curves: &mut self.curves,
                         editing: &mut *editing,
                         playhead: playback.playhead,
+                        inputs: self.inputs,
+                        takes: project.tracks[index]
+                            .has_takes()
+                            .then(|| self.unfolded.contains(&index)),
                     };
                     let action =
                         strip::show(strip_ui, project, index, meter, &mut armed, &mut panel);
                     chosen = action.map(|action| (index, action)).or(chosen);
                     if armed != was_armed {
-                        // Une seule entrée audio, donc une seule piste armée.
-                        self.armed = armed.then_some(index);
+                        self.arm(project, index, armed);
                     }
                     let lane = row.with_min_x(split);
                     seek = self.lane(ui, lane, index, project, media, &beats).or(seek);
                     self.curve(ui, lane, project, Strip::Track(index));
-                    if let Some(from) = playback.recording_from
-                        && self.armed == Some(index)
+                    self.take_lanes(
+                        ui,
+                        whole.with_min_y(row.bottom()),
+                        index,
+                        project,
+                        media,
+                        &beats,
+                    );
+                    if let Some((from, to)) = playback.recording
+                        && self.armed.contains(&index)
                     {
                         let take = lane
                             .shrink2(vec2(0.0, 4.0))
                             .with_min_x(self.x(lane, from))
-                            .with_max_x(self.x(lane, playback.playhead));
+                            .with_max_x(self.x(lane, to));
                         if take.is_positive() {
                             ui.painter_at(lane)
                                 .rect_filled(take, 4, RECORDING.gamma_multiply(0.4));
                         }
                     }
                     let line = ui.visuals().widgets.noninteractive.bg_stroke;
-                    ui.painter().hline(row.x_range(), row.bottom(), line);
+                    ui.painter().hline(whole.x_range(), whole.bottom(), line);
                 }
                 moved = self.drag_track(ui, project.tracks.len());
                 for index in 0..project.buses.len() {
@@ -462,6 +561,10 @@ impl Timeline {
             });
         let rows = lanes.with_min_y(ruler.bottom());
         self.apply_marquee(ui, rows, project);
+        self.apply_swipe(ui, rows, &map);
+        if let Some((track, place, take)) = self.picked.take() {
+            project.choose_take(track, place, take);
+        }
         self.paint_loop_region(ui, rows, project.loop_range);
         for marker in &project.markers {
             let line = Stroke::new(1.0, MARKER.gamma_multiply(0.6));
@@ -470,6 +573,23 @@ impl Timeline {
         }
         if let Some(edit) = self.level_edit.take() {
             project.edit_levels(&self.selected, edit, media);
+        }
+        if let Some((id, edit)) = self.take_edit.take()
+            && let Some((track, index)) = project.find(id)
+        {
+            match edit {
+                TakeEdit::Choose(take) => {
+                    let clip = &project.tracks[track].clips[index];
+                    project.choose_take(track, clip.start..clip.end(), take);
+                }
+                TakeEdit::Unfold => self.toggle_takes(track),
+                TakeEdit::Flatten => {
+                    let clips = project.tracks.iter_mut().flat_map(|track| &mut track.clips);
+                    for clip in clips.filter(|clip| self.selected.contains(&clip.id)) {
+                        clip.flatten();
+                    }
+                }
+            }
         }
         if let Some((track, time)) = self.blank.take() {
             // Une mesure, celle où l'on a cliqué.
@@ -493,6 +613,7 @@ impl Timeline {
             Some((index, TrackAction::MoveDown)) => moved = Some((index, index + 1)),
             Some((index, TrackAction::Freeze)) => self.freeze = Some((index, true)),
             Some((index, TrackAction::Thaw)) => self.freeze = Some((index, false)),
+            Some((index, TrackAction::Takes)) => self.toggle_takes(index),
             None => {}
         }
         if let Some((from, to)) = moved {
@@ -539,7 +660,14 @@ impl Timeline {
             .filter_map(|(old, shown)| Some((strip(old)?, shown)))
             .collect();
         *editing = editing.and_then(strip);
-        self.armed = self.armed.and_then(&new);
+        self.armed = self.armed.iter().copied().filter_map(&new).collect();
+        self.unfolded = self.unfolded.iter().copied().filter_map(&new).collect();
+    }
+
+    fn toggle_takes(&mut self, track: usize) {
+        if !self.unfolded.remove(&track) {
+            self.unfolded.insert(track);
+        }
     }
 
     /// Montre où irait la piste tirée. Au relâchement, renvoie son rang et le nouveau.
@@ -548,8 +676,10 @@ impl Timeline {
         let (pointer, down) =
             ui.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
         let pointer = pointer?;
-        let place = ((pointer.y - self.rows_top) / LANE_HEIGHT).round();
-        let place = (place.max(0.0) as usize).min(count);
+        let distance = |top: &f32| (self.rows_top + top - pointer.y).abs();
+        let tops = self.tops.iter().take(count + 1).enumerate();
+        let nearest = tops.min_by(|a, b| distance(a.1).total_cmp(&distance(b.1)));
+        let place = nearest.map_or(from, |(place, _)| place);
         if !down {
             self.moving = None;
             let to = if place > from { place - 1 } else { place };
@@ -565,7 +695,7 @@ impl Timeline {
             ui.ctx().request_repaint();
         }
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        let y = self.rows_top + place as f32 * LANE_HEIGHT;
+        let y = self.rows_top + self.tops[place];
         ui.painter().hline(
             view.x_range(),
             y,
@@ -592,7 +722,7 @@ impl Timeline {
             let place = |time: f64| if free { time } else { map.snap(time, None) };
             if drag.kind == DragKind::Move {
                 let shift = place(drag.original.start + moved) - drag.original.start;
-                let row = ((pointer.y - self.rows_top) / LANE_HEIGHT).max(0.0) as isize;
+                let row = self.row_at(pointer.y) as isize;
                 drag.move_clips(project, &map, shift, row);
             } else if let Some(clip) = project.clip_mut(drag.original.id) {
                 let available = if clip.is_midi() {
@@ -750,17 +880,28 @@ impl Timeline {
             let region = bar
                 .with_min_x(self.x(bar, range.start))
                 .with_max_x(self.x(bar, range.end));
-            painter.rect_filled(region.shrink2(vec2(0.0, 2.0)), 3, loop_color(range));
+            let region = region.shrink2(vec2(0.0, 2.0));
+            painter.rect_filled(region, 3, loop_color(range));
+            if range.punch {
+                let strip = region.with_min_y(region.center().y);
+                painter.rect_filled(strip, 3, RECORDING);
+            }
         }
     }
 
     /// Assombrit ce qui est hors de la boucle active.
     fn paint_loop_region(&self, ui: &Ui, rows: Rect, range: LoopRange) {
-        if !range.enabled || !range.is_set() {
+        if !range.is_set() || !(range.enabled || range.punch) {
             return;
         }
         let painter = ui.painter_at(rows);
         let (left, right) = (self.x(rows, range.start), self.x(rows, range.end));
+        if !range.enabled {
+            for x in [left, right] {
+                painter.vline(x, rows.y_range(), Stroke::new(1.0, RECORDING));
+            }
+            return;
+        }
         let shade = Color32::from_black_alpha(28);
         for outside in [rows.with_max_x(left), rows.with_min_x(right)] {
             if outside.is_positive() {
@@ -816,7 +957,7 @@ impl Timeline {
             let area = Rect::from_two_pos(origin, pointer);
             self.selected = marquee.before.clone();
             for (index, track) in project.tracks.iter().enumerate() {
-                let top = self.rows_top + index as f32 * LANE_HEIGHT;
+                let top = self.rows_top + self.tops.get(index).copied().unwrap_or(0.0);
                 let row = lanes.with_min_y(top).with_max_y(top + LANE_HEIGHT);
                 for clip in &track.clips {
                     if self.clip_rect(row, clip).intersects(area) {
@@ -1140,6 +1281,122 @@ impl Timeline {
         seek
     }
 
+    /// Une ligne par prise sous la piste. Glisser sur une ligne fait jouer cette prise
+    /// à cet endroit, cliquer la fait jouer dans tout le morceau.
+    fn take_lanes(
+        &mut self,
+        ui: &Ui,
+        area: Rect,
+        index: usize,
+        project: &Project,
+        media: &Media,
+        beats: &[GridLine],
+    ) {
+        let track = &project.tracks[index];
+        let count = (area.height() / TAKE_HEIGHT).round() as usize;
+        let color = CLIP_COLORS[index % CLIP_COLORS.len()];
+        for take in 0..count {
+            let top = area.top() + take as f32 * TAKE_HEIGHT;
+            let row = area.with_min_y(top).with_max_y(top + TAKE_HEIGHT);
+            if !ui.is_rect_visible(row) {
+                continue;
+            }
+            ui.painter().text(
+                row.left_center() + vec2(16.0, 0.0),
+                Align2::LEFT_CENTER,
+                format!("Prise {}", take + 1),
+                FontId::proportional(12.0),
+                ui.visuals().text_color(),
+            );
+            let lane = row.with_min_x(row.left() + STRIP_WIDTH);
+            let id = ui.scope_id().with(("take", index, take));
+            let mut response = ui.interact(lane, id, Sense::click_and_drag());
+            if response.dragged_by(PointerButton::Middle) {
+                self.pan(f64::from(response.drag_delta().x));
+            }
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+            {
+                self.swipe = Some(Swipe {
+                    track: index,
+                    take,
+                    from: self.raw_time(lane, origin.x),
+                });
+            }
+            let pointer = response.interact_pointer_pos().or(response.hover_pos());
+            let under = pointer.map(|pointer| self.raw_time(lane, pointer.x));
+            let has_take = |clip: &&Clip| take < clip.takes.len();
+            let here =
+                track.clips.iter().filter(has_take).find(|clip| {
+                    under.is_some_and(|time| (clip.start..clip.end()).contains(&time))
+                });
+            if let Some(clip) = here {
+                if response.clicked() {
+                    self.picked = Some((index, clip.start..clip.end(), take));
+                }
+                response = response
+                    .on_hover_cursor(CursorIcon::Text)
+                    .on_hover_text("Glisser : jouer cette prise à cet endroit. Cliquer : dans tout le morceau. Alt : sans grille.");
+            }
+            let painter = self.grid(ui, lane, beats);
+            for clip in track.clips.iter().filter(has_take) {
+                let rect = Rect::from_x_y_ranges(
+                    self.x(lane, clip.start)..=self.x(lane, clip.end()),
+                    lane.top() + 2.0..=lane.bottom() - 2.0,
+                );
+                if !rect.intersects(lane) {
+                    continue;
+                }
+                let color = if clip.take == take {
+                    color
+                } else {
+                    Color32::from_gray(130)
+                };
+                let shown = clip.with_take(take);
+                let fill = color.gamma_multiply(if clip.take == take { 0.45 } else { 0.12 });
+                painter.rect_filled(rect, 3, fill);
+                // Pas de bandeau de titre ici.
+                let body = rect.with_min_y(rect.top() - CLIP_HEADER);
+                if let Some(audio) = media.get(&shown.source) {
+                    self.paint_waveform(&painter, lane, body, audio, &shown, color);
+                } else if shown.is_midi() {
+                    self.paint_notes(&painter, lane, body, &shown, color);
+                }
+            }
+            if let Some(swipe) = &self.swipe
+                && (swipe.track, swipe.take) == (index, take)
+                && let Some(place) = self.swiped(ui, lane, &project.tempo_map())
+            {
+                let marked = lane
+                    .with_min_x(self.x(lane, place.start))
+                    .with_max_x(self.x(lane, place.end));
+                let selection = ui.visuals().selection.bg_fill;
+                painter.rect_filled(marked, 0, selection.gamma_multiply(0.45));
+            }
+        }
+    }
+
+    /// Passage parcouru par le geste en cours sur une prise, aimanté aux temps.
+    fn swiped(&self, ui: &Ui, lane: Rect, map: &TempoMap) -> Option<Range<f64>> {
+        let (pointer, free) = ui.input(|input| (input.pointer.latest_pos(), input.modifiers.alt));
+        let from = self.swipe.as_ref()?.from;
+        let to = self.raw_time(lane, pointer?.x);
+        let place = |time: f64| if free { time } else { map.snap(time, None) }.max(0.0);
+        let place = place(from.min(to))..place(from.max(to));
+        (place.end - place.start >= MIN_CLIP_SECONDS).then_some(place)
+    }
+
+    /// Choisit la prise parcourue, au relâchement.
+    fn apply_swipe(&mut self, ui: &Ui, lanes: Rect, map: &TempoMap) {
+        if self.swipe.is_none() || ui.input(|input| input.pointer.primary_down()) {
+            return;
+        }
+        let place = self.swiped(ui, lanes, map);
+        if let (Some(swipe), Some(place)) = (self.swipe.take(), place) {
+            self.picked = Some((swipe.track, place, swipe.take));
+        }
+    }
+
     /// Bouts des fondus, en haut du clip. Aucun si le clip est trop étroit.
     fn fade_handles(&self, rect: Rect, clip: &Clip) -> Option<[Pos2; 2]> {
         let inset = EDGE_WIDTH;
@@ -1203,14 +1460,22 @@ impl Timeline {
                 DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
         }
-        if !clip.is_midi() {
+        if !(clip.is_midi() && clip.takes.is_empty()) {
             if response.secondary_clicked() && !self.selected.contains(&clip.id) {
                 self.select(clip.id, false);
             }
             // Un réglage du gain ne ferme pas le menu.
             Popup::context_menu(&response)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| self.level_edit = level_menu(ui, clip).or(self.level_edit));
+                .show(|ui| {
+                    if !clip.is_midi() {
+                        self.level_edit = level_menu(ui, clip).or(self.level_edit);
+                    }
+                    if !clip.takes.is_empty() {
+                        let edit = take_menu(ui, clip).map(|edit| (clip.id, edit));
+                        self.take_edit = edit.or(self.take_edit);
+                    }
+                });
         }
         if response.dragged_by(PointerButton::Middle) {
             self.pan(f64::from(response.drag_delta().x));
@@ -1284,6 +1549,9 @@ impl Timeline {
         }
         if clip.inverted {
             label.push_str("  inversé");
+        }
+        if !clip.takes.is_empty() {
+            label.push_str(&format!("  prise {}/{}", clip.take + 1, clip.takes.len()));
         }
         let mut label_color = ui.visuals().strong_text_color();
         let audio = media.get(&clip.source);
@@ -1394,6 +1662,10 @@ impl Timeline {
         let mut mesh = Mesh::default();
         for column in visible.left().floor() as i32..visible.right().ceil() as i32 {
             let x = column as f32;
+            if time_at(x) + clip.offset < 0.0 {
+                // La prise n'a pas encore commencé.
+                continue;
+            }
             let from = frame_at(x);
             let to = frame_at(x + 1.0).max(from + 1);
             if let Some(extent) = view.extent(from..to) {
@@ -1517,6 +1789,44 @@ fn level_menu(ui: &mut Ui, clip: &Clip) -> Option<LevelEdit> {
     edit
 }
 
+/// Prises d'un clip. Le choix vaut pour ce seul morceau.
+fn take_menu(ui: &mut Ui, clip: &Clip) -> Option<TakeEdit> {
+    let mut edit = None;
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.set_max_width(260.0);
+        ui.label("Prise");
+        for take in 0..clip.takes.len() {
+            let chosen = take == clip.take;
+            if ui
+                .selectable_label(chosen, (take + 1).to_string())
+                .clicked()
+            {
+                edit = Some(TakeEdit::Choose(take));
+            }
+        }
+    });
+    if ui
+        .button("Montrer ou masquer les prises")
+        .on_hover_text("Une ligne par prise, sous la piste")
+        .clicked()
+    {
+        edit = Some(TakeEdit::Unfold);
+        ui.close();
+    }
+    if ui
+        .button("Oublier les autres prises")
+        .on_hover_text(
+            "Garde ce qui est joué. Les fichiers restent dans le dossier des enregistrements.",
+        )
+        .clicked()
+    {
+        edit = Some(TakeEdit::Flatten);
+        ui.close();
+    }
+    edit
+}
+
 fn loop_color(range: LoopRange) -> Color32 {
     if range.enabled {
         LOOP
@@ -1537,13 +1847,14 @@ mod tests {
     use std::time::Instant;
 
     use crate::project::tests::{clip, project};
+    use crate::takes::Version;
     use daw_core::AudioClip;
     use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
 
     const STOPPED: Playback = Playback {
         playing: false,
         playhead: 0.0,
-        recording_from: None,
+        recording: None,
     };
 
     /// Vraie timeline dans un contexte egui sans fenêtre : 100 px/s, 120 BPM (un
@@ -1652,13 +1963,68 @@ mod tests {
     fn moving_a_track_keeps_what_is_attached_to_it() {
         let mut timeline = Timeline::new();
         let mut editing = Some(Strip::Track(3));
-        timeline.armed = Some(1);
+        timeline.armed = vec![1, 0];
         // La piste 1 va à la place 3.
         let new = |track| Some([0, 3, 1, 2][track]);
         timeline.renumber(&mut editing, new);
-        assert_eq!((timeline.armed, editing), (Some(3), Some(Strip::Track(2))));
+        assert_eq!(timeline.armed, [3, 0]);
+        assert_eq!(editing, Some(Strip::Track(2)));
         timeline.renumber(&mut editing, |track| (track != 3).then_some(track));
-        assert_eq!(timeline.armed, None);
+        assert_eq!(timeline.armed, [0]);
+    }
+
+    #[test]
+    fn several_audio_tracks_are_armed_but_one_midi_track() {
+        let mut project = project(vec![Vec::new(), Vec::new()]);
+        project.add_midi_track();
+        project.add_midi_track();
+        let mut timeline = Timeline::new();
+        for index in [1, 2, 0, 3] {
+            timeline.arm(&project, index, true);
+        }
+        assert_eq!(timeline.armed, [1, 0, 3]);
+        timeline.arm(&project, 1, false);
+        assert_eq!(timeline.armed, [0, 3]);
+    }
+
+    #[test]
+    fn a_take_is_swiped_over_a_part_of_the_clip() {
+        let mut harness = Harness::new();
+        for start in [0.0, 1.0] {
+            let version = [Version::audio("clip.wav".into(), start)];
+            harness.project.add_takes(0, 0.0..2.0, &version, 0);
+        }
+        assert_eq!(harness.project.tracks[0].clips.len(), 1);
+        assert_eq!(harness.project.tracks[0].clips[0].takes.len(), 3);
+        harness.timeline.unfolded.insert(0);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        // La ligne de la première prise, sous la piste. Aimanté au demi-seconde.
+        let y = LANE_HEIGHT + TAKE_HEIGHT * 0.5;
+        harness.gesture((0.45, y), (1.05, y), Modifiers::NONE);
+        let mut pieces: Vec<_> = harness.project.tracks[0].clips.iter().collect();
+        pieces.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let pieces: Vec<_> = pieces.iter().map(|c| (c.start, c.length, c.take)).collect();
+        assert_eq!(pieces, [(0.0, 0.5, 2), (0.5, 0.5, 0), (1.0, 1.0, 2)]);
+        // Un clic sur la deuxième : tout le morceau sous la souris.
+        let y = y + TAKE_HEIGHT;
+        assert!(
+            harness
+                .gesture((1.5, y), (1.5, y), Modifiers::NONE)
+                .is_empty()
+        );
+        let last = harness.project.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.start == 1.0);
+        assert_eq!(last.unwrap().take, 1);
+
+        // La piste suivante est plus bas d'autant : son clip s'y attrape.
+        let y = LANE_HEIGHT * 1.5 + 3.0 * TAKE_HEIGHT;
+        harness.gesture((1.0, y), (2.0, y), Modifiers::NONE);
+        close(harness.clip(2).1.start, 1.0);
+        assert_eq!(harness.clip(2).0, 1);
+        harness.gesture((2.0, y), (2.0, LANE_HEIGHT / 2.0), Modifiers::NONE);
+        assert_eq!(harness.clip(2).0, 0);
     }
 
     #[test]
@@ -1687,7 +2053,7 @@ mod tests {
         for (index, track) in harness.project.tracks.iter_mut().enumerate() {
             track.name = format!("Piste {index}");
         }
-        harness.timeline.armed = Some(0);
+        harness.timeline.armed = vec![0];
         // Le nom est à gauche des couloirs.
         let name = 10.0 - STRIP_WIDTH;
         let (from, to) = (
@@ -1697,7 +2063,7 @@ mod tests {
         harness.gesture(from, to, Modifiers::NONE);
         assert_eq!(harness.project.tracks[count - 1].name, "Piste 0");
         assert_eq!(harness.project.tracks[0].name, "Piste 1");
-        assert_eq!(harness.timeline.armed, Some(count - 1));
+        assert_eq!(harness.timeline.armed, [count - 1]);
     }
 
     #[test]
@@ -1959,7 +2325,7 @@ mod tests {
         let at = |playhead| Playback {
             playing: true,
             playhead,
-            recording_from: None,
+            recording: None,
         };
         timeline.follow(at(9.9));
         timeline.follow(at(10.1));

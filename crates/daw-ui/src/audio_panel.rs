@@ -173,7 +173,7 @@ fn channel_list(ui: &mut Ui, chosen: &mut Option<InputChannels>, available: u16)
 }
 
 /// Chaque canal seul, puis chaque paire.
-fn channel_options(available: u16) -> impl Iterator<Item = InputChannels> {
+pub fn channel_options(available: u16) -> impl Iterator<Item = InputChannels> {
     let available = available.min(MAX_CHANNELS);
     let alone = (0..available).map(|first| InputChannels {
         first,
@@ -186,7 +186,7 @@ fn channel_options(available: u16) -> impl Iterator<Item = InputChannels> {
     alone.chain(pairs)
 }
 
-fn channels_label(channels: Option<InputChannels>) -> String {
+pub fn channels_label(channels: Option<InputChannels>) -> String {
     match channels {
         None => "Les premiers".to_owned(),
         Some(InputChannels { first, stereo }) if stereo => {

@@ -551,7 +551,7 @@ fn a_count_in_beats_four_times_then_starts_in_place() {
 }
 
 #[test]
-fn recording_rolls_past_the_loop_and_the_content() {
+fn recording_rolls_past_the_content_and_around_the_loop() {
     let (mut handle, mut processor) = engine();
     // Même sans aucun contenu.
     handle.send(Command::SetRecording(true)).unwrap();
@@ -560,10 +560,19 @@ fn recording_rolls_past_the_loop_and_the_content() {
     assert_eq!(processor.playing_position(), Some(1_000));
 
     set_clip(&mut handle, 0, constant(0.5, 2_000));
-    handle.send(Command::SetLoop(Some(0..5_000))).unwrap();
     render(&mut processor, 50_000);
     let playhead = handle.transport().playhead;
     assert!(playhead > 50_000, "{playhead}");
+    // Une boucle déjà dépassée ne ramène pas en arrière.
+    handle.send(Command::SetLoop(Some(0..5_000))).unwrap();
+    render(&mut processor, 1_000);
+    assert_eq!(handle.transport().playhead, playhead + 1_000);
+    let range = playhead..playhead + 10_000;
+    handle.send(Command::SetLoop(Some(range))).unwrap();
+    render(&mut processor, 32_000);
+    assert_eq!(processor.playing_position(), Some(playhead + 3_000));
+    let playhead = handle.transport().playhead;
+    handle.send(Command::SetLoop(None)).unwrap();
 
     handle.send(Command::Pause).unwrap();
     handle.send(Command::SetRecording(false)).unwrap();

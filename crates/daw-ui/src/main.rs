@@ -20,6 +20,7 @@ mod recovery;
 mod settings;
 mod strip;
 mod sync;
+mod takes;
 mod tempo;
 mod timeline;
 mod waveform;
