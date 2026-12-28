@@ -44,13 +44,13 @@
   Linux avec du son, et l'application sur un Mac (étape 23).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.1.x.
+0.2.x.
 
 ## À venir
 
 L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
-autres systèmes. Chaque groupe donne une version publiée. Le premier, étapes 24 à 26, est
-terminé : la version 0.2 reste à publier.
+autres systèmes. Chaque groupe donne une version publiée. Le premier, étapes 24 à 26, a
+donné la version 0.2.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
