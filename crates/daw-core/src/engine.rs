@@ -486,6 +486,13 @@ impl AudioProcessor {
         self.channels().any(Channel::has_echo)
     }
 
+    /// Applique tout de suite le volume général, comme à l'arrêt.
+    pub(crate) fn settle_master_gain(&mut self) {
+        let gain = self.shared.master_gain.load(Ordering::Relaxed);
+        self.master_gain.set_target(f32::from_bits(gain));
+        self.master_gain.snap();
+    }
+
     /// Retard de la sortie sur la tête de lecture.
     pub(crate) fn latency(&self) -> usize {
         self.click_delay.length() + self.limiter.latency()

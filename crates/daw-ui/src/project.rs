@@ -14,7 +14,7 @@ use daw_core::{
     ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
     MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark, fade_curve,
 };
-use daw_io::{MidiFile, Performance};
+use daw_io::{MidiControl, MidiFile, MidiNote, MidiTrack, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
@@ -1263,6 +1263,47 @@ impl Project {
         added
     }
 
+    /// Pistes MIDI du projet, coupées ou non, avec leurs tempos et leurs mesures.
+    pub fn to_midi(&self) -> MidiFile {
+        // Assez fin pour qu'un arrondi ne change jamais de place une note.
+        const MICROSECONDS: u32 = 1_000_000;
+        let map = self.tempo_map();
+        let quarters = |time: u64| map.quarters(time as f64 / f64::from(MICROSECONDS));
+        let tracks = self.tracks.iter().filter(|track| track.is_midi());
+        let tracks = tracks.map(|track| {
+            let notes = track.clips.iter();
+            let notes = notes.flat_map(|clip| clip.placed_notes(MICROSECONDS));
+            let notes = notes.map(|note| {
+                let start = quarters(note.start);
+                MidiNote {
+                    start,
+                    length: quarters(note.start + note.length) - start,
+                    pitch: note.pitch,
+                    velocity: note.velocity,
+                }
+            });
+            let controls = track.placed_controls(MICROSECONDS).into_iter();
+            MidiTrack {
+                name: Some(track.name.clone()),
+                drums: track.kit.as_ref().is_some_and(Kit::has_drums),
+                notes: notes.collect(),
+                controls: controls
+                    .map(|control| MidiControl {
+                        time: quarters(control.time),
+                        controller: control.controller,
+                        value: control.value,
+                    })
+                    .collect(),
+            }
+        });
+        MidiFile {
+            tempo: Some(self.tempo),
+            signature: Some(self.signature),
+            changes: self.changes.clone(),
+            tracks: tracks.filter(|track| !track.notes.is_empty()).collect(),
+        }
+    }
+
     pub fn tempo_map(&self) -> TempoMap {
         TempoMap::new(self.tempo, self.signature, &self.changes)
     }
@@ -2346,6 +2387,47 @@ pub mod tests {
         assert_eq!(region.gain, -1.0);
         project.edit_levels(&all, LevelEdit::Shift(100.0), &media);
         assert_eq!(project.tracks[0].clips[0].gain_db, CLIP_GAIN_DB);
+    }
+
+    #[test]
+    fn a_midi_export_imports_back_the_same() {
+        let mut project = Project::default();
+        project.set_tempo_at(0.0, 96.0);
+        project.set_tempo_at(4.0, 150.0);
+        project.set_signature_at(4.0, Signature { beats: 3, unit: 4 });
+        project.add_midi_track();
+        let id = project.add_midi_clip(0, 1.0, 8.0).unwrap();
+        let clip = project.clip_mut(id).unwrap();
+        clip.offset = 0.5;
+        for (start, pitch) in [(0.0, 50), (0.5, 60), (3.0, 64)] {
+            clip.notes.as_mut().unwrap().push(Note {
+                start,
+                length: 0.4,
+                pitch,
+                velocity: 100.0 / 127.0,
+            });
+        }
+        project.tracks[0].kit = Some(Kit::drums());
+        project.add_track();
+
+        let path = std::env::temp_dir().join(format!("rustudio-{}.mid", std::process::id()));
+        daw_io::save_midi(&path, &project.to_midi()).unwrap();
+        let file = daw_io::load_midi(&path);
+        std::fs::remove_file(&path).unwrap();
+        let file = file.unwrap();
+        assert!(file.tracks[0].drums);
+        let mut read = Project::default();
+        assert_eq!(read.import_midi(&file, "essai"), 1);
+        assert_eq!((read.tempo, &read.changes), (96.0, &project.changes));
+        let heard = |project: &Project| -> Vec<_> {
+            let notes = project.clips().flat_map(|clip| clip.placed_notes(1_000));
+            notes.map(|note| (note.start, note.pitch)).collect()
+        };
+        // La note cachée avant le début du clip n'est pas exportée.
+        assert_eq!(heard(&project).len(), 2);
+        for (found, expected) in heard(&read).iter().zip(heard(&project)) {
+            assert!(found.0.abs_diff(expected.0) <= 1 && found.1 == expected.1);
+        }
     }
 
     #[test]

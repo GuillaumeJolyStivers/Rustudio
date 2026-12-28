@@ -28,6 +28,7 @@
 | 22. Grands projets | 128 pistes et 16 bus ; pistes déplacées en tirant leur nom ; gel d'une piste, remplacée par son rendu audio et dégelée dès qu'on la modifie. 64 pistes égalisées et compressées, dont 40 lues sur le disque, jouent sans coupure |
 | 23. Distribution | Installateur Windows sans droits d'administrateur, projets ouverts par un double-clic ; paquet Debian et archive Linux (glibc 2.35) ; image disque macOS pour puces Apple et Intel ; icône et licences des dépendances. Paquets non signés |
 | 24. Confort quotidien | Dix projets récents ; repères nommés au-dessus de la règle, qui suivent les mesures ; gain, normalisation à -1 dB et inversion par clip ; fichiers rassemblés à côté du projet, sons des kits et rendus gelés compris. Un projet rassemblé, déplacé sans ses originaux, s'ouvre complet |
+| 25. Export complet | Tout, la boucle ou les clips choisis ; un fichier par piste, ou par piste directe et par bus ; WAV 16, 24 et 32 bits flottants, FLAC 16 et 24 bits ; niveau visé en LUFS, crêtes sous -1 dB ; notes en `.mid`. Les fichiers de pistes directes et de bus, additionnés, redonnent le mixage sans limiteur |
 
 ## À valider avec du vrai matériel
 
@@ -51,7 +52,6 @@ autres systèmes. Chaque groupe donne une version publiée.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.2 : finir un morceau** | | |
-| 25. Export complet | Tout, la boucle ou la sélection ; une piste ou un bus par fichier ; WAV 16, 24 et 32 bits, FLAC ; niveau visé en LUFS ; export en `.mid` | Les fichiers séparés, additionnés, redonnent un mixage sans effet de bus ni limiteur |
 | 26. Prises | Enregistrer en boucle en gardant chaque passage, choisir le meilleur par morceaux, n'enregistrer qu'entre deux points, plusieurs pistes à la fois | Quatre passages en boucle donnent quatre prises calées, et un montage sans clic |
 | **Version 0.3 : façonner le son** | | |
 | 27. Étirement et hauteur | Changer la durée d'un clip audio sans sa hauteur, et l'inverse ; clips audio qui suivent le tempo | Une boucle de batterie passe de 90 à 120 BPM en restant calée, sans claquement |
@@ -63,8 +63,6 @@ autres systèmes. Chaque groupe donne une version publiée.
 
 Points délicats connus :
 
-- **25** : les départs vers un bus commun sont à répartir. Chaque piste exportée emporte sa
-  part de réverbération ou non : c'est un choix à montrer à l'utilisateur.
 - **26** : `AudioInput` écrit aujourd'hui un seul fichier, pour une seule piste armée. Une
   prise écartée reste sur le disque tant que l'annulation peut la rappeler.
 - **27** : l'étirement est trop lourd pour le callback. Le clip est rendu dans un fichier
@@ -140,3 +138,10 @@ Points délicats connus :
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
   plugins.
+- Un passage exporté est rendu depuis le début du projet, et le début est jeté : c'est ce qui
+  garde les échos et les notes tenues.
+- Un fichier par piste emporte sa part des effets de bus. Un compresseur de bus réagit
+  pourtant à la somme : seule la répartition par piste directe et par bus redonne alors
+  exactement le mixage. Les fichiers séparés ignorent toujours le limiteur général.
+- Le niveau visé passe par un rendu intermédiaire en virgule flottante, à côté du fichier
+  demandé. La crête est celle des échantillons, pas la crête vraie entre deux échantillons.

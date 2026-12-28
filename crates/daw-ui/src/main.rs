@@ -8,6 +8,7 @@ mod cursor;
 mod curve;
 mod detail;
 mod document;
+mod export;
 mod kit;
 mod media;
 mod mixer;

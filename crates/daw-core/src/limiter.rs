@@ -40,7 +40,7 @@ impl LimiterSettings {
 /// Le gain voulu par chaque échantillon vaut pour toute la fenêtre qui l'entoure, puis
 /// est lissé sur une fenêtre de même longueur : à l'instant de la crête, la moyenne ne
 /// contient que des gains assez bas pour elle.
-pub(crate) struct Limiter {
+pub struct Limiter {
     settings: LimiterSettings,
     ceiling: f32,
     release: f32,

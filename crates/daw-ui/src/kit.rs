@@ -112,6 +112,12 @@ impl Default for Kit {
 }
 
 impl Kit {
+    /// Vrai si le kit joue des sons de la batterie intégrée.
+    pub fn has_drums(&self) -> bool {
+        let mut sounds = self.pads.iter().map(|pad| &pad.sound);
+        sounds.any(|sound| matches!(sound, Sound::Drum(_)))
+    }
+
     /// Batterie intégrée, aux touches de la norme General MIDI. Les percussions que
     /// ses dix sons n'imitent pas prennent le plus proche.
     pub fn drums() -> Self {

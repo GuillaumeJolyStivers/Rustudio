@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use daw_io::AudioChoice;
 use serde::{Deserialize, Serialize};
 
+use crate::export::ExportChoice;
+
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// Latence mesurée, en secondes, par couple entrée et sortie, et par taille de
@@ -17,6 +19,8 @@ pub struct Settings {
     pub plugin_folders: Vec<PathBuf>,
     #[serde(default)]
     pub audio: AudioChoice,
+    #[serde(default)]
+    pub export: ExportChoice,
     /// Projets ouverts ou enregistrés, du plus récent au plus ancien.
     #[serde(default)]
     pub recent: Vec<PathBuf>,

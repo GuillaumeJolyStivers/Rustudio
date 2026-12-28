@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
 use daw_io::{
     AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, Performance,
-    RecordedTake, StreamError, Take, bounce_wav, export_wav, load_midi, measure_latency,
+    RecordedTake, StreamError, Take, bounce_wav, load_midi, measure_latency, save_midi,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -17,6 +17,7 @@ use crate::audio_panel::AudioPanel;
 use crate::collect;
 use crate::cursor;
 use crate::document::Document;
+use crate::export::{self, Division, Exporting, Span};
 use crate::media::{Media, file_name};
 use crate::mixer;
 use crate::peak_meter::PeakMeter;
@@ -122,6 +123,7 @@ enum Action {
     Save,
     SaveAs,
     Export,
+    ExportMidi,
     Undo,
     Redo,
     Split,
@@ -234,7 +236,8 @@ pub struct App {
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
     master_meter: PeakMeter,
-    export: Option<(PathBuf, Receiver<Result<f32, String>>)>,
+    export: Option<Exporting>,
+    export_open: bool,
     freezing: Option<Freezing>,
     collecting: Option<Collecting>,
     /// Question « enregistrer avant de… ? » affichée.
@@ -282,6 +285,7 @@ impl App {
             editing: None,
             master_meter: PeakMeter::new(now),
             export: None,
+            export_open: false,
             freezing: None,
             collecting: None,
             confirm: None,
@@ -670,8 +674,14 @@ impl App {
     /// Copie dans le dossier du projet, sur un thread de travail, les fichiers qu'il
     /// va chercher ailleurs.
     fn start_collect(&mut self, ctx: &Context) -> Result<(), String> {
-        if self.collecting.is_some() || self.freezing.is_some() || self.media.pending() > 0 {
-            return Err("Attendez la fin du gel, de la copie ou du chargement.".to_owned());
+        if self.collecting.is_some()
+            || self.freezing.is_some()
+            || self.export.is_some()
+            || self.media.pending() > 0
+        {
+            return Err(
+                "Attendez la fin du gel, de l'export, de la copie ou du chargement.".to_owned(),
+            );
         }
         let project = &self.document.project;
         if let Some(path) = project.files().find(|path| self.media.has_failed(path)) {
@@ -1188,57 +1198,91 @@ impl App {
             && self.document.project.end() > 0.0
     }
 
-    fn start_export(&mut self, ctx: &Context) {
-        self.plugins.write_states(&mut self.document.project, true);
-        let project = &self.document.project;
-        // Un export où il manque des sons doit être refusé, pas incomplet.
-        let missing = project
-            .files()
-            .find(|path| self.media.has_failed(path))
-            .map(file_name);
-        if let Some(name) = missing {
-            self.fail(format!(
-                "Export refusé : {name} est illisible ou introuvable."
-            ));
+    fn show_export(&mut self, ctx: &Context) {
+        if !self.export_open {
             return;
         }
-        let Some(sample_rate) = self
-            .session
-            .as_ref()
-            .map(|session| session.engine.sample_rate())
-        else {
-            return;
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("WAV", &["wav"])
-            .set_file_name(format!("{}.wav", self.project_name()))
-            .save_file()
-        else {
-            return;
-        };
-        if project.files().any(|used| used == path) {
-            self.fail("Export refusé : ce fichier est utilisé par le projet.");
-            return;
-        }
-
-        let mut setup = full_setup(project, &self.media, sample_rate);
-        match self.plugins.offline(project, sample_rate) {
-            Ok(commands) => setup.extend(commands),
-            Err(error) => {
+        let ready = self.can_export();
+        let confirmed = export::show_window(
+            ctx,
+            &mut self.export_open,
+            &mut self.settings.export,
+            &self.document.project,
+            &self.timeline.selected,
+            ready,
+        );
+        if confirmed {
+            if let Err(error) = self.start_export() {
                 self.fail(format!("Export refusé : {error}."));
-                return;
             }
+            // Sans conséquence : le choix sera seulement à refaire.
+            let _ = self.settings.save();
         }
-        let gain = fader_gain(project.master_db);
-        let (sender, receiver) = channel();
-        let (target, ctx) = (path.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let result = export_wav(&target, sample_rate, setup, gain);
-            // Le récepteur a disparu si l'application se ferme.
-            let _ = sender.send(result.map_err(|error| error.to_string()));
-            ctx.request_repaint();
-        });
-        self.export = Some((path, receiver));
+    }
+
+    fn start_export(&mut self) -> Result<(), String> {
+        self.plugins.write_states(&mut self.document.project, true);
+        let session = self.session.as_ref().ok_or("aucune sortie audio")?;
+        let sample_rate = session.engine.sample_rate();
+        let project = &self.document.project;
+        let selection = &self.timeline.selected;
+        let mut choice = self.settings.export.clone();
+        if choice.span == Span::Loop && !project.loop_range.is_set() {
+            choice.span = Span::All;
+        }
+        let parts = export::parts(project, &choice, selection);
+        if parts.is_empty() {
+            return Err("il n'y a rien à entendre".to_owned());
+        }
+        let extension = choice.encoding.extension();
+        let name = self.project_name();
+        let (place, files) = if choice.division == Division::Mix {
+            let picked = rfd::FileDialog::new()
+                .add_filter(extension.to_uppercase(), &[extension])
+                .set_file_name(format!("{name}.{extension}"))
+                .save_file();
+            let Some(path) = picked else {
+                return Ok(());
+            };
+            if project.files().any(|used| used == path) {
+                return Err("ce fichier est utilisé par le projet".to_owned());
+            }
+            let files = parts.into_iter().map(|part| (path.clone(), part.project));
+            (path.clone(), files.collect())
+        } else {
+            let Some(parent) = rfd::FileDialog::new().pick_folder() else {
+                return Ok(());
+            };
+            let folder = export::free_folder(&parent, &format!("{name} - pistes"));
+            std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+            let files = parts.into_iter().map(|part| {
+                let file = format!("{}.{extension}", safe_name(&part.name));
+                (folder.join(file), part.project)
+            });
+            (folder.clone(), files.collect())
+        };
+        let export = Exporting::new(project, choice, selection, sample_rate, place, files);
+        self.export = Some(export);
+        self.notice = None;
+        Ok(())
+    }
+
+    fn export_midi(&mut self) {
+        let file = self.document.project.to_midi();
+        if file.tracks.is_empty() {
+            self.fail("Il n'y a aucune note à exporter.");
+            return;
+        }
+        let picked = rfd::FileDialog::new()
+            .add_filter("MIDI", &["mid"])
+            .set_file_name(format!("{}.mid", self.project_name()))
+            .save_file();
+        if let Some(path) = picked {
+            self.notice = Some(match save_midi(&path, &file) {
+                Ok(()) => Notice::Info(format!("Exporté : {}", path.display())),
+                Err(error) => Notice::Error(format!("Export impossible : {error}.")),
+            });
+        }
     }
 
     /// Rend une piste seule, sur un thread de travail, pour la geler.
@@ -1349,23 +1393,18 @@ impl App {
         }
     }
 
-    fn finish_export(&mut self) {
-        let Some((path, receiver)) = &self.export else {
+    fn update_export(&mut self, ctx: &Context) {
+        let Some(export) = &mut self.export else {
             return;
         };
-        let notice = match receiver.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Ok(Ok(peak)) if peak > 1.0 => Notice::Error(format!(
-                "Exporté : {}, mais saturé de {:.1} dB. Baissez le volume général.",
-                path.display(),
-                daw_core::dsp::gain_to_db(peak)
-            )),
-            Ok(Ok(_)) => Notice::Info(format!("Exporté : {}", path.display())),
-            Ok(Err(error)) => Notice::Error(error),
-            Err(TryRecvError::Disconnected) => Notice::Error("L'export s'est arrêté.".to_owned()),
-        };
-        self.notice = Some(notice);
-        self.export = None;
+        let rate = (self.session.as_ref()).map(|session| session.engine.sample_rate());
+        if let Some(result) = export.update(ctx, &self.media, &mut self.plugins, rate) {
+            self.export = None;
+            self.notice = Some(match result {
+                Ok(text) => Notice::Info(text),
+                Err(error) => Notice::Error(error),
+            });
+        }
     }
 
     fn run(&mut self, ctx: &Context, action: Action, playhead: f64) {
@@ -1405,7 +1444,8 @@ impl App {
             Action::SaveAs => {
                 self.save(true);
             }
-            Action::Export => self.start_export(ctx),
+            Action::Export => self.export_open = true,
+            Action::ExportMidi => self.export_midi(),
             Action::Undo => self.document.undo(),
             Action::Redo => self.document.redo(),
             Action::Split => project.split_at(playhead, selected),
@@ -1553,13 +1593,9 @@ impl App {
             item(ui, true, "Enregistrer", "Ctrl+S", Action::Save);
             item(ui, true, "Enregistrer sous…", "Ctrl+Maj+S", Action::SaveAs);
             ui.separator();
-            item(
-                ui,
-                self.can_export(),
-                "Exporter en WAV…",
-                "",
-                Action::Export,
-            );
+            item(ui, self.can_export(), "Exporter…", "", Action::Export);
+            let has_notes = project.clips().any(Clip::is_midi);
+            item(ui, has_notes, "Exporter en MIDI…", "", Action::ExportMidi);
             ui.separator();
             let files = project.files().next().is_some();
             item(ui, files, "Rassembler les fichiers", "", Action::Collect);
@@ -1889,9 +1925,12 @@ impl App {
                 ui.spinner();
                 ui.label(format!("Chargement : {} fichier(s)", self.media.pending()));
             }
-            if self.export.is_some() {
+            if let Some(export) = &mut self.export {
                 ui.spinner();
-                ui.label("Export en cours");
+                ui.label(export.label());
+                if ui.button("Abandonner").clicked() {
+                    export.cancel();
+                }
             }
             if self.collecting.is_some() {
                 ui.spinner();
@@ -2149,7 +2188,7 @@ impl eframe::App for App {
         self.update_monitoring();
         self.update_keyboards();
         self.finish_imports();
-        self.finish_export();
+        self.update_export(&ctx);
         self.finish_freeze();
         self.finish_collect();
         if self.fit_when_loaded && self.media.pending() == 0 {
@@ -2280,6 +2319,7 @@ impl eframe::App for App {
             .windows(&ctx, &self.document.project, self.recording.is_none());
         self.show_audio_panel(&ctx);
         self.show_about(&ctx);
+        self.show_export(&ctx);
         self.confirm_dialog(&ctx);
         self.recovery_dialog(&ctx);
 
@@ -2321,7 +2361,20 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 
 /// Premier nom libre : « Voix 1.wav », « Voix 2.wav »…
 fn take_path(folder: &Path, track: &str) -> PathBuf {
-    let name: String = track
+    let name = safe_name(track);
+    let mut number = 1;
+    loop {
+        let path = folder.join(format!("{name} {number}.wav"));
+        if !path.exists() {
+            return path;
+        }
+        number += 1;
+    }
+}
+
+/// Nom acceptable pour un fichier sur les trois systèmes.
+fn safe_name(name: &str) -> String {
+    let name: String = name
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
@@ -2330,14 +2383,8 @@ fn take_path(folder: &Path, track: &str) -> PathBuf {
         })
         .take(60)
         .collect();
-    let mut number = 1;
-    loop {
-        let path = folder.join(format!("{} {number}.wav", name.trim()));
-        if !path.exists() {
-            return path;
-        }
-        number += 1;
-    }
+    // Windows refuse aussi un point final.
+    name.trim().trim_end_matches('.').to_owned()
 }
 
 /// Place une prise. Ce qui a été capté avant le départ reste dans le fichier,

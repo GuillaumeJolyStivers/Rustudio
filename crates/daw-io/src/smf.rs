@@ -1,5 +1,6 @@
-//! Lecture des fichiers MIDI (`.mid`, « Standard MIDI File »).
+//! Lecture et écriture des fichiers MIDI (`.mid`, « Standard MIDI File »).
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::path::Path;
 
@@ -16,6 +17,8 @@ const META_TEMPO: u8 = 0x51;
 const META_SIGNATURE: u8 = 0x58;
 /// Canal réservé aux percussions, compté depuis 0.
 const DRUMS: usize = 9;
+/// Finesse des fichiers écrits. Divisible par 2, 3 et 5.
+const TICKS_PER_BEAT: u16 = 960;
 
 /// Note d'un fichier. Instants en noires, indépendants du tempo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,6 +89,157 @@ pub fn load_midi(path: &Path) -> Result<MidiFile, MidiFileError> {
         return Err(MidiFileError::NotMidi);
     }
     parse(&std::fs::read(path).map_err(unreadable)?)
+}
+
+/// Écrit un fichier de format 1 : une piste pour les tempos et les mesures, puis
+/// celles données. Une note répétée coupe la précédente, comme sur un clavier.
+pub fn save_midi(path: &Path, file: &MidiFile) -> std::io::Result<()> {
+    std::fs::write(path, encode(file))
+}
+
+fn ticks(quarters: f64) -> u64 {
+    (quarters.max(0.0) * f64::from(TICKS_PER_BEAT)).round() as u64
+}
+
+fn encode(file: &MidiFile) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut chunk = |kind: &[u8; 4], content: &[u8]| {
+        bytes.extend(kind);
+        bytes.extend((content.len() as u32).to_be_bytes());
+        bytes.extend(content);
+    };
+    let count = file.tracks.len() as u16 + 1;
+    let header = [1, count, TICKS_PER_BEAT].map(u16::to_be_bytes);
+    chunk(b"MThd", &header.concat());
+
+    let mut events = Vec::new();
+    let first = TempoMark {
+        position: 0.0,
+        tempo: file.tempo,
+        signature: file.signature,
+    };
+    for mark in std::iter::once(&first).chain(&file.changes) {
+        let time = ticks(mark.position);
+        if let Some(signature) = mark.signature {
+            let power = signature.unit.trailing_zeros() as u8;
+            // Un clic de métronome par temps, en vingt-quatrièmes de noire.
+            let click = (96 / signature.unit.max(1)).max(1);
+            events.push(Event::meta(
+                time,
+                META_SIGNATURE,
+                &[signature.beats, power, click, 8],
+            ));
+        }
+        if let Some(tempo) = mark.tempo {
+            let micros = (60.0e6 / f64::from(tempo)).round() as u32;
+            events.push(Event::meta(time, META_TEMPO, &micros.to_be_bytes()[1..]));
+        }
+    }
+    chunk(b"MTrk", &encode_track(events));
+
+    // Le canal des percussions leur est réservé.
+    let mut channels = (0..16).filter(|channel| *channel != DRUMS as u8).cycle();
+    for track in &file.tracks {
+        let channel = if track.drums {
+            DRUMS as u8
+        } else {
+            channels.next().unwrap_or(0)
+        };
+        let mut events = Vec::new();
+        if let Some(name) = &track.name {
+            events.push(Event::meta(0, META_NAME, name.as_bytes()));
+        }
+        for control in &track.controls {
+            let value = control.controller.clamp(control.value);
+            let bytes = match control.controller.number() {
+                Some(number) => vec![0xb0 | channel, number, (value * 127.0).round() as u8],
+                None => {
+                    let bend = ((value * 8_192.0).round() + 8_192.0).min(16_383.0) as u16;
+                    vec![0xe0 | channel, (bend & 0x7f) as u8, (bend >> 7) as u8]
+                }
+            };
+            events.push(Event {
+                time: ticks(control.time),
+                order: 1,
+                bytes,
+            });
+        }
+        let mut notes: Vec<_> = track.notes.iter().collect();
+        notes.sort_by(|a, b| {
+            (a.pitch, a.start)
+                .partial_cmp(&(b.pitch, b.start))
+                .unwrap_or(Ordering::Equal)
+        });
+        for (index, note) in notes.iter().enumerate() {
+            let next = notes.get(index + 1).filter(|next| next.pitch == note.pitch);
+            let limit = next.map_or(u64::MAX, |next| ticks(next.start));
+            let start = ticks(note.start);
+            let end = ticks(note.start + note.length).max(start + 1).min(limit);
+            if end <= start {
+                continue;
+            }
+            let pitch = note.pitch.min(127);
+            let velocity = (note.velocity * 127.0).round().clamp(1.0, 127.0) as u8;
+            events.push(Event {
+                time: end,
+                order: 0,
+                bytes: vec![0x80 | channel, pitch, 0],
+            });
+            events.push(Event {
+                time: start,
+                order: 2,
+                bytes: vec![0x90 | channel, pitch, velocity],
+            });
+        }
+        chunk(b"MTrk", &encode_track(events));
+    }
+    bytes
+}
+
+struct Event {
+    time: u64,
+    /// À instant égal : fins de notes, réglages, puis nouvelles notes.
+    order: u8,
+    bytes: Vec<u8>,
+}
+
+impl Event {
+    fn meta(time: u64, kind: u8, data: &[u8]) -> Self {
+        let mut bytes = vec![META, kind];
+        push_variable(&mut bytes, data.len() as u64);
+        bytes.extend(data);
+        Self {
+            time,
+            order: 0,
+            bytes,
+        }
+    }
+}
+
+fn encode_track(mut events: Vec<Event>) -> Vec<u8> {
+    events.sort_by_key(|event| (event.time, event.order));
+    let mut bytes = Vec::new();
+    let mut now = 0;
+    for event in events {
+        push_variable(&mut bytes, event.time - now);
+        now = event.time;
+        bytes.extend(event.bytes);
+    }
+    bytes.extend([0, META, META_END, 0]);
+    bytes
+}
+
+/// Entier de longueur variable, 28 bits au plus.
+fn push_variable(bytes: &mut Vec<u8>, value: u64) {
+    let value = value.min(0x0fff_ffff);
+    for index in (0..4).rev() {
+        let part = (value >> (7 * index)) as u8 & 0x7f;
+        if index == 0 {
+            bytes.push(part);
+        } else if value >> (7 * index) != 0 {
+            bytes.push(part | 0x80);
+        }
+    }
 }
 
 /// Lecture sans jamais dépasser la fin.
@@ -471,6 +625,85 @@ mod tests {
         let notes = &read.tracks[0].notes;
         let times: Vec<_> = notes.iter().map(|note| (note.start, note.length)).collect();
         assert_eq!(times, [(0.0, 0.5), (0.5, 0.5)]);
+    }
+
+    #[test]
+    fn a_written_file_reads_back_the_same() {
+        let note = |start, length, pitch, velocity: u8| MidiNote {
+            start,
+            length,
+            pitch,
+            velocity: f32::from(velocity) / 127.0,
+        };
+        let control = |time, controller, value| MidiControl {
+            time,
+            controller,
+            value,
+        };
+        let mark = |position, tempo, signature| TempoMark {
+            position,
+            tempo,
+            signature,
+        };
+        let three_eight = Signature { beats: 3, unit: 8 };
+        let file = MidiFile {
+            tempo: Some(120.0),
+            signature: Some(Signature::default()),
+            changes: vec![
+                mark(4.0, Some(60.0), None),
+                mark(8.0, Some(150.0), Some(three_eight)),
+            ],
+            tracks: vec![
+                MidiTrack {
+                    name: Some("Mélodie".to_owned()),
+                    drums: false,
+                    notes: vec![
+                        note(0.0, 0.5, 60, 100),
+                        note(0.5, 0.25, 60, 1),
+                        note(1.0 / 3.0 * 3.0, 200.0, 64, 127),
+                    ],
+                    controls: vec![
+                        control(0.25, Controller::PITCH_BEND, -0.5),
+                        control(0.5, Controller::MODULATION, 1.0),
+                    ],
+                },
+                MidiTrack {
+                    name: None,
+                    drums: true,
+                    notes: vec![note(2.0, 0.125, 36, 90)],
+                    controls: Vec::new(),
+                },
+            ],
+        };
+        let mut read = parse(&encode(&file)).unwrap();
+        // La lecture ajoute le retour au repos des molettes.
+        read.tracks[0].controls.truncate(2);
+        assert_eq!(read, file);
+    }
+
+    #[test]
+    fn a_repeated_note_cuts_the_previous_one() {
+        let note = |start, length| MidiNote {
+            start,
+            length,
+            pitch: 60,
+            velocity: 1.0,
+        };
+        let file = MidiFile {
+            tempo: None,
+            signature: None,
+            changes: Vec::new(),
+            tracks: vec![MidiTrack {
+                name: None,
+                drums: false,
+                notes: vec![note(0.0, 4.0), note(1.0, 1.0), note(1.0, 0.0)],
+                controls: Vec::new(),
+            }],
+        };
+        let read = parse(&encode(&file)).unwrap();
+        let times: Vec<_> = read.tracks[0].notes.iter().map(|note| note.start).collect();
+        assert_eq!(times, [0.0, 1.0]);
+        assert_eq!(read.tracks[0].notes[0].length, 1.0);
     }
 
     #[test]

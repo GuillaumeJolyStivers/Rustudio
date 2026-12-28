@@ -3,6 +3,7 @@
 mod calibrate;
 mod devices;
 mod export;
+mod flac;
 mod input;
 mod keys;
 mod loader;
@@ -15,11 +16,11 @@ mod take;
 
 pub use calibrate::measure_latency;
 pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
-pub use export::{ExportError, bounce_wav, export_wav};
+pub use export::{Encoding, ExportError, ExportJob, ExportProgress, Exported, bounce_wav, export};
 pub use input::AudioInput;
 pub use loader::{LoadError, Observer, load_clip};
 pub use midi::{MidiInputs, NoteTake, Performance, RecordedControl, RecordedNote};
 pub use output::AudioOutput;
-pub use smf::{MidiControl, MidiFile, MidiFileError, MidiNote, MidiTrack, load_midi};
+pub use smf::{MidiControl, MidiFile, MidiFileError, MidiNote, MidiTrack, load_midi, save_midi};
 pub use stream::{StreamError, StreamFault, StreamInfo};
 pub use take::{RecordedTake, Take};

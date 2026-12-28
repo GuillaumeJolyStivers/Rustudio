@@ -25,10 +25,26 @@ pub fn render_offline<E: From<io::Error>>(
     sample_rate: u32,
     setup: impl IntoIterator<Item = Command>,
     master_gain: f32,
+    sink: impl FnMut(&[f32], &[f32]) -> Result<(), E>,
+) -> Result<(), E> {
+    render_range(sample_rate, setup, master_gain, (0, None), sink)
+}
+
+/// Comme [`render_offline`], pour ne garder qu'un passage : son début, et sa fin s'il
+/// doit être coupé net ou complété par du silence. Tout ce qui précède est rendu quand
+/// même, puis jeté : l'état des notes et des effets est celui de la lecture. `sink`
+/// reçoit alors des blocs vides, pour pouvoir interrompre.
+pub fn render_range<E: From<io::Error>>(
+    sample_rate: u32,
+    setup: impl IntoIterator<Item = Command>,
+    master_gain: f32,
+    (start, end): (u64, Option<u64>),
     mut sink: impl FnMut(&[f32], &[f32]) -> Result<(), E>,
 ) -> Result<(), E> {
     let (handle, mut processor) = build(sample_rate, 1, 0);
     handle.set_master_gain(master_gain);
+    // Sans quoi le début glisserait de 0 dB vers le volume voulu.
+    processor.settle_master_gain();
     for mut command in setup {
         if let Command::SetPlaylist {
             playlist: Some(playlist),
@@ -44,24 +60,23 @@ pub fn render_offline<E: From<io::Error>>(
 
     let (mut left, mut right) = ([0.0; BLOCK_FRAMES], [0.0; BLOCK_FRAMES]);
     // Le retard des effets est rendu en plus, puis retiré du début.
-    let mut skip = processor.latency();
-    let mut remaining = processor.content_end();
+    let latency = processor.latency() as u64;
+    let mut skip = start + latency;
+    let mut remaining = end.unwrap_or(processor.content_end());
     if remaining > 0 {
-        remaining += skip as u64;
+        remaining += latency;
     }
     while remaining > 0 {
         let frames = remaining.min(BLOCK_FRAMES as u64) as usize;
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
         processor.load(frames)?;
         processor.process(left, right);
-        let late = skip.min(frames);
-        skip -= late;
-        if late < frames {
-            sink(&left[late..], &right[late..])?;
-        }
+        let late = skip.min(frames as u64) as usize;
+        skip -= late as u64;
+        sink(&left[late..], &right[late..])?;
         remaining -= frames as u64;
     }
-    if processor.content_end() > 0 && processor.is_ringing() {
+    if end.is_none() && processor.content_end() > 0 && processor.is_ringing() {
         render_tail(&mut processor, sample_rate, &mut sink)?;
     }
     Ok(())
