@@ -2,9 +2,10 @@
 //! les haut-parleurs est repris par le micro, puis cherché dans la prise.
 
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daw_core::Command;
+use daw_core::{Command, TempoMap};
 use hound::WavReader;
 
 use crate::devices::AudioChoice;
@@ -43,7 +44,7 @@ pub fn measure_latency(choice: &AudioChoice) -> Result<f64, String> {
     }
     engine.set_metronome(true);
     for command in [
-        Command::SetTempo(TEMPO),
+        Command::SetTempo(Arc::new(TempoMap::constant(TEMPO))),
         Command::SetRecording(true),
         Command::Play,
     ] {

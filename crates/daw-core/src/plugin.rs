@@ -7,6 +7,7 @@ use crate::automation::ParamEvent;
 use crate::control::ControlEvent;
 use crate::engine::INTERNAL_BLOCK;
 use crate::synth::{MAX_PITCH, Note};
+use crate::tempo::Signature;
 
 /// Nombre de plugins d'effet par tranche.
 pub const MAX_PLUGINS: usize = 4;
@@ -30,7 +31,14 @@ pub struct PlayState {
     pub playing: bool,
     /// En échantillons.
     pub position: u64,
+    /// Constants pendant tout le bloc.
     pub tempo: f32,
+    pub signature: Signature,
+    /// Position en noires.
+    pub quarters: f64,
+    /// Début de la mesure en cours, en noires, et son numéro à partir de 0.
+    pub bar_start: f64,
+    pub bar: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

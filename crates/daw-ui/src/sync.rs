@@ -7,7 +7,7 @@ use std::sync::Arc;
 use daw_core::effects::EffectSettings;
 use daw_core::{
     Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS, Playlist, Space,
-    Strip,
+    Strip, TempoMap,
 };
 
 use crate::automation;
@@ -29,7 +29,7 @@ struct SentTrack {
 
 pub struct EngineSync {
     sample_rate: u32,
-    tempo: Option<f32>,
+    tempo: Option<TempoMap>,
     loop_range: Option<Range<u64>>,
     tracks: [SentTrack; MAX_TRACKS],
     buses: [Bus; MAX_BUSES],
@@ -64,9 +64,10 @@ impl EngineSync {
         settled: bool,
         mut send: impl FnMut(Command) -> Result<(), E>,
     ) -> Result<(), E> {
-        if self.tempo != Some(project.tempo) {
-            send(Command::SetTempo(project.tempo))?;
-            self.tempo = Some(project.tempo);
+        let tempo = project.tempo_map();
+        if self.tempo.as_ref() != Some(&tempo) {
+            send(Command::SetTempo(Arc::new(tempo.clone())))?;
+            self.tempo = Some(tempo);
         }
         let loop_range = project.loop_range.frames(self.sample_rate);
         if settled && self.loop_range != loop_range {
@@ -168,7 +169,7 @@ impl EngineSync {
 /// boucle : l'export lit le projet une seule fois, du début à la fin.
 pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Command> {
     let mut commands = vec![
-        Command::SetTempo(project.tempo),
+        Command::SetTempo(Arc::new(project.tempo_map())),
         Command::SetLimiter(project.limiter),
     ];
     let tracks = project.tracks.iter().map(|track| &track.effects);

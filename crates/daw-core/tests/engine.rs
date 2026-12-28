@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::{
-    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, create_engine, render_offline,
+    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, Signature, TempoMap, TempoMark,
+    create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -431,7 +432,8 @@ fn onsets(samples: &[f32]) -> Vec<usize> {
 fn the_metronome_never_drifts() {
     let (mut handle, mut processor) = engine();
     set_clip(&mut handle, 0, constant(0.0, 10_000_000));
-    handle.send(Command::SetTempo(133.7)).unwrap();
+    let tempo = Arc::new(TempoMap::constant(133.7));
+    handle.send(Command::SetTempo(tempo)).unwrap();
     handle.set_metronome(true);
     // Le volume général ne touche pas le clic.
     handle.set_master_gain(0.0);
@@ -449,6 +451,47 @@ fn the_metronome_never_drifts() {
     handle.set_metronome(false);
     render(&mut processor, SETTLE);
     assert!(render(&mut processor, 48_000).0.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn the_metronome_follows_tempo_and_signature_changes() {
+    let (mut handle, mut processor) = engine();
+    let mark = |position, tempo, signature| TempoMark {
+        position,
+        tempo,
+        signature,
+    };
+    let signature = Signature { beats: 3, unit: 8 };
+    let marks = [
+        // Au milieu d'un temps, puis en début de mesure.
+        mark(2.5, Some(60.0), None),
+        mark(4.0, None, Some(signature)),
+    ];
+    let map = Arc::new(TempoMap::new(120.0, Signature::default(), &marks));
+    handle.send(Command::SetTempo(map)).unwrap();
+    handle.set_metronome(true);
+    handle.send(Command::SetLoop(Some(0..48_000 * 60))).unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 48_000 * 5);
+    let expected = [0.0, 0.5, 1.0, 1.75, 2.75, 3.25, 3.75, 4.25, 4.75];
+    let expected = expected.map(|seconds| (seconds * 48_000.0) as usize + 1);
+    assert_eq!(onsets(&left), expected);
+    // Le premier est pris dans le fondu du départ.
+    for (index, onset) in expected.iter().enumerate().skip(1) {
+        let is_bar = [0, 4, 7].contains(&index);
+        assert_eq!(left[*onset] > left[expected[1]] * 1.4, is_bar, "{index}");
+    }
+    assert_eq!(handle.transport().tempo, 60.0);
+
+    // Le décompte bat au tempo et à la mesure du départ.
+    handle.send(Command::Pause).unwrap();
+    render(&mut processor, SETTLE);
+    handle.send(Command::Seek(48_000 * 11 / 4)).unwrap();
+    handle.send(Command::CountIn(3)).unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 48_000 * 2);
+    let expected = [0, 24_000, 48_000, 72_000].map(|frame| frame + 1);
+    assert_eq!(onsets(&left), expected);
 }
 
 #[test]

@@ -2,16 +2,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use daw_core::{
-    Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition, Strip,
-};
+use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
 use daw_io::{
     AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, Performance,
     RecordedTake, StreamError, Take, export_wav, load_midi, measure_latency,
 };
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    self, Button, CentralPanel, Color32, Context, DragValue, Event, Id, Key, Modal, Modifiers,
-    Panel, Ui, ViewportCommand, vec2,
+    self, Button, CentralPanel, Color32, Context, Event, Id, Key, Modal, Modifiers, Panel,
+    PopupCloseBehavior, Ui, ViewportCommand, vec2,
 };
 
 use crate::audio_panel::AudioPanel;
@@ -26,6 +25,7 @@ use crate::recovery::{self, Orphan, Recovery};
 use crate::settings::{Settings, recovery_folder};
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
+use crate::tempo;
 use crate::timeline::{Playback, Timeline};
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
@@ -38,8 +38,6 @@ const PROJECT_EXTENSION: &str = "rustudio";
 const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
-/// Une mesure.
-const COUNT_IN_BEATS: u32 = 4;
 const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
@@ -201,6 +199,8 @@ pub struct App {
     track_reductions: [f32; MAX_TRACKS],
     bus_reductions: [f32; MAX_BUSES],
     limiter_reduction: f32,
+    /// Changements de tempo et de mesure que la barre est en train de régler.
+    tempo_held: Option<[f64; 2]>,
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
     master_meter: PeakMeter,
@@ -245,6 +245,7 @@ impl App {
             track_reductions: [0.0; MAX_TRACKS],
             bus_reductions: [0.0; MAX_BUSES],
             limiter_reduction: 0.0,
+            tempo_held: None,
             editing: None,
             master_meter: PeakMeter::new(now),
             export: None,
@@ -448,16 +449,18 @@ impl App {
                 }
             };
             let project = &mut self.document.project;
-            self.fit_when_loaded |= project.clips().next().is_none();
+            // Le premier fichier apporte ses tempos.
+            let alone = project.clips().next().is_none();
+            self.fit_when_loaded |= alone;
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             if project.import_midi(&file, &stem) < file.tracks.len() {
                 problems.push(format!(
                     "{name} : pistes en trop, le projet est limité à {MAX_TRACKS}"
                 ));
             }
-            if file.tempo_changes {
+            if !alone && !file.changes.is_empty() {
                 problems.push(format!(
-                    "{name} change de tempo en cours de route : un seul est gardé"
+                    "{name} change de tempo ou de mesure : ceux du projet sont gardés"
                 ));
             }
         }
@@ -813,7 +816,14 @@ impl App {
 
     /// Lance la lecture d'une prise.
     fn roll(&mut self) {
-        let beats = if self.count_in { COUNT_IN_BEATS } else { 0 };
+        // Une mesure, au départ de la prise.
+        let from = self.recording.as_ref().map_or(0.0, |take| take.from);
+        let map = self.document.project.tempo_map();
+        let beats = if self.count_in {
+            u32::from(map.at(from).signature.beats)
+        } else {
+            0
+        };
         self.send([
             Command::SetRecording(true),
             Command::CountIn(beats),
@@ -1154,10 +1164,10 @@ impl App {
             Action::LoopSelection => project.loop_selection(selected),
             Action::ToggleMetronome => self.metronome = !self.metronome,
             Action::Quantize => {
-                let step = self.piano.step(project.tempo);
+                let (map, step) = (project.tempo_map(), self.piano.step());
                 for id in selected.iter() {
                     if let Some(clip) = project.clip_mut(*id) {
-                        clip.quantize(step, |_| true);
+                        clip.quantize(&map, step, |_| true);
                     }
                 }
             }
@@ -1172,12 +1182,13 @@ impl App {
             Action::AudioDevices => self.audio_panel.open(ctx),
             Action::AddTrack => project.add_track(),
             Action::AddMidiTrack => {
-                let bar = 240.0 / f64::from(project.tempo);
-                let start = (playhead / bar).floor() * bar;
+                let map = project.tempo_map();
+                let start = map.bar_before(playhead);
+                let length = map.bars_later(start, 4) - start;
                 project.add_midi_track();
                 let track = project.tracks.len() - 1;
                 // Prêt à recevoir des notes : quatre mesures, ouvertes.
-                self.timeline.opened = project.add_midi_clip(track, start, 4.0 * bar);
+                self.timeline.opened = project.add_midi_clip(track, start, length);
             }
         }
     }
@@ -1351,25 +1362,41 @@ impl App {
                 self.monitoring = !self.monitoring;
             }
 
-            let mut tempo = self.document.project.tempo;
-            let musical = MusicalPosition::from_seconds(status.playhead, tempo);
+            let map = self.document.project.tempo_map();
+            let musical = map.position(status.playhead);
             // Temps avant le départ, à la place de la position.
             let musical = match status.counting {
                 0 => format!("{:>4}.{}", musical.bar, musical.beat),
                 left => format!("{:>6}", format!("-{left}")),
             };
             ui.monospace(format!("{}  {musical}", format_time(status.playhead)));
-            let tempo_control = ui.add_enabled(
-                !recording,
-                DragValue::new(&mut tempo)
-                    .range(MIN_TEMPO..=MAX_TEMPO)
-                    .speed(0.5)
-                    .max_decimals(1)
-                    .suffix(" BPM"),
-            );
-            if tempo_control.changed() {
-                self.document.project.set_tempo(tempo);
+            // Ce qui vaut à la tête de lecture, ou là où elle était au début du geste.
+            let project = &mut self.document.project;
+            let here = project.mark_starts(map.quarters(status.playhead));
+            let [tempo_at, signature_at] = self.tempo_held.unwrap_or(here);
+            let mut tempo = map.section(tempo_at).tempo;
+            let control = ui
+                .add_enabled(!recording, tempo::tempo_value(&mut tempo))
+                .on_hover_text("Tempo à la tête de lecture. Clic droit sur la règle pour en changer en cours de route");
+            if control.changed() {
+                project.set_tempo_at(tempo_at, tempo);
             }
+            let mut signature = map.section(signature_at).signature;
+            let button = Button::new(tempo::signature_name(signature));
+            let keep_open =
+                MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+            let menu = ui.add_enabled_ui(!recording, |ui| {
+                let menu = MenuButton::from_button(button).config(keep_open);
+                let (button, content) = menu.ui(ui, |ui| {
+                    if tempo::signature_picker(ui, &mut signature) {
+                        project.set_signature_at(signature_at, signature);
+                    }
+                });
+                button.on_hover_text("Temps par mesure et valeur d'un temps");
+                content.is_some()
+            });
+            let held = control.dragged() || control.has_focus() || menu.inner;
+            self.tempo_held = held.then_some([tempo_at, signature_at]);
             let looping = self.document.project.loop_range.enabled;
             if ui
                 .add_enabled(!recording, Button::selectable(looping, "Boucle"))
@@ -1629,20 +1656,27 @@ impl App {
             meter.update(input.take_peak(), now);
         }
         let transport = session.engine.transport();
+        let rate = f64::from(session.engine.sample_rate());
         let disk_error = session.engine.take_disk_error();
         let status = Status {
             playing: transport.playing,
             has_content: transport.end > 0,
-            playhead: transport.playhead as f64 / f64::from(session.engine.sample_rate()),
-            counting: (transport.counting as f64 / f64::from(session.engine.sample_rate())
-                * f64::from(transport.tempo)
-                / 60.0)
-                .ceil() as u32,
+            playhead: transport.playhead as f64 / rate,
+            counting: self.beats_left(
+                transport.counting as f64 / rate,
+                transport.playhead as f64 / rate,
+            ),
         };
         if let Some(error) = disk_error {
             self.fail(format!("Lecture d'un fichier interrompue : {error}."));
         }
         status
+    }
+
+    /// Temps qu'il reste à compter avant le départ, à `playhead`.
+    fn beats_left(&self, seconds: f64, playhead: f64) -> u32 {
+        let map = self.document.project.tempo_map();
+        (seconds / map.at(playhead).beat_seconds()).ceil() as u32
     }
 
     /// Raccourcis clavier, relevés avant les widgets : sinon Espace activerait

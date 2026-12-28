@@ -27,6 +27,7 @@ mod plugin;
 mod space;
 mod streaming;
 pub mod synth;
+mod tempo;
 mod track;
 mod transport;
 
@@ -50,4 +51,7 @@ pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
 pub use space::Space;
-pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};
+pub use tempo::{
+    DEFAULT_TEMPO, GridLine, LineKind, MAX_TEMPO, MAX_TEMPO_MARKS, MIN_TEMPO, MusicalPosition,
+    Section, Signature, TempoMap, TempoMark,
+};

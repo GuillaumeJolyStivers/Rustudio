@@ -1,11 +1,11 @@
 //! Timeline multipiste : règle, couloirs, clips, tête de lecture. Modifie
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
-use daw_core::Strip;
+use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, InputState, Mesh, Painter,
-    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, pos2, vec2,
+    PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 
 use crate::automation::{self, Curves, Shown};
@@ -15,6 +15,7 @@ use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{Clip, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project, Selection};
 use crate::strip::{self, Panel};
+use crate::tempo;
 
 const STRIP_WIDTH: f32 = 230.0;
 /// Bande de la boucle, au-dessus des graduations.
@@ -29,7 +30,9 @@ const CURVE_MARGIN: f32 = 10.0;
 /// Distance à laquelle la souris attrape un point.
 const POINT_REACH: f32 = 9.0;
 
-const BEATS_PER_BAR: f64 = 4.0;
+const MARK: Color32 = Color32::from_rgb(214, 158, 46);
+/// Distance, en pixels, où un clic droit vise un changement de tempo.
+const MARK_REACH: f32 = 8.0;
 /// Écart minimal entre deux traits de la règle, en pixels.
 const MIN_BEAT_SPACING: f64 = 14.0;
 const MIN_LABEL_SPACING: f64 = 56.0;
@@ -85,7 +88,7 @@ struct ClipDrag {
 impl ClipDrag {
     /// Décale la sélection en bloc, sans la déformer aux limites du projet.
     /// `row` : piste visée par le clip attrapé.
-    fn move_clips(&self, project: &mut Project, shift: f64, row: isize) {
+    fn move_clips(&self, project: &mut Project, map: &TempoMap, shift: f64, row: isize) {
         let mut first = f64::INFINITY;
         let (mut top, mut bottom, mut grabbed_row) = (usize::MAX, 0, 0);
         for (track, clip) in &self.group {
@@ -103,9 +106,17 @@ impl ClipDrag {
         }
         let shift = shift.max(-first);
         let rows = (row - grabbed_row).clamp(highest, lowest);
+        // Un clip MIDI garde sa durée en temps, même sous un autre tempo.
+        let from = map.quarters(self.original.start);
+        let ahead = (map.quarters(self.original.start + shift) - from).max(-map.quarters(first));
         for (track, original) in &self.group {
             if let Some(clip) = project.clip_mut(original.id) {
-                clip.start = original.start + shift;
+                *clip = original.clone();
+                if clip.is_midi() && !map.is_steady() {
+                    clip.remap(|time| map.seconds(map.quarters(time) + ahead));
+                } else {
+                    clip.start = original.start + shift;
+                }
             }
             project.move_to_track(original.id, track.saturating_add_signed(rows));
         }
@@ -216,6 +227,8 @@ pub struct Timeline {
     drag: Option<ClipDrag>,
     marquee: Option<Marquee>,
     loop_drag: Option<LoopDrag>,
+    /// Position musicale que règle le menu de la règle, en noires.
+    mark: f64,
     /// Point de courbe tenu : tranche et rang.
     point_drag: Option<(Strip, usize)>,
     /// Courbe montrée sur chaque tranche.
@@ -242,6 +255,7 @@ impl Timeline {
             drag: None,
             marquee: None,
             loop_drag: None,
+            mark: 0.0,
             point_drag: None,
             curves: Curves::new(),
             rows_top: 0.0,
@@ -338,8 +352,20 @@ impl Timeline {
         {
             seek = Some(self.time(ruler, pointer.x));
         }
-        let beats = self.visible_beats(project.tempo);
-        self.paint_ruler(ui, ruler, &beats);
+        if playback.recording_from.is_none() {
+            if ruler_response.secondary_clicked()
+                && let Some(pointer) = ruler_response.interact_pointer_pos()
+            {
+                self.mark = self.mark_near(ruler, pointer.x, project);
+            }
+            // Un clic dans le menu ne le ferme pas : on y règle des valeurs.
+            Popup::context_menu(&ruler_response)
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| tempo::mark_menu(ui, project, self.mark));
+        }
+        let map = project.tempo_map();
+        let beats = self.visible_beats(&map);
+        self.paint_ruler(ui, ruler, &beats, project);
         self.paint_loop_bar(ui, loop_bar, project.loop_range);
 
         let mut removed = None;
@@ -407,9 +433,9 @@ impl Timeline {
         self.paint_loop_region(ui, rows, project.loop_range);
         if let Some((track, time)) = self.blank.take() {
             // Une mesure, celle où l'on a cliqué.
-            let bar = BEATS_PER_BAR * 60.0 / f64::from(project.tempo);
-            let start = (time / bar).floor() * bar;
-            self.opened = project.add_midi_clip(track, start, bar).or(self.opened);
+            let start = map.bar_before(time);
+            let length = map.bars_later(start, 1) - start;
+            self.opened = project.add_midi_clip(track, start, length).or(self.opened);
         }
         if let Some(index) = removed {
             project.tracks.remove(index);
@@ -459,18 +485,12 @@ impl Timeline {
         });
         if let Some(pointer) = pointer {
             let moved = self.raw_time(lanes, pointer.x) - drag.grabbed;
-            let tempo = project.tempo;
-            let place = |time: f64| {
-                if free {
-                    time
-                } else {
-                    snap_to_beat(time, tempo)
-                }
-            };
+            let map = project.tempo_map();
+            let place = |time: f64| if free { time } else { map.snap(time, None) };
             if drag.kind == DragKind::Move {
                 let shift = place(drag.original.start + moved) - drag.original.start;
                 let row = ((pointer.y - self.rows_top) / LANE_HEIGHT).max(0.0) as isize;
-                drag.move_clips(project, shift, row);
+                drag.move_clips(project, &map, shift, row);
             } else if let Some(clip) = project.clip_mut(drag.original.id) {
                 let available = if clip.is_midi() {
                     Some(f64::INFINITY)
@@ -540,13 +560,9 @@ impl Timeline {
             response.on_hover_cursor(cursor).on_hover_text(hint);
         }
         if let (Some(drag), Some(pointer)) = (&self.loop_drag, pointer) {
-            let tempo = project.tempo;
+            let map = project.tempo_map();
             project.loop_range = drag.apply(self.raw_time(bar, pointer.x), |time| {
-                if free {
-                    time
-                } else {
-                    snap_to_beat(time, tempo)
-                }
+                if free { time } else { map.snap(time, None) }
             });
         }
         if !down {
@@ -677,23 +693,23 @@ impl Timeline {
     }
 
     /// Fond d'un couloir et ses temps.
-    fn grid(&self, ui: &Ui, lane: Rect, beats: &[Beat]) -> Painter {
+    fn grid(&self, ui: &Ui, lane: Rect, beats: &[GridLine]) -> Painter {
         let painter = ui.painter_at(lane);
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
         painter.rect_filled(lane, CornerRadius::ZERO, ui.visuals().extreme_bg_color);
         for beat in beats {
-            let color = if beat.is_bar {
+            let color = if beat.kind == LineKind::Bar {
                 line.color
             } else {
                 line.color.gamma_multiply(0.4)
             };
-            painter.vline(self.x(lane, beat.time), lane.y_range(), (1.0, color));
+            painter.vline(self.x(lane, beat.seconds), lane.y_range(), (1.0, color));
         }
         painter
     }
 
     /// Couloir d'un bus, présent seulement quand on montre une de ses courbes.
-    fn bus_row(&mut self, ui: &mut Ui, project: &mut Project, index: usize, beats: &[Beat]) {
+    fn bus_row(&mut self, ui: &mut Ui, project: &mut Project, index: usize, beats: &[GridLine]) {
         let strip = Strip::Bus(index);
         let Some(shown) = self.curves.get(&strip) else {
             return;
@@ -744,7 +760,7 @@ impl Timeline {
             strip,
             &shown,
             &mut points,
-            project.tempo,
+            &project.tempo_map(),
         );
         let changed = points != before;
 
@@ -842,7 +858,7 @@ impl Timeline {
         strip: Strip,
         shown: &Shown,
         points: &mut Vec<Point>,
-        tempo: f32,
+        map: &TempoMap,
     ) {
         let (pointer, pressed, erased, down, free) = ui.input(|input| {
             (
@@ -859,11 +875,7 @@ impl Timeline {
         let inner = lane.shrink2(vec2(0.0, CURVE_MARGIN));
         let time = self.time(lane, at.x);
         let target = Point {
-            time: if free {
-                time
-            } else {
-                snap_to_beat(time, tempo)
-            },
+            time: if free { time } else { map.snap(time, None) },
             value: shown.scale.value((inner.bottom() - at.y) / inner.height()),
         };
         if response.contains_pointer() {
@@ -915,7 +927,7 @@ impl Timeline {
         index: usize,
         project: &Project,
         media: &Media,
-        beats: &[Beat],
+        beats: &[GridLine],
     ) -> Option<f64> {
         // Le fond avant les clips : egui donne la priorité au dernier déclaré.
         let id = ui.scope_id().with(("lane", index));
@@ -1196,59 +1208,78 @@ impl Timeline {
         painter.with_clip_rect(visible).add(Shape::mesh(mesh));
     }
 
-    fn visible_beats(&self, tempo: f32) -> Vec<Beat> {
-        let beat = 60.0 / f64::from(tempo);
-        let mut step = 1.0;
-        while step * beat * self.scale < MIN_BEAT_SPACING {
-            // 1 temps, 1 mesure, puis 2, 4, 8 mesures…
-            step *= if step < BEATS_PER_BAR {
-                BEATS_PER_BAR
-            } else {
-                2.0
-            };
-        }
-        let first = (self.origin / beat / step).floor() as u64;
-        let last = ((self.origin + self.width / self.scale) / beat / step).ceil() as u64;
-        (first..=last)
-            .map(|index| {
-                let position = index as f64 * step;
-                Beat {
-                    time: position * beat,
-                    is_bar: position % BEATS_PER_BAR == 0.0,
-                    bar: (position / BEATS_PER_BAR) as u64 + 1,
-                }
-            })
-            .collect()
+    fn visible_beats(&self, map: &TempoMap) -> Vec<GridLine> {
+        // Un numéro commencé hors du cadre reste lisible.
+        let from = self.origin - MIN_LABEL_SPACING / self.scale;
+        let to = self.origin + self.width / self.scale;
+        map.grid(from, to, None, MIN_BEAT_SPACING / self.scale)
     }
 
-    fn paint_ruler(&self, ui: &Ui, ruler: Rect, beats: &[Beat]) {
+    fn paint_ruler(&self, ui: &Ui, ruler: Rect, beats: &[GridLine], project: &Project) {
         let painter = ui.painter_at(ruler);
         let line = ui.visuals().widgets.noninteractive.bg_stroke;
+        let font = FontId::proportional(11.0);
         painter.rect_filled(ruler, CornerRadius::ZERO, ui.visuals().faint_bg_color);
+        let map = project.tempo_map();
+        let marks = project.changes.iter();
+        // De droite à gauche : un nom laisse la place à celui qui le suit.
+        let mut free = f32::INFINITY;
+        let mut names = Vec::new();
+        for mark in marks.rev() {
+            let x = self.x(ruler, map.seconds(mark.position));
+            if x > ruler.right() || x < ruler.left() - 120.0 {
+                continue;
+            }
+            painter.vline(x, ruler.y_range(), Stroke::new(1.5, MARK));
+            let color = ui.visuals().strong_text_color();
+            let name = painter.layout_no_wrap(tempo::mark_name(mark), font.clone(), color);
+            let place = Rect::from_min_size(pos2(x + 3.0, ruler.top() + 1.0), name.size());
+            if place.right() + 4.0 < free {
+                painter.rect_filled(place.expand2(vec2(2.0, 0.0)), 2, MARK.gamma_multiply(0.35));
+                painter.galley(place.min, name, color);
+                free = x;
+                names.push(place);
+            }
+        }
         let mut next_label = f32::NEG_INFINITY;
         for beat in beats {
-            let x = self.x(ruler, beat.time);
-            let height = if beat.is_bar { 10.0 } else { 5.0 };
+            let x = self.x(ruler, beat.seconds);
+            let is_bar = beat.kind == LineKind::Bar;
+            let height = if is_bar { 10.0 } else { 5.0 };
             painter.vline(x, ruler.bottom() - height..=ruler.bottom(), line);
-            if beat.is_bar && x >= next_label {
-                painter.text(
-                    pos2(x + 3.0, ruler.top() + 2.0),
-                    Align2::LEFT_TOP,
-                    beat.bar,
-                    FontId::proportional(11.0),
+            if is_bar && x >= next_label {
+                // Après le nom du changement, s'il y en a un là.
+                let name = names
+                    .iter()
+                    .find(|name| (name.left() - 3.0 - x).abs() < 1.0);
+                let left = name.map_or(x + 3.0, |name| name.right() + 5.0);
+                let number = painter.layout_no_wrap(
+                    beat.bar.to_string(),
+                    font.clone(),
                     ui.visuals().text_color(),
                 );
-                next_label = x + MIN_LABEL_SPACING as f32;
+                let place = Rect::from_min_size(pos2(left, ruler.top() + 2.0), number.size());
+                if names.iter().any(|name| name.intersects(place)) {
+                    continue;
+                }
+                next_label = (x + MIN_LABEL_SPACING as f32).max(place.right() + 6.0);
+                painter.galley(place.min, number, ui.visuals().text_color());
             }
         }
         ui.painter().hline(ruler.x_range(), ruler.bottom(), line);
     }
-}
 
-struct Beat {
-    time: f64,
-    is_bar: bool,
-    bar: u64,
+    /// Position musicale visée par un clic droit sur la règle : un changement tout
+    /// proche, sinon le début de mesure le plus proche.
+    fn mark_near(&self, ruler: Rect, x: f32, project: &Project) -> f64 {
+        let map = project.tempo_map();
+        let distance = |position: f64| (self.x(ruler, map.seconds(position)) - x).abs();
+        let marks = project.changes.iter().map(|mark| mark.position);
+        marks
+            .filter(|position| distance(*position) <= MARK_REACH)
+            .min_by(|a, b| distance(*a).total_cmp(&distance(*b)))
+            .unwrap_or_else(|| tempo::nearest_bar(&map, self.raw_time(ruler, x)))
+    }
 }
 
 fn loop_color(range: LoopRange) -> Color32 {
@@ -1262,11 +1293,6 @@ fn loop_color(range: LoopRange) -> Color32 {
 /// Ctrl ou Maj : ajoute à la sélection au lieu de la remplacer.
 fn extends_selection(input: &InputState) -> bool {
     input.modifiers.command || input.modifiers.shift
-}
-
-fn snap_to_beat(time: f64, tempo: f32) -> f64 {
-    let beat = 60.0 / f64::from(tempo);
-    ((time / beat).round() * beat).max(0.0)
 }
 
 #[cfg(test)]
@@ -1670,10 +1696,12 @@ mod tests {
         let mut timeline = Timeline::new();
         for scale in [MIN_SCALE, 10.0, 100.0, MAX_SCALE] {
             timeline.scale = scale;
-            let beats = timeline.visible_beats(400.0);
+            let beats = timeline.visible_beats(&TempoMap::constant(400.0));
             assert!(beats.len() < 100, "{} traits à {scale}", beats.len());
-            let gap = (beats[1].time - beats[0].time) * scale;
-            assert!(gap >= MIN_BEAT_SPACING);
+            for pair in beats.windows(2) {
+                let gap = (pair[1].seconds - pair[0].seconds) * scale;
+                assert!(gap >= MIN_BEAT_SPACING - 1.0e-6, "{gap}");
+            }
         }
     }
 }

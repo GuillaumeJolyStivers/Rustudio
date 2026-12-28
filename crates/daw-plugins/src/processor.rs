@@ -20,7 +20,6 @@ use crate::host::Host;
 /// Réglages transmis par bloc ; le reste attend le suivant.
 const PARAMS_PER_BLOCK: usize = 64;
 const EVENT_CAPACITY: usize = 1024;
-const BEATS_PER_BAR: f64 = 4.0;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -485,8 +484,6 @@ impl Drop for Processor {
 
 fn transport(state: &PlayState, sample_rate: u32) -> clap_event_transport {
     let seconds = state.position as f64 / f64::from(sample_rate);
-    let beats = seconds * f64::from(state.tempo) / 60.0;
-    let bar = (beats / BEATS_PER_BAR).floor();
     let mut flags = CLAP_TRANSPORT_HAS_TEMPO
         | CLAP_TRANSPORT_HAS_BEATS_TIMELINE
         | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE
@@ -497,7 +494,7 @@ fn transport(state: &PlayState, sample_rate: u32) -> clap_event_transport {
     clap_event_transport {
         header: header::<clap_event_transport>(0, CLAP_EVENT_TRANSPORT),
         flags,
-        song_pos_beats: (beats * CLAP_BEATTIME_FACTOR as f64) as i64,
+        song_pos_beats: (state.quarters * CLAP_BEATTIME_FACTOR as f64) as i64,
         song_pos_seconds: (seconds * CLAP_SECTIME_FACTOR as f64) as i64,
         tempo: f64::from(state.tempo),
         tempo_inc: 0.0,
@@ -505,9 +502,9 @@ fn transport(state: &PlayState, sample_rate: u32) -> clap_event_transport {
         loop_end_beats: 0,
         loop_start_seconds: 0,
         loop_end_seconds: 0,
-        bar_start: (bar * BEATS_PER_BAR * CLAP_BEATTIME_FACTOR as f64) as i64,
-        bar_number: bar as i32,
-        tsig_num: 4,
-        tsig_denom: 4,
+        bar_start: (state.bar_start * CLAP_BEATTIME_FACTOR as f64) as i64,
+        bar_number: state.bar as i32,
+        tsig_num: u16::from(state.signature.beats),
+        tsig_denom: u16::from(state.signature.unit),
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::dsp::Smoother;
 use crate::effects::{EchoSettings, EffectSettings, ReverbSettings, TONE_RANGE};
-use crate::transport::MIN_TEMPO;
+use crate::tempo::MIN_TEMPO;
 
 /// Lissage du dosage et des autres réglages.
 const GLIDE_SECONDS: f32 = 0.02;

@@ -11,7 +11,7 @@ use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
     ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
-    MAX_TRACKS, MIN_TEMPO, Region, Strip, fade_curve,
+    MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark, fade_curve,
 };
 use daw_io::{MidiFile, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
@@ -35,8 +35,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
 /// 6 : contrôleurs MIDI. 7 : automation.
-/// 8 : écho, réverbération et limiteur.
-const FILE_VERSION: u32 = 8;
+/// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
+const FILE_VERSION: u32 = 9;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -59,7 +59,7 @@ pub struct PluginSlot {
 }
 
 /// Note d'un clip MIDI. Instants en secondes, comme le reste du projet : changer
-/// le tempo les recalcule (voir `Project::set_tempo`).
+/// le tempo les recalcule (voir `Project::retime`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     /// Depuis le début du contenu, avant rognage.
@@ -176,18 +176,40 @@ impl Clip {
         &mut self.curves[index]
     }
 
-    /// Cale le début des notes sur un pas de grille, compté depuis le début du
-    /// projet. Leur durée ne change pas. `chosen` : rangs des notes, ou toutes.
-    pub fn quantize(&mut self, step: f64, chosen: impl Fn(usize) -> bool) {
+    /// Déplace tout le contenu : `moved` donne la nouvelle place de chaque instant du
+    /// projet. Sert à garder en mesure un clip MIDI quand le tempo diffère.
+    pub fn remap(&mut self, moved: impl Fn(f64) -> f64) {
+        let shift = self.start - self.offset;
+        let origin = moved(shift);
+        let (start, end) = (moved(self.start), moved(self.end()));
+        for note in self.notes.iter_mut().flatten() {
+            let (from, to) = (moved(note.start + shift), moved(note.end() + shift));
+            note.start = from - origin;
+            note.length = to - from;
+        }
+        for point in self.curves.iter_mut().flat_map(|curve| &mut curve.points) {
+            point.time = moved(point.time + shift) - origin;
+        }
+        self.start = start;
+        self.offset = start - origin;
+        self.length = end - start;
+    }
+
+    /// Cale le début des notes sur la grille du projet, de pas `step` en noires.
+    /// Leur durée ne change pas. `chosen` : rangs des notes, ou toutes.
+    pub fn quantize(&mut self, map: &TempoMap, step: f64, chosen: impl Fn(usize) -> bool) {
         let shift = self.start - self.offset;
         let heard = self.start - 1.0e-6..self.end() - 1.0e-6;
         for (index, note) in self.notes.iter_mut().flatten().enumerate() {
             if chosen(index) {
                 let old = note.start + shift;
-                let mut time = (old / step).round() * step;
+                let quarters = map.quarters(old);
+                let nearest = map.nearest(quarters, Some(step));
+                let mut time = map.seconds(nearest);
                 if heard.contains(&old) && !heard.contains(&time) {
                     // Une note audible ne doit pas sortir du clip.
-                    let inward = if time > old { time - step } else { time + step };
+                    let (before, after) = map.around(quarters, step);
+                    let inward = map.seconds(if nearest == after { before } else { after });
                     time = if heard.contains(&inward) { inward } else { old };
                 }
                 note.start = (time - shift).max(0.0);
@@ -197,11 +219,10 @@ impl Clip {
 
     /// Allonge un clip MIDI jusqu'à la mesure qui contient `end`, compté depuis le
     /// début du contenu.
-    pub fn cover(&mut self, end: f64, tempo: f32) {
+    pub fn cover(&mut self, end: f64, map: &TempoMap) {
         if end > self.offset + self.length + 1.0e-6 {
-            let bar = 240.0 / f64::from(tempo);
             let end = end - self.offset + self.start;
-            self.length = (end / bar - 1.0e-6).ceil() * bar - self.start;
+            self.length = map.bar_after(end) - self.start;
         }
     }
 
@@ -393,7 +414,12 @@ impl LoopRange {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// Tempo et mesure au début ; `changes` donne la suite.
     pub tempo: f32,
+    #[serde(default)]
+    pub signature: Signature,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<TempoMark>,
     #[serde(default)]
     pub loop_range: LoopRange,
     pub master_db: f32,
@@ -409,6 +435,8 @@ impl Default for Project {
     fn default() -> Self {
         Self {
             tempo: DEFAULT_TEMPO,
+            signature: Signature::default(),
+            changes: Vec::new(),
             loop_range: LoopRange::default(),
             master_db: 0.0,
             limiter: LimiterSettings {
@@ -424,10 +452,13 @@ impl Default for Project {
 /// Clips copiés, indépendants du projet d'où ils viennent.
 #[derive(Default)]
 pub struct Clipboard {
-    /// Rang de la piste et clip, placé par rapport au premier.
+    /// Rang de la piste et clip, tel qu'il était.
     clips: Vec<(usize, Clip)>,
     /// Du début du premier clip à la fin du dernier.
+    start: f64,
     length: f64,
+    /// Tempo du projet d'origine.
+    map: TempoMap,
 }
 
 impl Clipboard {
@@ -467,15 +498,14 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
 }
 
 /// Range ce qui est joué dans les clips d'une piste.
-struct Placement {
+struct Placement<'a> {
     next_id: u64,
-    /// Durée d'une mesure.
-    bar: f64,
+    map: &'a TempoMap,
     /// Clip créé pour cette prise : il s'allonge jusqu'au clip suivant.
     created: Option<usize>,
 }
 
-impl Placement {
+impl Placement<'_> {
     /// Rang du clip qui reçoit ce qui dure de `start` à `end`, allongé pour le
     /// contenir. En crée un s'il le faut.
     fn clip_for(&mut self, clips: &mut Vec<Clip>, start: f64, end: f64) -> usize {
@@ -491,7 +521,7 @@ impl Placement {
                 let free = ends
                     .filter(|end| *end <= start + 1.0e-6)
                     .fold(0.0, f64::max);
-                let first_bar = (start / self.bar + 1.0e-6).floor() * self.bar;
+                let first_bar = self.map.bar_before(start);
                 clips.push(Clip::midi(self.next_id, first_bar.max(free)));
                 self.next_id += 1;
                 self.created = Some(clips.len() - 1);
@@ -507,7 +537,7 @@ impl Placement {
         let clip = &mut clips[index];
         if end > clip_end + 1.0e-6 {
             // Mesure entière, sans mordre sur le clip suivant plus que la note.
-            let rounded = (end / self.bar - 1.0e-6).ceil() * self.bar;
+            let rounded = self.map.bar_after(end);
             clip.length = rounded.min(next).max(end) - clip.start;
         }
         index
@@ -545,7 +575,7 @@ impl Project {
             self.loop_range = LoopRange {
                 enabled: true,
                 start: 0.0,
-                end: 16.0 * 60.0 / f64::from(self.tempo),
+                end: self.tempo_map().bars_later(0.0, 4),
             };
         }
     }
@@ -726,22 +756,25 @@ impl Project {
     }
 
     pub fn copy(&self, selection: &Selection) -> Clipboard {
-        let mut clips = self.selected_clips(selection);
+        let clips = self.selected_clips(selection);
         let starts = clips.iter().map(|(_, clip)| clip.start);
         let start = starts.fold(f64::INFINITY, f64::min);
-        for (_, clip) in &mut clips {
-            clip.start -= start;
-        }
-        let length = clips.iter().map(|(_, clip)| clip.end());
+        let ends = clips.iter().map(|(_, clip)| clip.end());
         Clipboard {
-            length: length.fold(0.0, f64::max),
+            start,
+            length: ends.fold(0.0, f64::max) - start,
             clips,
+            map: self.tempo_map(),
         }
     }
 
     /// Colle à `time`, chaque clip sur la piste de même rang que l'original, ou la
-    /// suivante du même genre. Crée les pistes manquantes. Renvoie les nouveaux clips.
+    /// suivante du même genre. Crée les pistes manquantes. Un clip MIDI garde sa durée
+    /// en temps. Renvoie les nouveaux clips.
     pub fn paste(&mut self, clipboard: &Clipboard, time: f64) -> Selection {
+        let map = self.tempo_map();
+        let same = map.is_steady() && map == clipboard.map;
+        let ahead = map.quarters(time) - clipboard.map.quarters(clipboard.start);
         let mut pasted = Selection::new();
         for (track, clip) in &clipboard.clips {
             let suitable = |tracks: &[Track]| {
@@ -761,11 +794,13 @@ impl Project {
                 continue;
             };
             let id = self.next_id();
-            self.tracks[target].clips.push(Clip {
-                id,
-                start: time + clip.start,
-                ..clip.clone()
-            });
+            let mut copy = Clip { id, ..clip.clone() };
+            if clip.is_midi() && !same {
+                copy.remap(|time| map.seconds(clipboard.map.quarters(time) + ahead));
+            } else {
+                copy.start = time + (clip.start - clipboard.start);
+            }
+            self.tracks[target].clips.push(copy);
             pasted.insert(id);
         }
         pasted
@@ -828,14 +863,14 @@ impl Project {
     pub fn record(&mut self, track: usize, played: &Performance) -> Selection {
         let mut touched = Selection::new();
         let next_id = self.next_id();
-        let bar = 240.0 / f64::from(self.tempo);
+        let map = self.tempo_map();
         let Some(track) = self.tracks.get_mut(track).filter(|track| track.is_midi()) else {
             return touched;
         };
         let clips = &mut track.clips;
         let mut place = Placement {
             next_id,
-            bar,
+            map: &map,
             created: None,
         };
         let mut notes = played.notes.iter().peekable();
@@ -889,25 +924,32 @@ impl Project {
     }
 
     /// Ajoute une piste par piste du fichier, au début du projet, et renvoie leur
-    /// nombre. Un projet sans clip prend le tempo du fichier ; sinon les notes
-    /// suivent celui du projet.
+    /// nombre. Un projet sans clip prend les tempos et les mesures du fichier ; sinon
+    /// les notes suivent ceux du projet.
     pub fn import_midi(&mut self, file: &MidiFile, name: &str) -> usize {
-        if self.clips().next().is_none()
-            && let Some(tempo) = file.tempo
-        {
-            self.set_tempo(tempo);
+        let given = file.tempo.is_some() || file.signature.is_some();
+        if given && self.clips().next().is_none() {
+            self.retime(|project| {
+                project.tempo = file.tempo.unwrap_or(project.tempo);
+                project.signature = file.signature.unwrap_or(project.signature);
+                project.changes.clone_from(&file.changes);
+            });
         }
-        let beat = 60.0 / f64::from(self.tempo);
+        let map = self.tempo_map();
         let mut added = 0;
         for source in &file.tracks {
             if self.tracks.len() >= MAX_TRACKS {
                 break;
             }
-            let notes = source.notes.iter().map(|note| Note {
-                start: note.start * beat,
-                length: (note.length * beat).clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS),
-                pitch: note.pitch,
-                velocity: note.velocity,
+            let notes = source.notes.iter().map(|note| {
+                let start = map.seconds(note.start);
+                let length = map.seconds(note.start + note.length) - start;
+                Note {
+                    start,
+                    length: length.clamp(MIN_NOTE_SECONDS, MAX_START_SECONDS),
+                    pitch: note.pitch,
+                    velocity: note.velocity,
+                }
             });
             let notes: Vec<_> = notes
                 .filter(|note| note.start <= MAX_START_SECONDS)
@@ -918,7 +960,7 @@ impl Project {
                 ..Clip::midi(self.next_id(), 0.0)
             };
             for control in &source.controls {
-                let time = control.time * beat;
+                let time = map.seconds(control.time);
                 if time <= MAX_START_SECONDS {
                     clip.curve_mut(control.controller).points.push(Point {
                         time,
@@ -926,7 +968,7 @@ impl Project {
                     });
                 }
             }
-            clip.cover(end, self.tempo);
+            clip.cover(end, &map);
             self.add_midi_track();
             if let Some(track) = self.tracks.last_mut() {
                 track.name = source.name.clone().unwrap_or_else(|| name.to_owned());
@@ -940,34 +982,92 @@ impl Project {
         added
     }
 
-    /// Change le tempo. Les clips MIDI gardent leur place en mesures, donc bougent
+    pub fn tempo_map(&self) -> TempoMap {
+        TempoMap::new(self.tempo, self.signature, &self.changes)
+    }
+
+    /// Change les tempos. Les clips MIDI gardent leur place en mesures, donc bougent
     /// en secondes, avec les courbes de leur piste ; l'audio reste où il est.
-    pub fn set_tempo(&mut self, tempo: f32) {
-        let ratio = f64::from(self.tempo) / f64::from(tempo);
-        self.tempo = tempo;
+    fn retime(&mut self, change: impl FnOnce(&mut Self)) {
+        let old = self.tempo_map();
+        change(self);
+        let new = self.tempo_map();
+        if old == new {
+            return;
+        }
+        let moved = |time: f64| new.seconds(old.quarters(time));
         for track in self.tracks.iter_mut().filter(|track| track.is_midi()) {
             let own = track.automation.iter_mut().map(|curve| &mut curve.points);
             let slots = track.instrument_plugin.iter_mut().chain(&mut track.plugins);
             let slots = slots.flat_map(|slot| &mut slot.automation);
             for points in own.chain(slots.map(|curve| &mut curve.points)) {
                 for point in points {
-                    point.time *= ratio;
+                    point.time = moved(point.time);
                 }
             }
         }
         let clips = self.tracks.iter_mut().flat_map(|track| &mut track.clips);
         for clip in clips.filter(|clip| clip.is_midi()) {
-            for value in [&mut clip.start, &mut clip.offset, &mut clip.length] {
-                *value *= ratio;
-            }
-            for note in clip.notes.iter_mut().flatten() {
-                note.start *= ratio;
-                note.length *= ratio;
-            }
-            for point in clip.curves.iter_mut().flat_map(|curve| &mut curve.points) {
-                point.time *= ratio;
-            }
+            clip.remap(moved);
         }
+    }
+
+    /// Changement placé à `position`, en noires, créé au besoin.
+    fn mark(&mut self, position: f64) -> &mut TempoMark {
+        let found = self.changes.iter().position(|mark| mark.is_at(position));
+        let index = found.unwrap_or_else(|| {
+            let index = self
+                .changes
+                .partition_point(|mark| mark.position < position);
+            let mark = TempoMark {
+                position,
+                tempo: None,
+                signature: None,
+            };
+            self.changes.insert(index, mark);
+            index
+        });
+        &mut self.changes[index]
+    }
+
+    /// Tempo à partir de `position`, en noires, jusqu'au changement suivant.
+    pub fn set_tempo_at(&mut self, position: f64, tempo: f32) {
+        self.retime(|project| {
+            if position <= 0.0 {
+                project.tempo = tempo;
+            } else {
+                project.mark(position).tempo = Some(tempo);
+            }
+        });
+    }
+
+    /// Mesure à partir de `position`, en noires, jusqu'au changement suivant.
+    pub fn set_signature_at(&mut self, position: f64, signature: Signature) {
+        self.retime(|project| {
+            if position <= 0.0 {
+                project.signature = signature;
+            } else {
+                project.mark(position).signature = Some(signature);
+            }
+        });
+    }
+
+    pub fn remove_mark(&mut self, position: f64) {
+        self.retime(|project| project.changes.retain(|mark| !mark.is_at(position)));
+    }
+
+    /// Où commence, en noires, ce qui vaut à `position` : tempo, puis mesure.
+    pub fn mark_starts(&self, position: f64) -> [f64; 2] {
+        let last = |given: fn(&TempoMark) -> bool| {
+            let marks = self.changes.iter().rev().filter(|mark| given(mark));
+            let mut started =
+                marks.filter(|mark| mark.position <= position || mark.is_at(position));
+            started.next().map_or(0.0, |mark| mark.position)
+        };
+        [
+            last(|mark| mark.tempo.is_some()),
+            last(|mark| mark.signature.is_some()),
+        ]
     }
 
     /// Ajoute un bus, dans la limite permise.
@@ -1088,6 +1188,10 @@ impl Project {
     /// Rend sûr un projet lu sur disque, qui a pu être modifié à la main.
     fn normalize(&mut self, folder: &Path) {
         self.tempo = self.tempo.clamp(MIN_TEMPO, MAX_TEMPO);
+        if !self.signature.is_valid() {
+            self.signature = Signature::default();
+        }
+        TempoMark::normalize(&mut self.changes);
         self.master_db = self.master_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
         self.limiter = self.limiter.sanitized();
         self.tracks.truncate(MAX_TRACKS);
@@ -1442,7 +1546,7 @@ pub mod tests {
         assert!(!bends(&project).contains(&(144_000, 1.0)));
 
         // Au double du tempo, tout arrive deux fois plus tôt.
-        project.set_tempo(240.0);
+        project.set_tempo_at(0.0, 240.0);
         assert!(bends(&project).contains(&(54_000, 0.5)));
 
         let saved = project.to_json().unwrap();
@@ -1469,13 +1573,14 @@ pub mod tests {
         // Un clip rogné ne décale pas la grille.
         clip.start += 0.1;
         clip.offset += 0.1;
-        clip.quantize(0.25, |index| index != 2);
+        let map = TempoMap::default();
+        clip.quantize(&map, 0.5, |index| index != 2);
         let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
         assert_eq!(starts, [108_000, 120_000, 139_200]);
         // Près de la fin du clip, vers l'intérieur plutôt que dehors.
         let clip = &mut project.tracks[0].clips[0];
         clip.length = 0.85;
-        clip.quantize(0.25, |_| true);
+        clip.quantize(&map, 0.5, |_| true);
         let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
         assert_eq!(starts, [108_000, 120_000, 132_000]);
     }
@@ -1564,7 +1669,8 @@ pub mod tests {
         };
         let mut file = MidiFile {
             tempo: Some(60.0),
-            tempo_changes: false,
+            signature: None,
+            changes: Vec::new(),
             tracks: vec![source(Some("Piano"), false), source(None, true)],
         };
         let mut project = Project::default();
@@ -1583,6 +1689,82 @@ pub mod tests {
         assert_eq!(project.tempo, 60.0);
         let notes = project.tracks[2].clips[0].notes.as_ref().unwrap();
         assert_eq!((notes[0].start, notes[0].length), (4.0, 2.0));
+    }
+
+    /// Fichier de deux mesures à 4/4, puis de mesures à 3/4, qui ralentit au
+    /// milieu : une note par temps.
+    fn slowing_file() -> MidiFile {
+        let mark = |position, tempo, signature| TempoMark {
+            position,
+            tempo,
+            signature,
+        };
+        let notes = (0..20).map(|beat| daw_io::MidiNote {
+            start: f64::from(beat),
+            length: 0.5,
+            pitch: 60,
+            velocity: 1.0,
+        });
+        MidiFile {
+            tempo: Some(100.0),
+            signature: Some(Signature::default()),
+            changes: vec![
+                mark(6.0, Some(80.0), None),
+                mark(8.0, Some(150.0), Some(Signature { beats: 3, unit: 4 })),
+            ],
+            tracks: vec![daw_io::MidiTrack {
+                name: None,
+                drums: false,
+                notes: notes.collect(),
+                controls: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn a_file_with_several_tempos_stays_on_the_grid() {
+        let mut project = Project::default();
+        project.import_midi(&slowing_file(), "ralenti");
+        let on_the_grid = |project: &Project| {
+            let map = project.tempo_map();
+            let lines = map.grid(0.0, 60.0, None, 0.0);
+            let frame = |line: &daw_core::GridLine| (line.seconds * 48_000.0).round() as u64;
+            let frames: Vec<_> = lines.iter().map(frame).collect();
+            played(project)
+                .iter()
+                .all(|(start, _, _)| frames.contains(start))
+        };
+        assert!(on_the_grid(&project));
+        // 6 temps à 100, 2 à 80, puis 12 à 150 : quatre mesures de 3.
+        let end = 3.6 + 1.5 + 12.0 * 0.4;
+        assert!((project.tracks[0].clips[0].end() - end).abs() < 1.0e-9);
+
+        // Tout suit un changement, et l'annuler remet tout en place.
+        let before = played(&project);
+        project.set_tempo_at(6.0, 50.0);
+        project.set_signature_at(14.0, Signature { beats: 5, unit: 8 });
+        assert!(on_the_grid(&project));
+        assert_ne!(played(&project), before);
+        assert_eq!(project.mark_starts(7.0), [6.0, 0.0]);
+        assert_eq!(project.mark_starts(14.0), [8.0, 14.0]);
+        let saved = project.to_json().unwrap();
+        let reopened = Project::from_json(saved).unwrap();
+        assert_eq!(reopened.tempo_map(), project.tempo_map());
+        project.remove_mark(14.0);
+        project.set_tempo_at(6.0, 80.0);
+        assert_eq!(played(&project), before);
+
+        // Copié sous un autre tempo : les notes restent sur les temps.
+        let mut project = Project::default();
+        project.import_midi(&slowing_file(), "ralenti");
+        let id = project.tracks[0].clips[0].id;
+        let clip = &mut project.tracks[0].clips[0];
+        clip.length = 2.4;
+        let pasted = project.copy(&Selection::from([id]));
+        project.tracks[0].clips.clear();
+        project.paste(&pasted, project.tempo_map().seconds(5.0));
+        assert_eq!(played(&project).len(), 4);
+        assert!(on_the_grid(&project));
     }
 
     #[test]
@@ -1621,7 +1803,7 @@ pub mod tests {
         assert_eq!(read.buses, project.buses);
 
         // Deux fois plus vite : la piste MIDI bouge, pas l'audio ni les bus.
-        project.set_tempo(project.tempo * 2.0);
+        project.set_tempo_at(0.0, project.tempo * 2.0);
         let track = &project.tracks[midi];
         assert_eq!(track.automation[0].points[1].time, 1.0);
         assert_eq!(track.plugins[0].automation[0].points[0].time, 1.0);
@@ -1636,12 +1818,12 @@ pub mod tests {
     fn midi_clips_follow_the_tempo_and_audio_does_not() {
         let mut project = midi_project();
         let before = project.clone();
-        project.set_tempo(60.0);
+        project.set_tempo_at(0.0, 60.0);
         assert_eq!(project.tracks[0], before.tracks[0]);
         let clip = &project.tracks[1].clips[0];
         assert_eq!((clip.start, clip.length), (4.0, 4.0));
         assert_eq!(clip.notes.as_ref().unwrap()[1].start, 1.0);
-        project.set_tempo(120.0);
+        project.set_tempo_at(0.0, 120.0);
         assert_eq!(project, before);
     }
 

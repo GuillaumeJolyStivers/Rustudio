@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use daw_core::{Controller, DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO};
+use daw_core::{Controller, DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, Signature, TempoMark};
 
 use crate::keys::{KeyEvent, Keys};
 
@@ -13,6 +13,7 @@ const META: u8 = 0xff;
 const META_NAME: u8 = 0x03;
 const META_END: u8 = 0x2f;
 const META_TEMPO: u8 = 0x51;
+const META_SIGNATURE: u8 = 0x58;
 /// Canal réservé aux percussions, compté depuis 0.
 const DRUMS: usize = 9;
 
@@ -46,10 +47,12 @@ pub struct MidiTrack {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MidiFile {
-    /// Tempo à la première note, si le fichier en donne un.
+    /// Tempo au début, si le fichier en donne un quelque part.
     pub tempo: Option<f32>,
-    /// Le tempo change ensuite.
-    pub tempo_changes: bool,
+    /// Mesure au début, si le fichier en donne une quelque part.
+    pub signature: Option<Signature>,
+    /// Changements suivants, dans l'ordre.
+    pub changes: Vec<TempoMark>,
     pub tracks: Vec<MidiTrack>,
 }
 
@@ -151,25 +154,43 @@ fn parse(bytes: &[u8]) -> Result<MidiFile, MidiFileError> {
     }
 
     let mut tracks = Vec::new();
-    let mut tempos = Vec::new();
+    let mut marks = Vec::new();
     while let Some((kind, content)) = file.chunk() {
         if kind == b"MTrk" {
-            read_track(content, ticks_per_beat, &mut tracks, &mut tempos);
+            read_track(content, ticks_per_beat, &mut tracks, &mut marks);
         }
     }
-    let starts = tracks.iter().map(|track: &MidiTrack| track.notes[0].start);
-    let first = starts.fold(f64::INFINITY, f64::min);
-    if first.is_infinite() {
+    if tracks.is_empty() {
         return Err(MidiFileError::Empty);
     }
-    tempos.sort_by(|a: &(f64, f32), b| a.0.total_cmp(&b.0));
-    let before = tempos.iter().rev().find(|(time, _)| *time <= first);
-    let tempo = before.map(|(_, tempo)| *tempo);
-    let current = tempo.unwrap_or(DEFAULT_TEMPO);
-    let mut later = tempos.iter().filter(|(time, _)| *time > first);
+    if division & 0x8000 != 0 {
+        // Les instants sont absolus : aucun tempo ne les change.
+        for mark in &mut marks {
+            mark.tempo = None;
+        }
+    }
+    let first = |mark: &&TempoMark| mark.position <= 0.0;
+    let tempos = || marks.iter().filter(|mark| mark.tempo.is_some());
+    let signatures = || marks.iter().filter(|mark| mark.signature.is_some());
+    // Avant le premier changement, le format prévoit 120 et 4/4.
+    let tempo = tempos().rfind(first).and_then(|mark| mark.tempo);
+    let tempo = tempo.or(tempos().next().map(|_| DEFAULT_TEMPO));
+    let signature = signatures().rfind(first).and_then(|mark| mark.signature);
+    let signature = signature.or(signatures().next().map(|_| Signature::default()));
+    TempoMark::normalize(&mut marks);
+    let (mut tempo_now, mut signature_now) = (tempo, signature);
+    marks.retain_mut(|mark| {
+        // Répéter la valeur en cours n'est pas un changement.
+        mark.tempo = mark.tempo.filter(|tempo| Some(*tempo) != tempo_now);
+        mark.signature = mark.signature.filter(|new| Some(*new) != signature_now);
+        tempo_now = mark.tempo.or(tempo_now);
+        signature_now = mark.signature.or(signature_now);
+        mark.tempo.is_some() || mark.signature.is_some()
+    });
     Ok(MidiFile {
         tempo,
-        tempo_changes: later.any(|(_, tempo)| (tempo - current).abs() > 0.01),
+        signature,
+        changes: marks,
         tracks,
     })
 }
@@ -180,7 +201,7 @@ fn read_track(
     mut track: Reader,
     ticks_per_beat: f64,
     tracks: &mut Vec<MidiTrack>,
-    tempos: &mut Vec<(f64, f32)>,
+    marks: &mut Vec<TempoMark>,
 ) {
     let mut name = None;
     let mut channels: [Channel; 16] = std::array::from_fn(|_| Channel::new());
@@ -224,7 +245,24 @@ fn read_track(
                     (META_TEMPO, &[a, b, c]) => {
                         let micros = u32::from_be_bytes([0, a, b, c]).max(1);
                         let tempo = (60.0e6 / f64::from(micros)) as f32;
-                        tempos.push((beats, tempo.clamp(MIN_TEMPO, MAX_TEMPO)));
+                        marks.push(TempoMark {
+                            position: beats,
+                            tempo: Some(tempo.clamp(MIN_TEMPO, MAX_TEMPO)),
+                            signature: None,
+                        });
+                    }
+                    (META_SIGNATURE, &[numerator, power, ..]) => {
+                        let signature = Signature {
+                            beats: numerator,
+                            unit: 1_u8.checked_shl(power.into()).unwrap_or(0),
+                        };
+                        if signature.is_valid() {
+                            marks.push(TempoMark {
+                                position: beats,
+                                tempo: None,
+                                signature: Some(signature),
+                            });
+                        }
                     }
                     (META_END, _) => break,
                     _ => {}
@@ -352,9 +390,11 @@ mod tests {
     #[test]
     fn tracks_channels_tempo_and_names_are_read() {
         let conductor = [
-            // Tempo 100, puis 140 après la première note.
+            // Tempo 100 et 6/8, puis 140 et encore 6/8.
             &[0, 0xff, 0x51, 3, 0x09, 0x27, 0xc0][..],
+            &[0, 0xff, 0x58, 4, 6, 3, 36, 8],
             &[0x83, 0x00, 0xff, 0x51, 3, 0x06, 0x8a, 0x1b],
+            &[0, 0xff, 0x58, 4, 6, 3, 36, 8],
             &[0, 0xff, 0x2f, 0],
         ]
         .concat();
@@ -377,7 +417,12 @@ mod tests {
         .concat();
         let read = parse(&file(1, DIVISION, &[&conductor, &music])).unwrap();
         assert_eq!(read.tempo, Some(100.0));
-        assert!(read.tempo_changes);
+        assert_eq!(read.signature, Some(Signature { beats: 6, unit: 8 }));
+        let [change] = read.changes[..] else {
+            panic!("{:?}", read.changes);
+        };
+        assert_eq!((change.position, change.signature), (4.0, None));
+        assert!((change.tempo.unwrap() - 140.0).abs() < 0.01);
         let [piano, drums] = &read.tracks[..] else {
             panic!("{read:?}");
         };
@@ -422,7 +467,7 @@ mod tests {
         ]
         .concat();
         let read = parse(&file(0, DIVISION, &[&track])).unwrap();
-        assert_eq!(read.tempo, None);
+        assert_eq!((read.tempo, read.signature), (None, None));
         let notes = &read.tracks[0].notes;
         let times: Vec<_> = notes.iter().map(|note| (note.start, note.length)).collect();
         assert_eq!(times, [(0.0, 0.5), (0.5, 0.5)]);

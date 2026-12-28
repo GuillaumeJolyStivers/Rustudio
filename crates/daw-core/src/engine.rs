@@ -21,8 +21,9 @@ use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
 use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
+use crate::tempo::{DEFAULT_TEMPO, TempoMap};
 use crate::track::{Mix, Source, Track};
-use crate::transport::{DEFAULT_TEMPO, Transport};
+use crate::transport::Transport;
 
 /// Nombre de pistes du moteur, toutes pré-allouées.
 pub const MAX_TRACKS: usize = 16;
@@ -56,7 +57,8 @@ pub enum Command {
     Play,
     Pause,
     Seek(u64),
-    SetTempo(f32),
+    /// Tempo et mesures de tout le projet.
+    SetTempo(Arc<TempoMap>),
     /// Région répétée, en échantillons. Ignorée sous [`MIN_LOOP_FRAMES`]. La
     /// lecture y entre par le début ou le milieu, jamais par la fin.
     SetLoop(Option<Range<u64>>),
@@ -180,6 +182,7 @@ impl Command {
 /// Objet que le thread audio n'utilise plus, rendu à l'UI pour destruction.
 enum Retired {
     Playlist(Arc<Playlist>),
+    Tempo(Arc<TempoMap>),
     Plugin(Box<dyn Plugin>),
     Monitor(Box<MonitorSource>),
     Automation(Box<Automation>),
@@ -275,7 +278,7 @@ pub(crate) fn build(
         monitor_track: 0,
         garbage: garbage_tx,
         shared,
-        transport: Transport::new(fade_frames),
+        transport: Transport::new(fade_frames, sample_rate),
         tracks: (0..MAX_TRACKS).map(|_| Track::new(rate)).collect(),
         buses: (0..MAX_BUSES).map(|_| Channel::new(rate)).collect(),
         lookahead: lookahead_frames(rate),
@@ -377,6 +380,7 @@ impl EngineHandle {
         while let Ok(retired) = self.garbage.pop() {
             match retired {
                 Retired::Playlist(playlist) => drop(playlist),
+                Retired::Tempo(tempo) => drop(tempo),
                 Retired::Plugin(plugin) => drop(plugin),
                 Retired::Monitor(source) => drop(source),
                 Retired::Automation(automation) => drop(automation),
@@ -671,10 +675,18 @@ impl AudioProcessor {
             right.fill(0.0);
             return;
         }
+        let (&section, _) = self.transport.section();
+        let position = self.transport.playhead();
+        let quarters = section.quarters_at(position, f64::from(self.sample_rate));
+        let (bar_start, bar) = section.bar_at(quarters);
         let state = PlayState {
             playing: source.is_some(),
-            position: source.map_or(self.transport.playhead(), |source| source.position),
-            tempo: self.transport.tempo(),
+            position,
+            tempo: section.tempo,
+            signature: section.signature,
+            quarters,
+            bar_start,
+            bar,
         };
         let mut master = Mix::SILENCE;
         let mut buses = [Mix::SILENCE; MAX_BUSES];
@@ -704,8 +716,7 @@ impl AudioProcessor {
         let (click_left, click_right) = (&mut click_left[..frames], &mut click_right[..frames]);
         if let Some(source) = source {
             let clicking = self.shared.metronome.load(Ordering::Relaxed);
-            self.metronome
-                .locate(source.position, self.transport.tempo());
+            self.metronome.locate(source.position, &section);
             for ((click, position), fade) in click_left
                 .iter_mut()
                 .zip(source.position..)
@@ -714,7 +725,7 @@ impl AudioProcessor {
                 *click = self.metronome.next_sample(position, clicking) * fade;
             }
         } else if let Some(position) = count_in {
-            self.metronome.locate(position, self.transport.tempo());
+            self.metronome.locate(position, &section);
             for (click, position) in click_left.iter_mut().zip(position..) {
                 *click = self.metronome.next_sample(position, true);
             }
@@ -807,6 +818,7 @@ impl AudioProcessor {
             let replaces = matches!(
                 next,
                 Command::SetPlaylist { .. }
+                    | Command::SetTempo(_)
                     | Command::SetMonitor(_)
                     | Command::SetAutomation { .. }
                     | Command::SetSpace { .. }
@@ -899,12 +911,15 @@ impl AudioProcessor {
             }
             Command::Pause => self.transport.pause(),
             Command::Seek(frame) => self.transport.seek(frame.min(self.end())),
-            Command::SetTempo(tempo) => self.transport.set_tempo(tempo),
+            Command::SetTempo(tempo) => {
+                let old = self.transport.set_tempo(tempo);
+                self.retire(Some(Retired::Tempo(old)));
+            }
             Command::SetLoop(range) => self.transport.set_loop(
                 range.filter(|range| range.end.saturating_sub(range.start) >= MIN_LOOP_FRAMES),
             ),
             Command::SetRecording(recording) => self.transport.set_recording(recording),
-            Command::CountIn(beats) => self.transport.count_in(beats, self.sample_rate),
+            Command::CountIn(beats) => self.transport.count_in(beats),
             Command::SetPlaylist { track, playlist } => {
                 let retired = match self.tracks.get_mut(track) {
                     Some(track) => track.replace_playlist(playlist),
@@ -1104,9 +1119,10 @@ impl AudioProcessor {
             .playhead
             .store(self.transport.playhead(), Ordering::Relaxed);
         shared.end.store(self.end(), Ordering::Relaxed);
-        shared
-            .tempo
-            .store(self.transport.tempo().to_bits(), Ordering::Relaxed);
+        shared.tempo.store(
+            self.transport.section().0.tempo.to_bits(),
+            Ordering::Relaxed,
+        );
         shared
             .counting
             .store(self.transport.counting(), Ordering::Relaxed);

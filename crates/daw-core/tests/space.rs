@@ -6,8 +6,8 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::dsp::db_to_gain;
 use daw_core::effects::{EchoSettings, EchoTime, EffectSettings};
 use daw_core::{
-    AudioClip, AudioProcessor, Command, LimiterSettings, Playlist, Space, Strip, create_engine,
-    render_offline,
+    AudioClip, AudioProcessor, Command, LimiterSettings, Playlist, Space, Strip, TempoMap,
+    create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -79,7 +79,7 @@ fn an_export_holds_every_echo_down_to_silence() {
     // 30 BPM : une blanche dure quatre secondes, de silence entre deux répétitions.
     let step = 4 * RATE as usize;
     let output = export(vec![
-        Command::SetTempo(30.0),
+        Command::SetTempo(Arc::new(TempoMap::constant(30.0))),
         content(click()),
         space(Strip::Track(0)),
         Command::SetEffects {

@@ -1,29 +1,10 @@
 use std::ops::Range;
+use std::sync::Arc;
 
-pub const DEFAULT_TEMPO: f32 = 120.0;
-pub const MIN_TEMPO: f32 = 20.0;
-pub const MAX_TEMPO: f32 = 400.0;
+use crate::tempo::{Section, TempoMap};
 
 /// Plus long décompte, en temps.
 const MAX_COUNT_IN: u32 = 64;
-pub(crate) const BEATS_PER_BAR: u64 = 4;
-
-/// Position musicale en 4/4, numérotée à partir de 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MusicalPosition {
-    pub bar: u64,
-    pub beat: u64,
-}
-
-impl MusicalPosition {
-    pub fn from_seconds(seconds: f64, tempo: f32) -> Self {
-        let beats = (seconds * f64::from(tempo) / 60.0) as u64;
-        Self {
-            bar: beats / BEATS_PER_BAR + 1,
-            beat: beats % BEATS_PER_BAR + 1,
-        }
-    }
-}
 
 /// Raccord d'une boucle : pendant les derniers échantillons avant la fin, ce qui
 /// précède le début de la boucle entre en fondu à la place de la fin. Le premier
@@ -78,7 +59,8 @@ pub(crate) struct Transport {
     /// Les données à venir ne sont pas encore arrivées du disque.
     starved: bool,
     playhead: u64,
-    tempo: f32,
+    sample_rate: f64,
+    tempo: Arc<TempoMap>,
     loop_range: Option<Range<u64>>,
     /// Enregistrement : ni boucle, ni arrêt à la fin du contenu.
     recording: bool,
@@ -88,13 +70,14 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub fn new(fade_length: usize) -> Self {
+    pub fn new(fade_length: usize, sample_rate: u32) -> Self {
         Self {
             playing: false,
             ducked: false,
             starved: false,
             playhead: 0,
-            tempo: DEFAULT_TEMPO,
+            sample_rate: f64::from(sample_rate),
+            tempo: Arc::new(TempoMap::default()),
             loop_range: None,
             recording: false,
             count_in: CountIn::default(),
@@ -111,14 +94,14 @@ impl Transport {
         self.playhead
     }
 
-    pub fn tempo(&self) -> f32 {
-        self.tempo
+    /// Tempo et mesure à la tête de lecture, et échantillon du prochain changement.
+    pub fn section(&self) -> (&Section, Option<u64>) {
+        self.tempo.at_frame(self.playhead, self.sample_rate)
     }
 
-    pub fn set_tempo(&mut self, tempo: f32) {
-        if tempo.is_finite() {
-            self.tempo = tempo.clamp(MIN_TEMPO, MAX_TEMPO);
-        }
+    /// Renvoie l'ancien, à détruire hors du thread audio.
+    pub fn set_tempo(&mut self, tempo: Arc<TempoMap>) -> Arc<TempoMap> {
+        std::mem::replace(&mut self.tempo, tempo)
     }
 
     pub fn play(&mut self) {
@@ -139,9 +122,9 @@ impl Transport {
     }
 
     /// Fera attendre le prochain départ pendant `beats` temps.
-    pub fn count_in(&mut self, beats: u32, sample_rate: u32) {
-        let seconds = 60.0 * f64::from(beats.min(MAX_COUNT_IN)) / f64::from(self.tempo);
-        let length = (seconds * f64::from(sample_rate)).round() as u64;
+    pub fn count_in(&mut self, beats: u32) {
+        let seconds = f64::from(beats.min(MAX_COUNT_IN)) * self.section().0.beat_seconds();
+        let length = (seconds * self.sample_rate).round() as u64;
         self.count_in = CountIn {
             length,
             remaining: length,
@@ -192,8 +175,12 @@ impl Transport {
     }
 
     /// Découpe un bloc de `frames` : longueur du premier morceau d'un seul
-    /// tenant, et raccord éventuel qu'il traverse.
+    /// tenant, à tempo constant, et raccord éventuel qu'il traverse.
     pub fn next_segment(&self, frames: usize) -> (usize, Option<LoopSeam>) {
+        let frames = match self.section().1 {
+            Some(change) => frames.min(change.saturating_sub(self.playhead).max(1) as usize),
+            None => frames,
+        };
         let Some(range) = self.upcoming_loop() else {
             return (frames, None);
         };
@@ -298,13 +285,5 @@ mod tests {
         assert_eq!(ranges(450, 100), [(450..500, 0), (90..150, 40)]);
         assert_eq!(ranges(450, 9_000), [(450..500, 0), (90..500, 40)]);
         assert_eq!(ranges(600, 50), [(600..650, 0), (0..0, 0)]);
-    }
-
-    #[test]
-    fn musical_position_counts_from_one() {
-        let at = |seconds| MusicalPosition::from_seconds(seconds, 120.0);
-        assert_eq!(at(0.0), MusicalPosition { bar: 1, beat: 1 });
-        assert_eq!(at(1.5), MusicalPosition { bar: 1, beat: 4 });
-        assert_eq!(at(2.0), MusicalPosition { bar: 2, beat: 1 });
     }
 }

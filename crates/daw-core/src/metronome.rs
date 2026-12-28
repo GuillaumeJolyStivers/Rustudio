@@ -1,6 +1,6 @@
 use std::f64::consts::TAU;
 
-use crate::transport::BEATS_PER_BAR;
+use crate::tempo::Section;
 
 const BEAT_HZ: f64 = 1_000.0;
 const BAR_HZ: f64 = 1_500.0;
@@ -43,19 +43,9 @@ impl Metronome {
     }
 
     /// Cherche le premier temps à partir de `position`. Chaque temps est calculé
-    /// depuis le début du projet : l'erreur d'arrondi ne s'accumule jamais.
-    pub fn locate(&mut self, position: u64, tempo: f32) {
-        let beat_length = 60.0 * self.sample_rate / f64::from(tempo);
-        let frame = |beat: u64| (beat as f64 * beat_length).round() as u64;
-        let mut beat = (position as f64 / beat_length) as u64;
-        // Un pas suffit ; deux couvrent les arrondis.
-        for _ in 0..2 {
-            if frame(beat) < position {
-                beat += 1;
-            }
-        }
-        self.next_beat = frame(beat);
-        self.next_is_bar = beat.is_multiple_of(BEATS_PER_BAR);
+    /// depuis le début de la section : l'erreur d'arrondi ne s'accumule jamais.
+    pub fn locate(&mut self, position: u64, section: &Section) {
+        (self.next_beat, self.next_is_bar) = section.next_beat(position, self.sample_rate);
     }
 
     /// Échantillon à `position`. Un clic commencé va jusqu'au bout même si

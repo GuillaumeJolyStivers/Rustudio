@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wave};
-use daw_core::{Command, Controller};
+use daw_core::{Command, Controller, LineKind, TempoMap};
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Grid, Painter,
     PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, pos2, vec2,
@@ -31,7 +31,6 @@ const CONTROLLERS: [Controller; 6] = [
 ];
 /// Zone d'étirement au bout d'une note.
 const EDGE_WIDTH: f32 = 6.0;
-const BEATS_PER_BAR: f64 = 4.0;
 const MIN_LINE_SPACING: f64 = 8.0;
 const MIN_SCALE: f64 = 5.0;
 const MAX_SCALE: f64 = 5_000.0;
@@ -103,8 +102,8 @@ pub struct PianoRoll {
     origin: f64,
     /// Pixels entre la note la plus haute et le haut de la vue.
     scroll: f32,
-    /// Tempo de l'image précédente.
-    tempo: f32,
+    /// Tempos de l'image précédente.
+    map: Option<TempoMap>,
     /// Cadrer le clip à la prochaine image.
     fit: bool,
     /// Durée, en temps, et vélocité de la prochaine note.
@@ -114,6 +113,7 @@ pub struct PianoRoll {
     marquee: Option<Marquee>,
     /// Note écoutée : piste et hauteur.
     sounding: Option<(usize, u8)>,
+    /// Notes copiées : places et durées en noires, depuis la première.
     clipboard: Vec<Note>,
     /// Contrôleur affiché sous les notes.
     curve: Option<Controller>,
@@ -131,7 +131,7 @@ impl PianoRoll {
             scale: 100.0,
             origin: 0.0,
             scroll: 0.0,
-            tempo: 0.0,
+            map: None,
             fit: false,
             length: 1.0,
             velocity: 0.8,
@@ -201,16 +201,16 @@ impl PianoRoll {
         self.selected.clear();
     }
 
-    /// Pas de la grille, en secondes.
-    pub fn step(&self, tempo: f32) -> f64 {
-        self.grid * 60.0 / f64::from(tempo)
+    /// Pas de la grille, en noires.
+    pub fn step(&self) -> f64 {
+        self.grid
     }
 
     /// Cale sur la grille les notes choisies, ou toutes.
     pub fn quantize(&mut self, project: &mut Project) {
-        let step = self.step(project.tempo);
+        let map = project.tempo_map();
         if let Some(clip) = self.clip_mut(project) {
-            clip.quantize(step, |index| {
+            clip.quantize(&map, self.grid, |index| {
                 self.selected.is_empty() || self.selected.contains(&index)
             });
         }
@@ -225,10 +225,26 @@ impl PianoRoll {
         chosen.copied().collect()
     }
 
+    /// Notes choisies, avec places et durées en noires depuis le début du projet, et
+    /// départ de la première.
+    fn chosen_quarters(&self, project: &mut Project) -> (Vec<Note>, f64) {
+        let map = project.tempo_map();
+        let mut notes = self.chosen(project);
+        let shift = self
+            .clip_mut(project)
+            .map_or(0.0, |clip| clip.start - clip.offset);
+        for note in &mut notes {
+            let end = map.quarters(note.end() + shift);
+            note.start = map.quarters(note.start + shift);
+            note.length = end - note.start;
+        }
+        let first = first_start(&notes);
+        (notes, first)
+    }
+
     /// Faux si rien n'est choisi.
     pub fn copy(&mut self, project: &mut Project) -> bool {
-        let mut notes = self.chosen(project);
-        let first = first_start(&notes);
+        let (mut notes, first) = self.chosen_quarters(project);
         for note in &mut notes {
             note.start -= first;
         }
@@ -241,46 +257,53 @@ impl PianoRoll {
 
     /// Colle à `time`, un instant du projet, ramené dans le clip.
     pub fn paste(&mut self, project: &mut Project, time: f64) {
-        let grid = self.step(project.tempo);
+        let map = project.tempo_map();
         let Some(clip) = self.clip_mut(project) else {
             return;
         };
-        let time = ((time / grid).round() * grid).clamp(clip.start, clip.end());
-        let shift = time - clip.start + clip.offset;
-        let copies = self.clipboard.iter().map(|note| Note {
-            start: note.start + shift,
-            ..*note
-        });
-        let copies = copies.collect();
-        self.insert(project, copies);
+        let time = map
+            .snap(time, Some(self.grid))
+            .clamp(clip.start, clip.end());
+        let shift = map.quarters(time);
+        let mut copies = self.clipboard.clone();
+        for note in &mut copies {
+            note.start += shift;
+        }
+        self.insert(project, &map, copies);
     }
 
     /// Recopie les notes choisies juste après elles-mêmes.
     pub fn duplicate(&mut self, project: &mut Project) {
-        let mut notes = self.chosen(project);
+        let map = project.tempo_map();
+        let (mut notes, first) = self.chosen_quarters(project);
         let end = notes.iter().map(Note::end).fold(0.0, f64::max);
-        let grid = self.step(project.tempo);
         // Un nombre entier de pas, pour garder le rythme.
-        let shift = ((end - first_start(&notes)) / grid - 1.0e-6).ceil() * grid;
+        let shift = ((end - first) / self.grid - 1.0e-6).ceil() * self.grid;
         for note in &mut notes {
             note.start += shift;
         }
         if !notes.is_empty() {
-            self.insert(project, notes);
+            self.insert(project, &map, notes);
         }
     }
 
-    /// Ajoute des notes et les choisit.
-    fn insert(&mut self, project: &mut Project, added: Vec<Note>) {
-        let tempo = project.tempo;
+    /// Ajoute des notes, données en noires depuis le début du projet, et les choisit.
+    fn insert(&mut self, project: &mut Project, map: &TempoMap, mut added: Vec<Note>) {
         if let Some(clip) = self.clip_mut(project)
             && let Some(notes) = &mut clip.notes
         {
+            let shift = clip.start - clip.offset;
+            for note in &mut added {
+                let end = map.seconds(note.end());
+                let start = map.seconds(note.start);
+                note.start = start - shift;
+                note.length = end - start;
+            }
             let first = notes.len();
             notes.extend(added);
             self.selected = (first..notes.len()).collect();
             let end = notes[first..].iter().map(Note::end).fold(0.0, f64::max);
-            clip.cover(end, tempo);
+            clip.cover(end, map);
         }
     }
 
@@ -470,14 +493,16 @@ impl PianoRoll {
         }
         let (grid, lane) = grid.split_top_bottom_at_y(grid.bottom() - self.curve_height(grid));
         let keys = keys.with_min_y(grid.top()).with_max_y(grid.bottom());
-        let tempo = project.tempo;
-        if self.tempo != tempo && self.tempo > 0.0 {
+        let map = project.tempo_map();
+        if let Some(old) = self.map.take_if(|old| *old != map) {
             // Les notes gardent leur place en mesures : la vue aussi.
-            let ratio = f64::from(self.tempo) / f64::from(tempo);
-            self.origin *= ratio;
-            self.scale = (self.scale / ratio).clamp(MIN_SCALE, MAX_SCALE);
+            let moved = |time: f64| map.seconds(old.quarters(time));
+            let width = f64::from(grid.width()) / self.scale;
+            let (left, right) = (moved(self.origin), moved(self.origin + width));
+            self.origin = left;
+            self.scale = (f64::from(grid.width()) / (right - left)).clamp(MIN_SCALE, MAX_SCALE);
         }
-        self.tempo = tempo;
+        self.map.get_or_insert_with(|| map.clone());
         self.navigate(ui, grid.union(keys), grid);
 
         let response = ui.interact(grid, ui.scope_id().with("notes"), Sense::click_and_drag());
@@ -501,7 +526,7 @@ impl PianoRoll {
         if let Some(at) = input.at {
             if response.contains_pointer() {
                 if input.primary {
-                    self.press(grid, content, at, &input, tempo);
+                    self.press(grid, content, at, &input, &map);
                 } else if input.erasing {
                     self.erase(grid, content, at);
                 }
@@ -514,7 +539,7 @@ impl PianoRoll {
                     None => CursorIcon::Crosshair,
                 });
             }
-            self.apply_drag(grid, content, at, input.free, tempo);
+            self.apply_drag(grid, content, at, input.free, &map);
             if let Some(pitch) = self.dragged_pitch(content) {
                 self.sound(track, pitch, request);
             }
@@ -530,10 +555,10 @@ impl PianoRoll {
             // Le clip s'agrandit pour garder audible ce qui vient d'être posé.
             let touched = self.selected.iter().filter_map(|index| notes.get(*index));
             let end = touched.map(Note::end).fold(0.0, f64::max);
-            content.cover(end, tempo);
+            content.cover(end, &map);
         }
 
-        self.paint_grid(ui, grid, ruler, content, tempo);
+        self.paint_grid(ui, grid, ruler, content, &map);
         self.paint_notes(ui, grid, content);
         self.marquee(ui, grid, content, &input);
         self.keyboard(ui, keys, track, request);
@@ -720,7 +745,7 @@ impl PianoRoll {
 
     /// Bouton gauche : attrape une note, ou en pose une. Avec Ctrl ou Maj, change
     /// la sélection.
-    fn press(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, input: &Pointer, tempo: f32) {
+    fn press(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, input: &Pointer, map: &TempoMap) {
         let time = self.time(grid, at.x);
         let pitch = self.pitch(grid, at.y);
         let hit = self.hit(grid, clip, at);
@@ -748,17 +773,16 @@ impl PianoRoll {
                 let Ok(pitch) = u8::try_from(pitch) else {
                     return;
                 };
-                let beat = 60.0 / f64::from(tempo);
-                let grid = self.grid * beat;
                 // Dans la case cliquée, pas à la ligne la plus proche.
-                let start = if input.free {
-                    time
-                } else {
-                    (time / grid + 1.0e-6).floor() * grid
-                };
+                let mut start = map.quarters(time);
+                if !input.free {
+                    start = map.around(start + 1.0e-6, self.grid).0;
+                }
+                let end = map.seconds(start + self.length);
+                let start = map.seconds(start);
                 notes.push(Note {
                     start: (start - shift).max(0.0),
-                    length: self.length * beat,
+                    length: end - start,
                     pitch: pitch.min(MAX_PITCH),
                     velocity: self.velocity,
                 });
@@ -793,7 +817,7 @@ impl PianoRoll {
         }
     }
 
-    fn apply_drag(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, free: bool, tempo: f32) {
+    fn apply_drag(&mut self, grid: Rect, clip: &mut Clip, at: Pos2, free: bool, map: &TempoMap) {
         let Some(drag) = &self.drag else {
             return;
         };
@@ -801,52 +825,67 @@ impl PianoRoll {
         let (Some(notes), Some(grabbed)) = (&mut clip.notes, drag.original()) else {
             return;
         };
-        let beat = 60.0 / f64::from(tempo);
-        let step = self.grid * beat;
+        let quarters = |time: f64| map.quarters(time + shift);
+        let seconds = |quarters: f64| map.seconds(quarters) - shift;
         // La grille est celle du projet, pas celle du clip.
         let place = |time: f64| {
             if free {
                 time
             } else {
-                ((time + shift) / step).round() * step - shift
+                map.snap(time + shift, Some(self.grid)) - shift
             }
         };
+        let steady = map.is_steady();
         let moved = self.time(grid, at.x) - drag.from.0;
         match drag.kind {
             DragKind::Move => {
                 // Un simple clic ne recale pas une note hors de la grille.
                 let still = moved.abs() * self.scale < 3.0;
-                let shift = if still {
+                let ahead = if still {
                     0.0
                 } else {
-                    place(grabbed.start + moved) - grabbed.start
+                    quarters(place(grabbed.start + moved)) - quarters(grabbed.start)
                 };
                 let group = || drag.originals.iter().map(|(_, note)| note);
                 let first = group().map(|note| note.start).fold(f64::INFINITY, f64::min);
                 let lowest = group().map(|note| i32::from(note.pitch)).min();
                 let highest = group().map(|note| i32::from(note.pitch)).max();
-                let shift = shift.max(-first);
+                let ahead = ahead.max(quarters(0.0) - quarters(first));
                 let rows = (self.pitch(grid, at.y) - drag.from.1).clamp(
                     -lowest.unwrap_or(0),
                     i32::from(MAX_PITCH) - highest.unwrap_or(0),
                 );
                 for (index, original) in &drag.originals {
                     if let Some(note) = notes.get_mut(*index) {
-                        note.start = original.start + shift;
+                        *note = *original;
+                        if ahead != 0.0 {
+                            note.start = seconds(quarters(original.start) + ahead);
+                            if !steady {
+                                // Même durée en temps, sous un autre tempo.
+                                let end = seconds(quarters(original.end()) + ahead);
+                                note.length = end - note.start;
+                            }
+                        }
                         // Borné juste au-dessus.
                         note.pitch = (i32::from(original.pitch) + rows) as u8;
                     }
                 }
             }
             DragKind::Resize => {
-                let change = place(grabbed.end() + moved) - grabbed.end();
-                let shortest = if free { MIN_NOTE_SECONDS } else { step };
+                let change = quarters(place(grabbed.end() + moved)) - quarters(grabbed.end());
                 for (index, original) in &drag.originals {
                     if let Some(note) = notes.get_mut(*index) {
-                        note.length = (original.length + change).max(shortest.min(original.length));
+                        let shortest = if free {
+                            MIN_NOTE_SECONDS
+                        } else {
+                            seconds(quarters(original.start) + self.grid) - original.start
+                        };
+                        let end = seconds(quarters(original.end()) + change);
+                        note.length = (end - original.start).max(shortest.min(original.length));
                     }
                 }
-                self.length = notes[drag.grabbed].length / beat;
+                let note = &notes[drag.grabbed];
+                self.length = quarters(note.end()) - quarters(note.start);
             }
         }
     }
@@ -914,7 +953,7 @@ impl PianoRoll {
         lowest..=highest
     }
 
-    fn paint_grid(&self, ui: &Ui, grid: Rect, ruler: Rect, clip: &Clip, tempo: f32) {
+    fn paint_grid(&self, ui: &Ui, grid: Rect, ruler: Rect, clip: &Clip, map: &TempoMap) {
         let painter = ui.painter_at(grid);
         let visuals = ui.visuals();
         painter.rect_filled(grid, CornerRadius::ZERO, visuals.extreme_bg_color);
@@ -932,35 +971,20 @@ impl PianoRoll {
 
         let ruler_painter = ui.painter_at(ruler);
         ruler_painter.rect_filled(ruler, CornerRadius::ZERO, visuals.faint_bg_color);
-        let beat = 60.0 / f64::from(tempo);
-        let mut step = self.grid;
-        while step * beat * self.scale < MIN_LINE_SPACING {
-            // Des triolets aux temps, puis de mesure en mesure.
-            step = if step < 1.0 {
-                1.0
-            } else {
-                step * BEATS_PER_BAR
-            };
-        }
-        let first = (self.origin / beat / step).floor() as u64;
-        let last = (self.time(grid, grid.right()) / beat / step).ceil() as u64;
-        for index in first..=last {
-            let position = index as f64 * step;
-            let whole = |unit: f64| (position / unit - (position / unit).round()).abs() < 1.0e-6;
-            let x = self.x(grid, position * beat);
-            let strength = if whole(BEATS_PER_BAR) {
-                1.0
-            } else if whole(1.0) {
-                0.6
-            } else {
-                0.25
+        let (from, to) = (self.origin, self.time(grid, grid.right()));
+        for grid_line in map.grid(from, to, Some(self.grid), MIN_LINE_SPACING / self.scale) {
+            let x = self.x(grid, grid_line.seconds);
+            let strength = match grid_line.kind {
+                LineKind::Bar => 1.0,
+                LineKind::Beat => 0.6,
+                LineKind::Step => 0.25,
             };
             painter.vline(x, grid.y_range(), (1.0, line.gamma_multiply(strength)));
-            if whole(BEATS_PER_BAR) {
+            if grid_line.kind == LineKind::Bar {
                 ruler_painter.text(
                     pos2(x + 3.0, ruler.top() + 1.0),
                     Align2::LEFT_TOP,
-                    (position / BEATS_PER_BAR).round() as u64 + 1,
+                    grid_line.bar,
                     FontId::proportional(11.0),
                     visuals.text_color(),
                 );
@@ -1413,7 +1437,7 @@ mod tests {
             )
         };
         let before = left(&harness);
-        harness.project.set_tempo(60.0);
+        harness.project.set_tempo_at(0.0, 60.0);
         harness.frame(Vec::new(), Modifiers::NONE);
         assert_eq!(left(&harness), before);
     }
