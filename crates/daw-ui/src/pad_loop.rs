@@ -142,6 +142,9 @@ pub fn show(ui: &mut Ui, looped: &mut PadLoop, clip: &AudioClip, sample_rate: u3
     painter.rect_filled(fade, 0.0, color.gamma_multiply(0.35));
     let wave = Stroke::new(1.0, ui.visuals().weak_text_color());
     let columns = rect.width() as usize;
+    // Un son doux remplit le dessin comme un son fort.
+    let sparse = left.iter().step_by(left.len() / 4_096 + 1);
+    let loudest = sparse.fold(1.0e-3_f32, |peak, sample| peak.max(sample.abs()));
     for column in 0..columns {
         let from = left.len() * column / columns;
         let to = (left.len() * (column + 1) / columns).max(from + 1);
@@ -152,7 +155,7 @@ pub fn show(ui: &mut Ui, looped: &mut PadLoop, clip: &AudioClip, sample_rate: u3
             .iter()
             .step_by(step)
             .fold(0.0_f32, |p, s| p.max(s.abs()));
-        let half = (peak.min(1.0) * HEIGHT / 2.0).max(0.5);
+        let half = ((peak / loudest).min(1.0) * HEIGHT / 2.0).max(0.5);
         let at = rect.left() + column as f32 + 0.5;
         let y = rect.center().y;
         painter.line_segment([pos2(at, y - half), pos2(at, y + half)], wave);

@@ -457,9 +457,9 @@ impl Sampler {
 
     pub fn stop(&mut self, pitch: u8) {
         for voice in &mut self.voices {
-            if voice.live && voice.pitch == pitch && voice.held == u64::MAX {
+            if voice.live && voice.pitch == pitch {
                 // Au moins un échantillon : une frappe brève doit s'entendre.
-                voice.held = 1;
+                voice.held = voice.held.min(1);
             }
         }
     }
@@ -894,6 +894,41 @@ mod tests {
         let whole = play(&mut sampler(vec![looped.clone()]), &notes, 0, 12_000);
         let late = play(&mut sampler(vec![looped]), &notes, 10_000, 2_000);
         assert_eq!(whole[10_000..], late[..]);
+    }
+
+    #[test]
+    fn a_released_key_stops_its_sound() {
+        let clip = Arc::new(AudioClip::mono(vec![0.5; 48_000]));
+        let held = |looped| Zone {
+            one_shot: false,
+            looped,
+            ..zone(&clip, 0, 127, 60)
+        };
+        let forever = SampleLoop {
+            start: 1_000,
+            end: 40_000,
+            fade: 100,
+        };
+        for zone in [held(None), held(Some(forever))] {
+            let mut sampler = sampler(vec![zone]);
+            let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+            let mut run = |sampler: &mut Sampler, blocks: usize| {
+                (0..blocks)
+                    .filter(|_| sampler.render(None, false, &[], &mut left, &mut right))
+                    .count()
+            };
+            sampler.play(60, 1.0);
+            sampler.play(64, 1.0);
+            assert_eq!(run(&mut sampler, 50), 50);
+            // L'autre touche tient toujours.
+            sampler.stop(60);
+            assert_eq!(run(&mut sampler, 100), 100);
+            let busy = sampler.voices.iter().filter(|voice| voice.is_busy());
+            assert_eq!(busy.count(), 1);
+            sampler.stop(64);
+            assert!(run(&mut sampler, 100) < 60);
+            assert!(!sampler.is_active());
+        }
     }
 
     #[test]

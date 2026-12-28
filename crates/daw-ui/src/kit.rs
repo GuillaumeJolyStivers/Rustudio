@@ -596,9 +596,13 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     order.sort_by_key(|index| (kit.pads[*index].low, *index));
     if order.len() > SHOWN_PADS {
         let height = ui.spacing().interact_size.y;
+        let shown = SHOWN_PADS as f32 / 2.0 * height;
         ScrollArea::vertical()
             .id_salt("pads")
-            .max_height(SHOWN_PADS as f32 / 2.0 * height)
+            // Dans un volet qui défile déjà, la hauteur serait sinon presque nulle.
+            .min_scrolled_height(shown)
+            .max_height(shown)
+            .max_width(ui.available_width() - ui.spacing().scroll.allocated_width())
             .show_rows(ui, height, order.len(), |ui, rows| {
                 pad_list(ui, kit, &order[rows], selected, media)
             })
@@ -697,84 +701,88 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
     if let Some(problem) = problem(pad, media) {
         ui.colored_label(ui.visuals().error_fg_color, problem);
     }
-    Grid::new("pad").num_columns(2).show(ui, |ui| {
-        ui.label("Touches");
-        ui.horizontal(|ui| {
-            let single = pad.low == pad.high;
-            let before = pad.low;
-            if ui.add(key_control(&mut pad.low, 0..=MAX_PITCH)).changed() {
-                if single {
-                    // Déplace le son, sans changer sa hauteur.
-                    let shift = pad.low as i8 - before as i8;
-                    pad.root = pad.root.saturating_add_signed(shift).min(MAX_PITCH);
-                    pad.high = pad.low;
+    let spacing = vec2(4.0, ui.spacing().item_spacing.y);
+    Grid::new("pad")
+        .num_columns(2)
+        .spacing(spacing)
+        .show(ui, |ui| {
+            ui.label("Touches");
+            ui.horizontal(|ui| {
+                let single = pad.low == pad.high;
+                let before = pad.low;
+                if ui.add(key_control(&mut pad.low, 0..=MAX_PITCH)).changed() {
+                    if single {
+                        // Déplace le son, sans changer sa hauteur.
+                        let shift = pad.low as i8 - before as i8;
+                        pad.root = pad.root.saturating_add_signed(shift).min(MAX_PITCH);
+                        pad.high = pad.low;
+                    }
+                    pad.high = pad.high.max(pad.low);
                 }
-                pad.high = pad.high.max(pad.low);
+                ui.label("à");
+                ui.add(key_control(&mut pad.high, pad.low..=MAX_PITCH));
+            });
+            ui.end_row();
+            ui.label("Origine");
+            ui.horizontal(|ui| {
+                ui.add(key_control(&mut pad.root, 0..=MAX_PITCH))
+                    .on_hover_text("Touche où le son garde sa hauteur");
+            });
+            ui.end_row();
+            ui.label("Forces");
+            ui.horizontal(|ui| {
+                let loud = pad.velocities[1];
+                ui.add(percent(&mut pad.velocities[0], 0.0..=loud))
+                    .on_hover_text("Force à partir de laquelle ce son est joué");
+                ui.label("à");
+                let soft = pad.velocities[0];
+                ui.add(percent(&mut pad.velocities[1], soft..=1.0));
+            });
+            ui.end_row();
+            ui.label("Nuance");
+            ui.add(percent(&mut pad.dynamics, 0.0..=1.0)).on_hover_text(
+                "Part de la force dans le volume : à 0 %, le son garde toujours le même niveau",
+            );
+            ui.end_row();
+            ui.label("Volume");
+            ui.add(
+                DragValue::new(&mut pad.gain_db)
+                    .range(GAIN_FLOOR_DB..=GAIN_CEILING_DB)
+                    .speed(0.1)
+                    .fixed_decimals(1)
+                    .suffix(" dB"),
+            );
+            ui.end_row();
+            ui.label("Panoramique");
+            let mut pan = pad.pan * 100.0;
+            if ui
+                .add(
+                    DragValue::new(&mut pan)
+                        .range(-100.0..=100.0)
+                        .fixed_decimals(0),
+                )
+                .changed()
+            {
+                pad.pan = pan / 100.0;
             }
-            ui.label("à");
-            ui.add(key_control(&mut pad.high, pad.low..=MAX_PITCH));
+            ui.end_row();
+            ui.label("Groupe");
+            let name = |group: u8| match group {
+                0 => "Aucun".to_owned(),
+                group => group.to_string(),
+            };
+            ComboBox::from_id_salt("choke")
+                .selected_text(name(pad.choke))
+                .width(60.0)
+                .show_ui(ui, |ui| {
+                    for group in CHOKE_GROUPS {
+                        ui.selectable_value(&mut pad.choke, group, name(group));
+                    }
+                })
+                .response
+                .on_hover_text("Deux sons du même groupe se coupent, comme un charleston");
+            ui.end_row();
         });
-        ui.end_row();
-        ui.label("Origine");
-        ui.horizontal(|ui| {
-            ui.add(key_control(&mut pad.root, 0..=MAX_PITCH))
-                .on_hover_text("Touche où le son garde sa hauteur");
-        });
-        ui.end_row();
-        ui.label("Forces");
-        ui.horizontal(|ui| {
-            let loud = pad.velocities[1];
-            ui.add(percent(&mut pad.velocities[0], 0.0..=loud))
-                .on_hover_text("Force à partir de laquelle ce son est joué");
-            ui.label("à");
-            let soft = pad.velocities[0];
-            ui.add(percent(&mut pad.velocities[1], soft..=1.0));
-        });
-        ui.end_row();
-        ui.label("Nuance");
-        ui.add(percent(&mut pad.dynamics, 0.0..=1.0)).on_hover_text(
-            "Part de la force dans le volume : à 0 %, le son garde toujours le même niveau",
-        );
-        ui.end_row();
-        ui.label("Volume");
-        ui.add(
-            DragValue::new(&mut pad.gain_db)
-                .range(GAIN_FLOOR_DB..=GAIN_CEILING_DB)
-                .speed(0.1)
-                .fixed_decimals(1)
-                .suffix(" dB"),
-        );
-        ui.end_row();
-        ui.label("Panoramique");
-        let mut pan = pad.pan * 100.0;
-        if ui
-            .add(
-                DragValue::new(&mut pan)
-                    .range(-100.0..=100.0)
-                    .fixed_decimals(0),
-            )
-            .changed()
-        {
-            pad.pan = pan / 100.0;
-        }
-        ui.end_row();
-        ui.label("Groupe");
-        let name = |group: u8| match group {
-            0 => "Aucun".to_owned(),
-            group => group.to_string(),
-        };
-        ComboBox::from_id_salt("choke")
-            .selected_text(name(pad.choke))
-            .width(60.0)
-            .show_ui(ui, |ui| {
-                for group in CHOKE_GROUPS {
-                    ui.selectable_value(&mut pad.choke, group, name(group));
-                }
-            })
-            .response
-            .on_hover_text("Deux sons du même groupe se coupent, comme un charleston");
-        ui.end_row();
-    });
     if ui
         .small_button("Ajouter une couche…")
         .on_hover_text(
@@ -1025,11 +1033,10 @@ mod tests {
         let before = kit.clone();
         for _ in 0..3 {
             let mut output = ctx.run_ui(RawInput::default(), |ui| {
-                // Le volet en laisse 218.
                 ui.set_max_width(212.0);
                 assert_eq!(editor(ui, &mut kit, &mut 0, &media), None);
                 let width = ui.min_rect().width();
-                assert!(width <= 218.0, "déborde : {width}");
+                assert!(width <= 212.0, "déborde : {width}");
             });
             output.textures_delta.clear();
         }
