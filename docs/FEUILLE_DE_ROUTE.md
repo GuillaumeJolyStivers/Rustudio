@@ -23,6 +23,7 @@
 | 17. MIDI expressif | Molette de hauteur, modulation et autres contrôleurs : joués en direct, enregistrés, importés des `.mid`, dessinés sous les notes, transmis aux plugins CLAP ; quantification ; décompte d'une mesure avant une prise |
 | 18. Automation | Volume, panoramique, départs, effets et réglages de plugins suivent des courbes dessinées sur la timeline, par piste et par bus ; même son en lecture, en boucle et à l'export, retards des plugins compensés |
 | 19. Effets d'espace et limiteur | Écho et réverbération par piste et par bus, calés sur le tempo ; limiteur sur le mixage général, actif dans un nouveau projet ; l'export garde la fin entière des effets |
+| 20. Mesures et tempo | Toutes les mesures, changements de tempo et de mesure en cours de route, repris des fichiers `.mid` et réglés sur la règle ; grille, métronome, décompte, clips MIDI, échos et plugins les suivent |
 
 ## À valider avec du vrai matériel
 
@@ -40,17 +41,12 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 20. Mesures et tempo | Autres mesures que 4/4, changements de mesure et de tempo, repris des fichiers `.mid` | Un fichier `.mid` à plusieurs tempos reste calé sur la grille et le métronome |
 | 21. Échantillonneur | Instrument qui joue des fichiers audio, un par touche ou transposés ; choisi d'office pour les percussions importées | Un kit de batterie se construit par glisser-déposer et suit le projet |
 | 22. Grands projets | Plus de 16 pistes et 4 bus, réordonner les pistes, geler une piste | 64 pistes jouent sans coupure sur la machine de référence |
 | 23. Distribution | Installateur Windows, paquets Linux et macOS, icône, licences des dépendances | Rustudio s'installe et s'ouvre sur un PC sans Rust |
 
 Points délicats connus :
 
-- Le chiffre 4 de la mesure est écrit dans `transport.rs`, `piano.rs`, `timeline.rs` et
-  `processor.rs`, et `240.0 / tempo` ailleurs. L'étape 20 commence par réunir ces calculs.
-- Les courbes sont en secondes : un changement de tempo dans l'étape 20 doit déplacer celles
-  des pistes MIDI comme leurs clips, ce que fait déjà `Project::set_tempo`.
 - Les pistes sont des tableaux de taille fixe : en ajouter demande de les construire hors
   du thread audio, comme les plugins.
 
@@ -68,7 +64,10 @@ Points délicats connus :
   passe par `Effects::set_latency`, et le reste du mixeur s'aligne. Ce retard ne change
   que dans le silence.
 - Une piste porte de l'audio ou des notes, jamais les deux (`Track::accepts`). Tout est
-  en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo`.
+  en secondes dans `Project` ; changer le tempo passe par `Project::set_tempo_at`, qui
+  déplace les clips MIDI et les courbes de leur piste.
+- Seule `TempoMap` (`daw-core/tempo.rs`) convertit les secondes en mesures. Le moteur coupe
+  ses blocs aux changements : tempo et mesure sont constants dans chacun.
 - Les courbes sont lues tous les 64 échantillons de la timeline, jamais du bloc reçu
   (`Clock`, dans `daw-core/automation.rs`) : la lecture et l'export tombent sur les mêmes
   instants. Chaque valeur passe par le lissage habituel du réglage. Celles d'un plugin sont
