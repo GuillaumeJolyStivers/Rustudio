@@ -11,12 +11,14 @@ use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS, Timing};
 use crate::control::controls_at_rest;
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
+use crate::limiter::{Limiter, LimiterSettings};
 use crate::live::{LiveEvent, LiveInput, LiveOutput, live};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
+use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
 use crate::track::{Mix, Source, Track};
@@ -147,6 +149,13 @@ pub enum Command {
         strip: Strip,
         automation: Option<Box<Automation>>,
     },
+    /// Mémoire de l'écho et de la réverbération d'une tranche, à fournir avant de les
+    /// activer. Elle peut rester en place quand ils sont coupés.
+    SetSpace {
+        strip: Strip,
+        space: Option<Box<Space>>,
+    },
+    SetLimiter(LimiterSettings),
 }
 
 impl Command {
@@ -174,6 +183,7 @@ enum Retired {
     Plugin(Box<dyn Plugin>),
     Monitor(Box<MonitorSource>),
     Automation(Box<Automation>),
+    Space(Box<Space>),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -280,6 +290,7 @@ pub(crate) fn build(
         clock: Clock::new(),
         clock_end: None,
         curves_changed: false,
+        limiter: Limiter::new(rate),
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
@@ -369,6 +380,7 @@ impl EngineHandle {
                 Retired::Plugin(plugin) => drop(plugin),
                 Retired::Monitor(source) => drop(source),
                 Retired::Automation(automation) => drop(automation),
+                Retired::Space(space) => drop(space),
             }
         }
     }
@@ -410,7 +422,7 @@ pub struct AudioProcessor {
     lookahead: usize,
     /// Aligne sur les bus ce qui va directement au mixage général.
     direct_delay: Delay,
-    /// Aligne le métronome sur tout le reste. Sa longueur est le retard total.
+    /// Aligne le métronome sur le mixage. Sa longueur est le retard des deux étages.
     click_delay: Delay,
     /// Échantillons écoulés depuis que la timeline s'est tue.
     quiet_frames: usize,
@@ -426,6 +438,7 @@ pub struct AudioProcessor {
     clock_end: Option<u64>,
     /// Des courbes viennent de changer : à relire sans attendre.
     curves_changed: bool,
+    limiter: Limiter,
     master_gain: Smoother,
     metronome: Metronome,
     meter: MeterTap,
@@ -447,13 +460,19 @@ impl AudioProcessor {
         Ok(())
     }
 
-    pub(crate) fn has_plugins(&self) -> bool {
-        self.tracks.iter().any(Track::has_plugins) || self.buses.iter().any(Channel::has_plugins)
+    fn channels(&self) -> impl Iterator<Item = &Channel> {
+        let tracks = self.tracks.iter().map(|track| &track.channel);
+        tracks.chain(&self.buses)
+    }
+
+    /// Vrai si un écho ou une réverbération s'entend encore.
+    pub(crate) fn has_echo(&self) -> bool {
+        self.channels().any(Channel::has_echo)
     }
 
     /// Retard de la sortie sur la tête de lecture.
     pub(crate) fn latency(&self) -> usize {
-        self.click_delay.length()
+        self.click_delay.length() + self.limiter.latency()
     }
 
     /// Position entendue à la fin du dernier bloc rendu, si la lecture avance.
@@ -627,7 +646,7 @@ impl AudioProcessor {
         )
     }
 
-    fn is_ringing(&self) -> bool {
+    pub(crate) fn is_ringing(&self) -> bool {
         self.quiet_frames < self.latency()
             || self.tracks.iter().any(Track::is_ringing)
             || self.buses.iter().any(Channel::is_ringing)
@@ -647,6 +666,7 @@ impl AudioProcessor {
         let frames = left.len();
         let silent = source.is_none() && count_in.is_none() && input.is_none();
         if silent && !self.is_ringing() {
+            self.limiter.reset();
             left.fill(0.0);
             right.fill(0.0);
             return;
@@ -701,7 +721,7 @@ impl AudioProcessor {
         }
         self.click_delay.process(click_left, click_right);
 
-        let output = left.iter_mut().zip(right);
+        let output = left.iter_mut().zip(right.iter_mut());
         let mixed = mix_left.iter().zip(mix_right.iter());
         for (((left, right), (mix_left, mix_right)), click) in
             output.zip(mixed).zip(click_left.iter())
@@ -710,6 +730,9 @@ impl AudioProcessor {
             *left = sanitize(mix_left * gain) + click;
             *right = sanitize(mix_right * gain) + click;
         }
+        // Le métronome y passe aussi : rien ne dépasse le plafond.
+        let reduction = self.limiter.process(left, right);
+        self.meter.observe_limiter(reduction);
     }
 
     /// Retards des deux étages, pistes puis bus, si `change` s'appliquait.
@@ -738,10 +761,13 @@ impl AudioProcessor {
 
     /// Vrai si la commande déplace le son dans le temps : à faire dans le silence.
     fn changes_latency(&self, command: &Command) -> bool {
-        let Command::SetEffects { strip, effects } = command else {
-            return false;
-        };
-        self.stage_latencies(Some((*strip, effects))) != self.stage_latencies(None)
+        match command {
+            Command::SetEffects { strip, effects } => {
+                self.stage_latencies(Some((*strip, effects))) != self.stage_latencies(None)
+            }
+            Command::SetLimiter(settings) => settings.enabled != self.limiter.settings().enabled,
+            _ => false,
+        }
     }
 
     /// Exécute les commandes en attente, dans l'ordre. Travail borné par la
@@ -783,6 +809,7 @@ impl AudioProcessor {
                 Command::SetPlaylist { .. }
                     | Command::SetMonitor(_)
                     | Command::SetAutomation { .. }
+                    | Command::SetSpace { .. }
             );
             if (next.moves_plugin() || replaces) && self.garbage.is_full() {
                 // Pas de place pour rendre l'ancien contenu : on attend que l'UI vide.
@@ -982,6 +1009,14 @@ impl AudioProcessor {
                 }
             }
             Command::SetEffects { strip, effects } => self.set_effects(strip, effects),
+            Command::SetLimiter(settings) => self.limiter.configure(settings),
+            Command::SetSpace { strip, space } => {
+                let old = match self.channel_mut(strip) {
+                    Some(channel) => channel.replace_space(space),
+                    None => space,
+                };
+                self.retire(old.map(Retired::Space));
+            }
             Command::SetAutomation { strip, automation } => {
                 let old = match strip {
                     Strip::Track(index) => match self.tracks.get_mut(index) {

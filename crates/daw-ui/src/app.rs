@@ -200,6 +200,7 @@ pub struct App {
     /// Réduction des compresseurs, pistes puis bus, en dB.
     track_reductions: [f32; MAX_TRACKS],
     bus_reductions: [f32; MAX_BUSES],
+    limiter_reduction: f32,
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
     master_meter: PeakMeter,
@@ -243,6 +244,7 @@ impl App {
             bus_meters: (0..MAX_BUSES).map(|_| PeakMeter::new(now)).collect(),
             track_reductions: [0.0; MAX_TRACKS],
             bus_reductions: [0.0; MAX_BUSES],
+            limiter_reduction: 0.0,
             editing: None,
             master_meter: PeakMeter::new(now),
             export: None,
@@ -1439,8 +1441,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_enabled_ui(editable, |ui| mixer::add_bus_button(ui, project));
             ui.label("Volume général");
-            ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(80.0, 400.0);
+            // La place du limiteur, à droite.
+            ui.spacing_mut().slider_width = (ui.available_width() - 320.0).clamp(80.0, 400.0);
             volume(ui, &mut project.master_db, None);
+            ui.add_enabled_ui(editable, |ui| {
+                mixer::limiter(ui, &mut project.limiter, self.limiter_reduction);
+            });
         });
         self.master_meter.show(ui);
     }
@@ -1615,6 +1621,7 @@ impl App {
         for (shown, measured) in shown.zip(measured) {
             *shown = measured.max(*shown * 0.9);
         }
+        self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
         // Une piste armée montre ce que capte le micro.
         if let (Some(input), Some(track)) = (&self.input, self.timeline.armed)
             && let Some(meter) = self.track_meters.get_mut(track)

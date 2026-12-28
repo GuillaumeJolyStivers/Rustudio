@@ -1,5 +1,6 @@
-//! Égaliseur et compresseur d'une tranche. Tout le traitement est temps réel : la
-//! mémoire est allouée à la création.
+//! Effets intégrés d'une tranche : égaliseur, compresseur, puis écho et réverbération
+//! ([`Space`]). Tout le traitement est temps réel : la mémoire est allouée à la
+//! création.
 
 use std::ops::RangeInclusive;
 
@@ -7,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::{Smoother, db_to_gain, gain_to_db, sanitize};
 use crate::engine::INTERNAL_BLOCK;
+use crate::space::Space;
 
 /// Avance du détecteur d'un compresseur en mode anticipation.
 const LOOKAHEAD_SECONDS: f32 = 0.005;
@@ -27,6 +29,12 @@ pub const RATIO_RANGE: RangeInclusive<f32> = 1.0..=20.0;
 pub const ATTACK_RANGE: RangeInclusive<f32> = 0.1..=100.0;
 pub const RELEASE_RANGE: RangeInclusive<f32> = 10.0..=1_000.0;
 pub const MAKEUP_RANGE: RangeInclusive<f32> = 0.0..=24.0;
+/// Sous 1 : un écho finit toujours par s'éteindre.
+pub const FEEDBACK_RANGE: RangeInclusive<f32> = 0.0..=0.9;
+/// En haut de la plage, rien n'est coupé.
+pub const TONE_RANGE: RangeInclusive<f32> = 500.0..=20_000.0;
+pub const MIX_RANGE: RangeInclusive<f32> = 0.0..=1.0;
+pub const DECAY_RANGE: RangeInclusive<f32> = 0.2..=10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,11 +94,143 @@ impl Default for CompressorSettings {
     }
 }
 
+/// Temps entre deux répétitions, en valeur de note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EchoTime {
+    Sixteenth,
+    EighthTriplet,
+    Eighth,
+    DottedEighth,
+    Quarter,
+    DottedQuarter,
+    Half,
+}
+
+impl EchoTime {
+    pub const ALL: [Self; 7] = [
+        Self::Sixteenth,
+        Self::EighthTriplet,
+        Self::Eighth,
+        Self::DottedEighth,
+        Self::Quarter,
+        Self::DottedQuarter,
+        Self::Half,
+    ];
+
+    /// Durée en noires.
+    pub const fn beats(self) -> f32 {
+        match self {
+            Self::Sixteenth => 0.25,
+            Self::EighthTriplet => 1.0 / 3.0,
+            Self::Eighth => 0.5,
+            Self::DottedEighth => 0.75,
+            Self::Quarter => 1.0,
+            Self::DottedQuarter => 1.5,
+            Self::Half => 2.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EchoSettings {
+    pub enabled: bool,
+    pub time: EchoTime,
+    /// Part de chaque répétition renvoyée dans la suivante.
+    pub feedback: f32,
+    pub tone_hz: f32,
+    /// 0 : son direct seul ; 1 : répétitions seules, pour un bus.
+    pub mix: f32,
+    /// Les répétitions alternent entre la gauche et la droite.
+    pub ping_pong: bool,
+}
+
+impl EchoSettings {
+    pub(crate) const LONGEST_BEATS: f32 = EchoTime::Half.beats();
+}
+
+impl Default for EchoSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: EchoTime::DottedEighth,
+            feedback: 0.35,
+            tone_hz: 5_000.0,
+            mix: 0.25,
+            ping_pong: false,
+        }
+    }
+}
+
+/// Attente avant la réverbération, en valeur de note : elle détache le son direct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PreDelay {
+    None,
+    SixtyFourth,
+    ThirtySecond,
+    Sixteenth,
+}
+
+impl PreDelay {
+    pub const ALL: [Self; 4] = [
+        Self::None,
+        Self::SixtyFourth,
+        Self::ThirtySecond,
+        Self::Sixteenth,
+    ];
+
+    pub const fn beats(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::SixtyFourth => 0.0625,
+            Self::ThirtySecond => 0.125,
+            Self::Sixteenth => 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverbSettings {
+    pub enabled: bool,
+    /// Temps pour s'éteindre de 60 dB.
+    pub decay_s: f32,
+    pub pre_delay: PreDelay,
+    pub tone_hz: f32,
+    pub mix: f32,
+}
+
+impl ReverbSettings {
+    pub(crate) const LONGEST_BEATS: f32 = PreDelay::Sixteenth.beats();
+}
+
+impl Default for ReverbSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            decay_s: 1.8,
+            pre_delay: PreDelay::SixtyFourth,
+            tone_hz: 6_000.0,
+            mix: 0.25,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectSettings {
     pub eq: EqSettings,
     pub compressor: CompressorSettings,
+    pub echo: EchoSettings,
+    pub reverb: ReverbSettings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectKind {
+    Equalizer,
+    Compressor,
+    Echo,
+    Reverb,
 }
 
 /// Réglage continu des effets intégrés.
@@ -109,11 +249,17 @@ pub enum EffectParam {
     Attack,
     Release,
     Makeup,
+    EchoFeedback,
+    EchoTone,
+    EchoMix,
+    ReverbDecay,
+    ReverbTone,
+    ReverbMix,
 }
 
 impl EffectParam {
-    /// Ceux de l'égaliseur, puis ceux du compresseur.
-    pub const ALL: [Self; 13] = [
+    /// Par effet, dans l'ordre où le son les traverse.
+    pub const ALL: [Self; 19] = [
         Self::LowCut,
         Self::LowFrequency,
         Self::LowGain,
@@ -127,6 +273,12 @@ impl EffectParam {
         Self::Attack,
         Self::Release,
         Self::Makeup,
+        Self::EchoFeedback,
+        Self::EchoTone,
+        Self::EchoMix,
+        Self::ReverbDecay,
+        Self::ReverbTone,
+        Self::ReverbMix,
     ];
 
     pub fn range(self) -> RangeInclusive<f32> {
@@ -141,22 +293,37 @@ impl EffectParam {
             Self::Attack => ATTACK_RANGE,
             Self::Release => RELEASE_RANGE,
             Self::Makeup => MAKEUP_RANGE,
+            Self::EchoFeedback => FEEDBACK_RANGE,
+            Self::EchoTone | Self::ReverbTone => TONE_RANGE,
+            Self::EchoMix | Self::ReverbMix => MIX_RANGE,
+            Self::ReverbDecay => DECAY_RANGE,
         }
     }
 
-    /// Fréquences, durées et rapports se règlent en proportion ; les dB, non.
+    /// Fréquences, durées et rapports se règlent en proportion ; dB et dosages, non.
     pub fn is_logarithmic(self) -> bool {
         !matches!(
             self,
-            Self::LowGain | Self::MidGain | Self::HighGain | Self::Threshold | Self::Makeup
+            Self::LowGain
+                | Self::MidGain
+                | Self::HighGain
+                | Self::Threshold
+                | Self::Makeup
+                | Self::EchoFeedback
+                | Self::EchoMix
+                | Self::ReverbMix
         )
     }
 
-    pub fn is_equalizer(self) -> bool {
-        !matches!(
-            self,
-            Self::Threshold | Self::Ratio | Self::Attack | Self::Release | Self::Makeup
-        )
+    pub fn kind(self) -> EffectKind {
+        match self {
+            Self::Threshold | Self::Ratio | Self::Attack | Self::Release | Self::Makeup => {
+                EffectKind::Compressor
+            }
+            Self::EchoFeedback | Self::EchoTone | Self::EchoMix => EffectKind::Echo,
+            Self::ReverbDecay | Self::ReverbTone | Self::ReverbMix => EffectKind::Reverb,
+            _ => EffectKind::Equalizer,
+        }
     }
 
     pub fn get(self, settings: &EffectSettings) -> f32 {
@@ -168,7 +335,12 @@ impl EffectParam {
     }
 
     fn place(self, settings: &mut EffectSettings) -> &mut f32 {
-        let EffectSettings { eq, compressor } = settings;
+        let EffectSettings {
+            eq,
+            compressor,
+            echo,
+            reverb,
+        } = settings;
         match self {
             Self::LowCut => &mut eq.low_cut_hz,
             Self::LowFrequency => &mut eq.low_hz,
@@ -183,6 +355,12 @@ impl EffectParam {
             Self::Attack => &mut compressor.attack_ms,
             Self::Release => &mut compressor.release_ms,
             Self::Makeup => &mut compressor.makeup_db,
+            Self::EchoFeedback => &mut echo.feedback,
+            Self::EchoTone => &mut echo.tone_hz,
+            Self::EchoMix => &mut echo.mix,
+            Self::ReverbDecay => &mut reverb.decay_s,
+            Self::ReverbTone => &mut reverb.tone_hz,
+            Self::ReverbMix => &mut reverb.mix,
         }
     }
 }
@@ -197,6 +375,12 @@ impl EffectSettings {
             *value = value.max(*range.start()).min(*range.end());
         }
         self
+    }
+
+    /// Vrai si l'écho ou la réverbération est en service : la tranche a alors besoin
+    /// d'un [`Space`].
+    pub fn uses_space(&self) -> bool {
+        self.echo.enabled || self.reverb.enabled
     }
 
     pub(crate) fn uses_lookahead(&self) -> bool {
@@ -560,7 +744,7 @@ pub(crate) fn lookahead_frames(sample_rate: f32) -> usize {
     (LOOKAHEAD_SECONDS * sample_rate) as usize
 }
 
-/// Effets d'une tranche : égaliseur, puis compresseur.
+/// Effets d'une tranche, dans l'ordre : égaliseur, compresseur, écho, réverbération.
 ///
 /// Toutes les tranches d'un même étage (pistes ou bus) ont le même retard, celui de
 /// la plus lente. Il sert d'anticipation à celles qui la demandent, et aligne les
@@ -570,6 +754,8 @@ pub(crate) struct Effects {
     equalizer: Equalizer,
     compressor: Compressor,
     delay: Delay,
+    /// Sans elle, l'écho et la réverbération sont ignorés.
+    space: Option<Box<Space>>,
 }
 
 impl Effects {
@@ -579,6 +765,7 @@ impl Effects {
             equalizer: Equalizer::new(sample_rate),
             compressor: Compressor::new(sample_rate),
             delay: Delay::new(lookahead_frames(sample_rate)),
+            space: None,
         }
     }
 
@@ -590,6 +777,23 @@ impl Effects {
         self.settings = settings.sanitized();
         self.equalizer.configure(&self.settings.eq);
         self.compressor.configure(&self.settings.compressor);
+        if let Some(space) = &mut self.space {
+            space.configure(&self.settings);
+        }
+    }
+
+    /// Rend l'ancienne mémoire, à ne pas détruire sur le thread audio.
+    #[must_use]
+    pub fn replace_space(&mut self, mut space: Option<Box<Space>>) -> Option<Box<Space>> {
+        if let Some(space) = &mut space {
+            space.configure(&self.settings);
+        }
+        std::mem::replace(&mut self.space, space)
+    }
+
+    /// Vrai si un écho ou la réverbération s'entend encore.
+    pub fn is_ringing(&self) -> bool {
+        self.space.as_ref().is_some_and(|space| space.is_ringing())
     }
 
     pub fn set_latency(&mut self, frames: usize) {
@@ -598,23 +802,39 @@ impl Effects {
 
     /// Vrai si le signal passe intact et sans retard.
     pub fn is_transparent(&self) -> bool {
-        self.equalizer.is_idle() && self.compressor.is_idle() && self.delay.length() == 0
+        self.equalizer.is_idle()
+            && self.compressor.is_idle()
+            && self.delay.length() == 0
+            && self.space.as_ref().is_none_or(|space| space.is_idle())
     }
 
     pub fn reset(&mut self) {
         self.equalizer.reset();
         self.compressor.reset();
         self.delay.clear();
+        if let Some(space) = &mut self.space {
+            space.reset();
+        }
     }
 
     /// Au plus `INTERNAL_BLOCK` échantillons. Renvoie la réduction du compresseur,
     /// en dB.
-    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) -> f32 {
+    pub fn process(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) -> f32 {
         for sample in left.iter_mut().chain(right.iter_mut()) {
             // Une seule valeur invalide resterait dans les filtres pour toujours.
             *sample = sanitize(*sample);
         }
         self.equalizer.process(left, right);
+        let reduction = self.compress(left, right);
+        if let Some(space) = &mut self.space
+            && !space.is_idle()
+        {
+            space.process(tempo, left, right);
+        }
+        reduction
+    }
+
+    fn compress(&mut self, left: &mut [f32], right: &mut [f32]) -> f32 {
         if self.compressor.is_idle() {
             self.delay.process(left, right);
             return 0.0;
@@ -650,7 +870,7 @@ mod tests {
             let count = sizes.next().unwrap().min(rest.len());
             let (block, next) = rest.split_at_mut(count);
             let mut right = block.to_vec();
-            effects.process(block, &mut right);
+            effects.process(120.0, block, &mut right);
             assert_eq!(block, right);
             rest = next;
         }

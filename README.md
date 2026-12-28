@@ -19,8 +19,8 @@ mixage, effets, plugins CLAP et enregistrement.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
   enregistrés, puis dessinés sous les notes. Quantification.
-- **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs, égaliseur et
-  compresseur par tranche.
+- **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs. Égaliseur,
+  compresseur, écho et réverbération par tranche ; limiteur sur le mixage général.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
   courbe dessinée sur la timeline, avec le bouton A de la piste ou du bus.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du

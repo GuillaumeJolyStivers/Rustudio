@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use daw_core::effects::{EffectParam, EffectSettings};
+use daw_core::effects::{EffectKind, EffectParam, EffectSettings};
 use daw_core::{AutomationLane, Param, Strip, interpolate};
 use daw_plugins::Parameter;
 use eframe::egui::{Color32, RichText, ScrollArea, Ui};
@@ -149,6 +149,10 @@ pub fn effect_name(param: EffectParam) -> &'static str {
         EffectParam::Attack => "Attaque",
         EffectParam::Release => "Relâchement",
         EffectParam::Makeup => "Gain de sortie",
+        EffectParam::EchoFeedback => "Répétitions",
+        EffectParam::ReverbDecay => "Durée",
+        EffectParam::EchoTone | EffectParam::ReverbTone => "Coupe-haut",
+        EffectParam::EchoMix | EffectParam::ReverbMix => "Dosage",
     }
 }
 
@@ -332,7 +336,13 @@ pub fn format(shown: &Shown, value: f32) -> String {
             EffectParam::LowCut
             | EffectParam::LowFrequency
             | EffectParam::MidFrequency
-            | EffectParam::HighFrequency => format!("{value:.0} Hz"),
+            | EffectParam::HighFrequency
+            | EffectParam::EchoTone
+            | EffectParam::ReverbTone => format!("{value:.0} Hz"),
+            EffectParam::EchoFeedback | EffectParam::EchoMix | EffectParam::ReverbMix => {
+                format!("{:.0} %", value * 100.0)
+            }
+            EffectParam::ReverbDecay => format!("{value:.1} s"),
             EffectParam::MidQ => format!("{value:.2}"),
             EffectParam::Ratio => format!("{value:.1}:1"),
             EffectParam::Attack | EffectParam::Release => format!("{value:.1} ms"),
@@ -403,14 +413,20 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
         }
     }
     let effects: EffectSettings = project.effects(strip);
-    for (title, enabled, equalizer) in [
-        ("Égaliseur", effects.eq.enabled, true),
-        ("Compresseur", effects.compressor.enabled, false),
+    for (title, enabled, kind) in [
+        ("Égaliseur", effects.eq.enabled, EffectKind::Equalizer),
+        (
+            "Compresseur",
+            effects.compressor.enabled,
+            EffectKind::Compressor,
+        ),
+        ("Écho", effects.echo.enabled, EffectKind::Echo),
+        ("Réverbération", effects.reverb.enabled, EffectKind::Reverb),
     ] {
         ui.add_enabled_ui(enabled, |ui| {
             ui.menu_button(title, |ui| {
                 for param in EffectParam::ALL {
-                    if param.is_equalizer() == equalizer {
+                    if param.kind() == kind {
                         let label = effect_name(param);
                         let name = format!("{title} : {label}");
                         own(ui, Target::Effect(param), label, name);

@@ -4,10 +4,13 @@ use std::sync::{Arc, Mutex};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::dsp::{db_to_gain, pan_gains};
-use daw_core::effects::{CompressorSettings, EffectParam, EffectSettings, EqSettings};
+use daw_core::effects::{
+    CompressorSettings, EchoSettings, EffectParam, EffectSettings, EqSettings, ReverbSettings,
+};
 use daw_core::{
-    AudioClip, AudioProcessor, Automation, AutomationLane, Command, EngineHandle, Events, Param,
-    PlayState, Playlist, Plugin, Strip, create_engine, render_offline,
+    AudioClip, AudioProcessor, Automation, AutomationLane, Command, EngineHandle, Events,
+    LimiterSettings, Param, PlayState, Playlist, Plugin, Space, Strip, create_engine,
+    render_offline,
 };
 
 #[global_allocator]
@@ -98,9 +101,25 @@ fn full_mix() -> Vec<Command> {
             lookahead: true,
             ..Default::default()
         },
+        echo: EchoSettings {
+            enabled: true,
+            ..Default::default()
+        },
+        reverb: ReverbSettings {
+            enabled: true,
+            ..Default::default()
+        },
     };
     vec![
         content(0, tone()),
+        Command::SetSpace {
+            strip: TRACK,
+            space: Some(Box::new(Space::new(RATE))),
+        },
+        Command::SetLimiter(LimiterSettings {
+            enabled: true,
+            ceiling_db: -6.0,
+        }),
         Command::SetEffects {
             strip: TRACK,
             effects,
@@ -120,6 +139,14 @@ fn full_mix() -> Vec<Command> {
                     &[(0, 0.0), (40_000, 15.0)],
                 ),
                 (
+                    Param::Effect(EffectParam::ReverbDecay),
+                    &[(0, 0.5), (50_000, 4.0)],
+                ),
+                (
+                    Param::Effect(EffectParam::EchoFeedback),
+                    &[(0, 0.8), (50_000, 0.2)],
+                ),
+                (
                     Param::Effect(EffectParam::Threshold),
                     &[(0, 0.0), (50_000, -40.0)],
                 ),
@@ -135,14 +162,14 @@ fn full_mix() -> Vec<Command> {
 #[test]
 fn playback_and_export_agree_whatever_the_block_size() {
     let [left, right] = export(full_mix());
-    assert_eq!(left.len(), FRAMES);
+    assert!(left.len() > FRAMES, "la réverbération est entière");
     for sizes in [&[512][..], &[1, 77, 300, 64, 1_000], &[441]] {
         let (mut handle, mut processor) = create_engine(RATE);
         send(&mut handle, full_mix());
         send(&mut handle, vec![Command::Play]);
         let played = play(&mut processor, FRAMES, sizes);
         // La lecture est en retard de l'anticipation.
-        let late = RATE as usize / 200;
+        let late = RATE as usize / 200 + 71;
         for (exported, played) in [&left, &right].into_iter().zip(&played) {
             let gap = largest_gap(exported, &played[late..]);
             assert!(gap < 1.0e-6, "{sizes:?} : {gap}");

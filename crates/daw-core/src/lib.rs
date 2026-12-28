@@ -16,6 +16,7 @@ mod disk;
 pub mod dsp;
 pub mod effects;
 mod engine;
+mod limiter;
 mod live;
 mod meter;
 mod metronome;
@@ -23,6 +24,7 @@ mod monitor;
 mod offline;
 mod playlist;
 mod plugin;
+mod space;
 mod streaming;
 pub mod synth;
 mod track;
@@ -38,6 +40,7 @@ pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
     MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine,
 };
+pub use limiter::{CEILING_RANGE, LimiterSettings};
 pub use live::LiveInput;
 pub use meter::{MeterFrame, StereoPeak};
 pub use monitor::{MonitorInput, MonitorSource, monitor};
@@ -46,4 +49,5 @@ pub use playlist::{Playlist, Region, fade_curve};
 pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
+pub use space::Space;
 pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};

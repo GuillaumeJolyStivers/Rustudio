@@ -22,6 +22,7 @@
 | 16. Périphériques audio | Choix de la sortie, de l'entrée, de ses canaux et du tampon, sans redémarrer ; latence retenue par couple de périphériques ; écoute du micro à travers la piste armée |
 | 17. MIDI expressif | Molette de hauteur, modulation et autres contrôleurs : joués en direct, enregistrés, importés des `.mid`, dessinés sous les notes, transmis aux plugins CLAP ; quantification ; décompte d'une mesure avant une prise |
 | 18. Automation | Volume, panoramique, départs, effets et réglages de plugins suivent des courbes dessinées sur la timeline, par piste et par bus ; même son en lecture, en boucle et à l'export, retards des plugins compensés |
+| 19. Effets d'espace et limiteur | Écho et réverbération par piste et par bus, calés sur le tempo ; limiteur sur le mixage général, actif dans un nouveau projet ; l'export garde la fin entière des effets |
 
 ## À valider avec du vrai matériel
 
@@ -39,7 +40,6 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 19. Effets d'espace et limiteur | Réverbération et écho calés sur le tempo, limiteur sur le mixage général | L'export d'un mixage trop fort ne sature plus ; les queues d'effet sont entières |
 | 20. Mesures et tempo | Autres mesures que 4/4, changements de mesure et de tempo, repris des fichiers `.mid` | Un fichier `.mid` à plusieurs tempos reste calé sur la grille et le métronome |
 | 21. Échantillonneur | Instrument qui joue des fichiers audio, un par touche ou transposés ; choisi d'office pour les percussions importées | Un kit de batterie se construit par glisser-déposer et suit le projet |
 | 22. Grands projets | Plus de 16 pistes et 4 bus, réordonner les pistes, geler une piste | 64 pistes jouent sans coupure sur la machine de référence |
@@ -73,6 +73,11 @@ Points délicats connus :
   (`Clock`, dans `daw-core/automation.rs`) : la lecture et l'export tombent sur les mêmes
   instants. Chaque valeur passe par le lissage habituel du réglage. Celles d'un plugin sont
   rangées dans son `PluginSlot` et le suivent quand on le déplace.
+- L'écho et la réverbération occupent quelques mégaoctets par tranche : `EngineSync` les
+  alloue (`Space`) au premier usage et les confie au moteur. Un effet qui résonne le dit par
+  `is_ringing` : c'est ce qui garde la tranche éveillée, et ce qui prolonge l'export.
+- Le limiteur est le dernier maillon, métronome compris. Son avance de 1,5 ms compte dans
+  `AudioProcessor::latency`.
 - Le processeur audio traverse la pile du thread principal, d'un mégaoctet sous Windows :
   ses gros tampons vont sur le tas.
 - Le moteur ne connaît que le trait `daw_core::Plugin`. Tout ce qui est propre à CLAP est

@@ -1,13 +1,14 @@
 //! Bus et réglages d'une tranche : effets, sortie et départs.
 
 use daw_core::effects::{
-    ATTACK_RANGE, CompressorSettings, EQ_GAIN_RANGE, EffectParam, EqSettings, FREQUENCY_RANGE,
-    MAKEUP_RANGE, Q_RANGE, RATIO_RANGE, RELEASE_RANGE, THRESHOLD_RANGE,
+    ATTACK_RANGE, CompressorSettings, DECAY_RANGE, EQ_GAIN_RANGE, EchoSettings, EchoTime,
+    EffectParam, EqSettings, FEEDBACK_RANGE, FREQUENCY_RANGE, MAKEUP_RANGE, MIX_RANGE, PreDelay,
+    Q_RANGE, RATIO_RANGE, RELEASE_RANGE, ReverbSettings, THRESHOLD_RANGE, TONE_RANGE,
 };
-use daw_core::{MAX_BUSES, Strip};
+use daw_core::{CEILING_RANGE, LimiterSettings, MAX_BUSES, Strip};
 use eframe::egui::{
-    Button, Color32, ComboBox, Context, Grid, Id, Rect, Response, Sense, Shape, Slider, Stroke, Ui,
-    Window, pos2, vec2,
+    Button, Color32, ComboBox, Context, DragValue, Grid, Id, Rect, Response, Sense, Shape, Slider,
+    Stroke, Ui, Window, pos2, vec2,
 };
 
 use crate::automation::{self, Automation, Target, effect_name};
@@ -148,6 +149,10 @@ pub fn show_window(
             equalizer(ui, &mut effects.eq, curves, sample_rate);
             ui.separator();
             compressor(ui, &mut effects.compressor, curves, reductions(strip));
+            ui.separator();
+            echo(ui, &mut effects.echo, curves);
+            ui.separator();
+            reverb(ui, &mut effects.reverb, curves);
             if let Strip::Track(index) = strip {
                 ui.separator();
                 routing(ui, project, index);
@@ -174,6 +179,10 @@ fn effect_slider(
 
 fn equalizer(ui: &mut Ui, eq: &mut EqSettings, curves: &[Automation], sample_rate: u32) {
     ui.checkbox(&mut eq.enabled, "Égaliseur");
+    // Éteint, un effet se replie : la fenêtre reste courte.
+    if !eq.enabled {
+        return;
+    }
     curve(ui, eq, sample_rate);
     let default = EqSettings::default();
     Grid::new("eq").num_columns(2).show(ui, |ui| {
@@ -278,11 +287,7 @@ fn curve(ui: &mut Ui, eq: &EqSettings, sample_rate: u32) {
     for db in [-12.0, 0.0, 12.0] {
         painter.hline(rect.x_range(), y(db), grid);
     }
-    let color = if eq.enabled {
-        ui.visuals().selection.stroke.color
-    } else {
-        ui.visuals().weak_text_color()
-    };
+    let color = ui.visuals().selection.stroke.color;
     let nyquist = sample_rate as f32 / 2.0;
     let points = (0..=CURVE_POINTS)
         .map(|index| (low + (high - low) * index as f32 / CURVE_POINTS as f32).exp())
@@ -299,6 +304,9 @@ fn compressor(
     reduction: f32,
 ) {
     ui.checkbox(&mut settings.enabled, "Compresseur");
+    if !settings.enabled {
+        return;
+    }
     Grid::new("compressor").num_columns(2).show(ui, |ui| {
         effect_slider(
             ui,
@@ -366,6 +374,135 @@ fn compressor(
         );
 }
 
+fn percent(value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Slider<'_> {
+    Slider::new(value, range)
+        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+        .custom_parser(|text| {
+            let number = text.trim().trim_end_matches('%').trim().replace(',', ".");
+            number.parse::<f64>().ok().map(|value| value / 100.0)
+        })
+}
+
+fn tone(value: &mut f32) -> Slider<'_> {
+    let highest = f64::from(*TONE_RANGE.end());
+    Slider::new(value, TONE_RANGE)
+        .logarithmic(true)
+        .custom_formatter(move |hz, _| {
+            if hz >= highest {
+                "coupé".to_owned()
+            } else {
+                format!("{hz:.0} Hz")
+            }
+        })
+}
+
+fn echo_time(time: EchoTime) -> &'static str {
+    match time {
+        EchoTime::Sixteenth => "Double croche",
+        EchoTime::EighthTriplet => "Croche de triolet",
+        EchoTime::Eighth => "Croche",
+        EchoTime::DottedEighth => "Croche pointée",
+        EchoTime::Quarter => "Noire",
+        EchoTime::DottedQuarter => "Noire pointée",
+        EchoTime::Half => "Blanche",
+    }
+}
+
+fn echo(ui: &mut Ui, settings: &mut EchoSettings, curves: &[Automation]) {
+    ui.checkbox(&mut settings.enabled, "Écho");
+    if !settings.enabled {
+        return;
+    }
+    Grid::new("echo").num_columns(2).show(ui, |ui| {
+        ui.label("Intervalle");
+        ComboBox::from_id_salt("echo time")
+            .selected_text(echo_time(settings.time))
+            .show_ui(ui, |ui| {
+                for time in EchoTime::ALL {
+                    ui.selectable_value(&mut settings.time, time, echo_time(time));
+                }
+            });
+        ui.end_row();
+        for (param, slider) in [
+            (
+                EffectParam::EchoFeedback,
+                percent(&mut settings.feedback, FEEDBACK_RANGE),
+            ),
+            (EffectParam::EchoTone, tone(&mut settings.tone_hz)),
+            (EffectParam::EchoMix, percent(&mut settings.mix, MIX_RANGE)),
+        ] {
+            effect_slider(ui, curves, param, slider);
+            ui.end_row();
+        }
+    });
+    ui.checkbox(&mut settings.ping_pong, "Alterner gauche et droite");
+}
+
+fn pre_delay(delay: PreDelay) -> &'static str {
+    match delay {
+        PreDelay::None => "Aucune",
+        PreDelay::SixtyFourth => "1/64",
+        PreDelay::ThirtySecond => "1/32",
+        PreDelay::Sixteenth => "1/16",
+    }
+}
+
+fn reverb(ui: &mut Ui, settings: &mut ReverbSettings, curves: &[Automation]) {
+    ui.checkbox(&mut settings.enabled, "Réverbération");
+    if !settings.enabled {
+        return;
+    }
+    Grid::new("reverb").num_columns(2).show(ui, |ui| {
+        let decay = Slider::new(&mut settings.decay_s, DECAY_RANGE)
+            .logarithmic(true)
+            .fixed_decimals(1)
+            .suffix(" s");
+        effect_slider(ui, curves, EffectParam::ReverbDecay, decay);
+        ui.end_row();
+        ui.label("Attente")
+            .on_hover_text("Avant la réverbération, en fraction de ronde : détache le son direct");
+        ComboBox::from_id_salt("pre delay")
+            .selected_text(pre_delay(settings.pre_delay))
+            .show_ui(ui, |ui| {
+                for delay in PreDelay::ALL {
+                    ui.selectable_value(&mut settings.pre_delay, delay, pre_delay(delay));
+                }
+            });
+        ui.end_row();
+        for (param, slider) in [
+            (EffectParam::ReverbTone, tone(&mut settings.tone_hz)),
+            (
+                EffectParam::ReverbMix,
+                percent(&mut settings.mix, MIX_RANGE),
+            ),
+        ] {
+            effect_slider(ui, curves, param, slider);
+            ui.end_row();
+        }
+    });
+}
+
+/// Limiteur du mixage général. `reduction` : ce qu'il retire en ce moment, en dB.
+pub fn limiter(ui: &mut Ui, settings: &mut LimiterSettings, reduction: f32) {
+    ui.checkbox(&mut settings.enabled, "Limiteur")
+        .on_hover_text(
+            "Empêche la sortie et l'export de saturer. Un son sous le plafond n'est pas modifié.",
+        );
+    if !settings.enabled {
+        return;
+    }
+    let ceiling = DragValue::new(&mut settings.ceiling_db)
+        .range(CEILING_RANGE)
+        .speed(0.05)
+        .fixed_decimals(1)
+        .suffix(" dB");
+    ui.add(ceiling)
+        .on_hover_text("Plafond : aucun son ne le dépasse");
+    if reduction >= 0.1 {
+        ui.colored_label(REDUCTION_COLOR, format!("-{reduction:.1} dB"));
+    }
+}
+
 fn routing(ui: &mut Ui, project: &mut Project, index: usize) {
     if project.buses.is_empty() {
         ui.horizontal(|ui| {
@@ -430,7 +567,12 @@ mod tests {
     fn the_window_changes_nothing_by_itself_and_closes_with_its_strip() {
         let mut project = project(vec![vec![]]);
         project.add_bus();
-        project.tracks[0].effects.eq.low_cut_hz = 80.0;
+        let effects = &mut project.tracks[0].effects;
+        effects.eq.low_cut_hz = 80.0;
+        effects.eq.enabled = true;
+        effects.compressor.enabled = true;
+        effects.echo.enabled = true;
+        effects.reverb.enabled = true;
         let before = project.clone();
         let ctx = Context::default();
         let mut plugins = Plugins::new(&ctx);

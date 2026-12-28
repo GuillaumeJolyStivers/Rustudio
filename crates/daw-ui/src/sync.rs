@@ -5,7 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use daw_core::effects::EffectSettings;
-use daw_core::{Automation, AutomationLane, Command, MAX_BUSES, MAX_TRACKS, Playlist, Strip};
+use daw_core::{
+    Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS, Playlist, Space,
+    Strip,
+};
 
 use crate::automation;
 use crate::media::Media;
@@ -20,6 +23,8 @@ struct SentTrack {
     /// L'instrument est un plugin, même absent : le synthétiseur se tait.
     external: bool,
     curves: Vec<AutomationLane>,
+    /// La mémoire de l'écho et de la réverbération est en place.
+    space: bool,
 }
 
 pub struct EngineSync {
@@ -29,6 +34,8 @@ pub struct EngineSync {
     tracks: [SentTrack; MAX_TRACKS],
     buses: [Bus; MAX_BUSES],
     bus_curves: [Vec<AutomationLane>; MAX_BUSES],
+    bus_spaces: [bool; MAX_BUSES],
+    limiter: LimiterSettings,
 }
 
 impl EngineSync {
@@ -41,6 +48,8 @@ impl EngineSync {
             tracks: std::array::from_fn(|_| SentTrack::default()),
             buses: Default::default(),
             bus_curves: Default::default(),
+            bus_spaces: Default::default(),
+            limiter: LimiterSettings::default(),
         }
     }
 
@@ -63,6 +72,10 @@ impl EngineSync {
         if settled && self.loop_range != loop_range {
             send(Command::SetLoop(loop_range.clone()))?;
             self.loop_range = loop_range;
+        }
+        if project.limiter != self.limiter {
+            send(Command::SetLimiter(project.limiter))?;
+            self.limiter = project.limiter;
         }
         let empty = Track::default();
         for (index, sent) in self.tracks.iter_mut().enumerate() {
@@ -102,6 +115,10 @@ impl EngineSync {
                 send(solo_command(index, track))?;
                 sent.settings.soloed = track.soloed;
             }
+            if track.effects.uses_space() && !sent.space {
+                send(space_command(Strip::Track(index), self.sample_rate))?;
+                sent.space = true;
+            }
             if track.effects != sent.settings.effects {
                 send(effects_command(Strip::Track(index), track.effects))?;
                 sent.settings.effects = track.effects;
@@ -125,6 +142,10 @@ impl EngineSync {
         let empty = Bus::default();
         for (index, sent) in self.buses.iter_mut().enumerate() {
             let bus = project.buses.get(index).unwrap_or(&empty);
+            if bus.effects.uses_space() && !self.bus_spaces[index] {
+                send(space_command(Strip::Bus(index), self.sample_rate))?;
+                self.bus_spaces[index] = true;
+            }
             if bus.effects != sent.effects {
                 send(effects_command(Strip::Bus(index), bus.effects))?;
                 sent.effects = bus.effects;
@@ -146,7 +167,20 @@ impl EngineSync {
 /// Toutes les commandes décrivant le projet, pour un rendu hors ligne. Sans la
 /// boucle : l'export lit le projet une seule fois, du début à la fin.
 pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Command> {
-    let mut commands = Vec::new();
+    let mut commands = vec![
+        Command::SetTempo(project.tempo),
+        Command::SetLimiter(project.limiter),
+    ];
+    let tracks = project.tracks.iter().map(|track| &track.effects);
+    let tracks = tracks.enumerate();
+    let tracks = tracks.map(|(index, effects)| (Strip::Track(index), effects));
+    let buses = project.buses.iter().map(|bus| &bus.effects).enumerate();
+    let buses = buses.map(|(index, effects)| (Strip::Bus(index), effects));
+    for (strip, effects) in tracks.chain(buses) {
+        if effects.uses_space() {
+            commands.push(space_command(strip, sample_rate));
+        }
+    }
     for (index, track) in project.tracks.iter().enumerate() {
         commands.extend([
             playlist_command(index, track, media, sample_rate),
@@ -247,6 +281,13 @@ fn solo_command(track: usize, settings: &Track) -> Command {
     }
 }
 
+fn space_command(strip: Strip, sample_rate: u32) -> Command {
+    Command::SetSpace {
+        strip,
+        space: Some(Box::new(Space::new(sample_rate))),
+    }
+}
+
 fn effects_command(strip: Strip, effects: EffectSettings) -> Command {
     Command::SetEffects { strip, effects }
 }
@@ -310,6 +351,7 @@ mod tests {
             changes(&mut sync, &project, &media, true)[..],
             [
                 Command::SetTempo(_),
+                Command::SetLimiter(_),
                 Command::SetPlaylist {
                     track: 0,
                     playlist: None
@@ -391,6 +433,46 @@ mod tests {
         project.remove_bus(0);
         // Sortie, départ et volume du bus reviennent à l'état neutre.
         assert_eq!(changes(&mut sync, &project, &media, true).len(), 3);
+    }
+
+    #[test]
+    fn an_echo_brings_its_memory_once_and_the_export_keeps_its_tempo() {
+        let mut media = Media::default();
+        let audio = LoadedAudio::in_memory(AudioClip::mono(vec![2.0; 4_800]), 48_000);
+        media.insert(Path::new("clip.wav"), audio);
+        let mut project = project(vec![vec![clip(1, 0.0, 0.1)]]);
+        project.add_bus();
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.buses[0].effects.echo.enabled = true;
+        project.tracks[0].output = Some(0);
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [
+                Command::SetTrackOutput { .. },
+                Command::SetSpace { .. },
+                Command::SetEffects { .. }
+            ]
+        ));
+        project.buses[0].effects.echo.mix = 1.0;
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
+
+        // Trois quarts de temps à 60 BPM.
+        project.tempo = 60.0;
+        let mut output = Vec::new();
+        render_offline(
+            48_000,
+            full_setup(&project, &media, 48_000),
+            1.0,
+            |left, _| {
+                output.extend_from_slice(left);
+                Ok::<(), std::io::Error>(())
+            },
+        )
+        .unwrap();
+        let first = output.iter().position(|sample| sample.abs() > 0.01);
+        assert!((36_000..36_010).contains(&first.unwrap()));
+        assert!(output.iter().all(|sample| sample.abs() < 0.9), "limité");
     }
 
     #[test]
@@ -479,7 +561,8 @@ mod tests {
         let mut sync = EngineSync::new(48_000);
         let media = Media::default();
         assert!(sync.update(&project, &media, true, |_| Err(())).is_err());
-        assert_eq!(changes(&mut sync, &project, &media, true).len(), 1);
+        // Le tempo et le limiteur.
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::dsp::{Smoother, fader_gain, pan_gains};
 use crate::effects::{Delay, EffectSettings, Effects};
 use crate::meter::StereoPeak;
 use crate::plugin::{Events, MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
+use crate::space::Space;
 
 /// Constante de temps du lissage des gains.
 pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
@@ -119,6 +120,11 @@ impl Channel {
     pub fn set_effects(&mut self, settings: EffectSettings) {
         self.base_effects = settings.sanitized();
         self.apply_automation();
+    }
+
+    #[must_use]
+    pub fn replace_space(&mut self, space: Option<Box<Space>>) -> Option<Box<Space>> {
+        self.effects.replace_space(space)
     }
 
     /// Installe des courbes et rend les anciennes, à ne pas détruire sur le thread
@@ -241,7 +247,7 @@ impl Channel {
 
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
-        if self.tail == 0 && !self.sounding {
+        if self.is_settled() {
             self.left_gain.snap();
             self.right_gain.snap();
             self.effects.reset();
@@ -251,11 +257,16 @@ impl Channel {
     /// Vrai si les effets n'ont pas fini de s'éteindre. Un plugin peut toujours
     /// produire un son, même sans entrée : il tourne en permanence.
     pub fn is_ringing(&self) -> bool {
-        self.tail > 0 || self.has_plugins()
+        self.tail > 0 || self.has_plugins() || self.effects.is_ringing()
     }
 
     pub fn is_settled(&self) -> bool {
-        self.tail == 0 && !self.sounding
+        self.tail == 0 && !self.sounding && !self.effects.is_ringing()
+    }
+
+    /// Vrai si un écho ou la réverbération s'entend encore.
+    pub fn has_echo(&self) -> bool {
+        self.effects.is_ringing()
     }
 
     /// Traite un bloc sur place. `fed` : un son y entre. Renvoie `None` s'il n'y a
@@ -291,7 +302,7 @@ impl Channel {
         let transparent = self.effects.is_transparent() && self.align.length() == 0;
         if fed {
             self.tail = if transparent { 0 } else { self.tail_frames };
-        } else if self.tail == 0 {
+        } else if self.tail == 0 && !self.effects.is_ringing() {
             self.settle();
             return None;
         } else {
@@ -301,7 +312,7 @@ impl Channel {
         let mut activity = Activity::default();
         if !transparent {
             self.align.process(left, right);
-            activity.reduction = self.effects.process(left, right);
+            activity.reduction = self.effects.process(state.tempo, left, right);
         }
         for (left, right) in left.iter_mut().zip(right) {
             *left *= self.left_gain.next_value();

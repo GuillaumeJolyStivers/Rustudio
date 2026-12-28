@@ -145,10 +145,6 @@ impl Track {
         std::mem::replace(&mut self.instrument, instrument)
     }
 
-    pub fn has_plugins(&self) -> bool {
-        self.instrument.is_some() || self.channel.has_plugins()
-    }
-
     /// Retard cumulé de l'instrument et des plugins de la tranche.
     pub fn plugin_latency(&self) -> usize {
         self.instrument_latency() + self.channel.plugin_latency()

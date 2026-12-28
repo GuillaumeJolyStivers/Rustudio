@@ -106,7 +106,10 @@ pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
 }
 
 pub fn has_effects(effects: &EffectSettings, plugins: &[PluginSlot]) -> bool {
-    effects.eq.enabled || effects.compressor.enabled || plugins.iter().any(|slot| slot.enabled)
+    effects.eq.enabled
+        || effects.compressor.enabled
+        || effects.uses_space()
+        || plugins.iter().any(|slot| slot.enabled)
 }
 
 /// Ouvre ou ferme les réglages d'une tranche. Coloré si un effet est actif.

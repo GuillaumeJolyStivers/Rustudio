@@ -6,7 +6,8 @@ use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::effects::EffectSettings;
 use daw_core::synth::{Note, SynthSettings, Wave};
 use daw_core::{
-    AudioClip, AudioProcessor, Command, MeterFrame, Playlist, Strip, create_engine, render_offline,
+    AudioClip, AudioProcessor, Command, MeterFrame, Playlist, Space, Strip, create_engine,
+    render_offline,
 };
 
 #[global_allocator]
@@ -268,6 +269,15 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
     effects.eq.enabled = true;
     effects.eq.mid_db = 3.0;
     effects.compressor.ratio = 4.0;
+    effects.echo.enabled = true;
+    effects.reverb.enabled = true;
+    // Une fin courte : elle ne coûte rien à calculer de plus, mais dure.
+    effects.echo.feedback = 0.0;
+    effects.reverb.decay_s = 0.3;
+    let space = |strip| Command::SetSpace {
+        strip,
+        space: Some(Box::new(Space::new(RATE))),
+    };
     let mut setup = Vec::new();
     for track in 0..daw_core::MAX_TRACKS {
         let clip = Arc::new(AudioClip::mono(vec![0.1; RATE as usize * 4]));
@@ -283,6 +293,7 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
                 Playlist::single(clip, 0).with_notes(chord.collect()),
             )),
         });
+        setup.push(space(Strip::Track(track)));
         setup.push(Command::SetEffects {
             strip: Strip::Track(track),
             effects,
@@ -296,6 +307,7 @@ fn a_full_mixer_runs_much_faster_than_real_time() {
         }
     }
     for bus in 0..daw_core::MAX_BUSES {
+        setup.push(space(Strip::Bus(bus)));
         setup.push(Command::SetEffects {
             strip: Strip::Bus(bus),
             effects,

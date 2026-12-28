@@ -25,11 +25,14 @@ pub struct MeterFrame {
     /// Réduction maximale des compresseurs, en dB.
     pub track_reductions: [f32; MAX_TRACKS],
     pub bus_reductions: [f32; MAX_BUSES],
+    /// De même pour le limiteur.
+    pub limiter: f32,
 }
 
 impl MeterFrame {
     pub fn merge(&mut self, other: MeterFrame) {
         merge_peak(&mut self.master, other.master);
+        self.limiter = self.limiter.max(other.limiter);
         let peaks = self.tracks.iter_mut().chain(&mut self.buses);
         for (peak, other) in peaks.zip(other.tracks.into_iter().chain(other.buses)) {
             merge_peak(peak, other);
@@ -83,6 +86,10 @@ impl MeterTap {
             merge_peak(peak, activity.peak);
             *reduction = reduction.max(activity.reduction);
         }
+    }
+
+    pub fn observe_limiter(&mut self, reduction: f32) {
+        self.pending.limiter = self.pending.limiter.max(reduction);
     }
 
     /// Mesure la sortie du bloc et publie le relevé si l'échéance est atteinte.

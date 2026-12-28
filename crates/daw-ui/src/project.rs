@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
-    ControlPoint, Controller, DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS,
-    MIN_TEMPO, Region, Strip, fade_curve,
+    ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO,
+    MAX_TRACKS, MIN_TEMPO, Region, Strip, fade_curve,
 };
 use daw_io::{MidiFile, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
@@ -35,7 +35,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
 /// 6 : contrôleurs MIDI. 7 : automation.
-const FILE_VERSION: u32 = 7;
+/// 8 : écho, réverbération et limiteur.
+const FILE_VERSION: u32 = 8;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -396,6 +397,9 @@ pub struct Project {
     #[serde(default)]
     pub loop_range: LoopRange,
     pub master_db: f32,
+    /// Un fichier d'avant l'étape 19 n'en a pas : son mixage reste tel quel.
+    #[serde(default)]
+    pub limiter: LimiterSettings,
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub buses: Vec<Bus>,
@@ -407,6 +411,10 @@ impl Default for Project {
             tempo: DEFAULT_TEMPO,
             loop_range: LoopRange::default(),
             master_db: 0.0,
+            limiter: LimiterSettings {
+                enabled: true,
+                ..Default::default()
+            },
             tracks: Vec::new(),
             buses: Vec::new(),
         }
@@ -1081,6 +1089,7 @@ impl Project {
     fn normalize(&mut self, folder: &Path) {
         self.tempo = self.tempo.clamp(MIN_TEMPO, MAX_TEMPO);
         self.master_db = self.master_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
+        self.limiter = self.limiter.sanitized();
         self.tracks.truncate(MAX_TRACKS);
         self.buses.truncate(MAX_BUSES);
         for bus in &mut self.buses {

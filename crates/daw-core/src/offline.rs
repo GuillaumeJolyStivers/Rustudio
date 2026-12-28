@@ -4,8 +4,11 @@ use std::sync::Arc;
 use crate::engine::{AudioProcessor, Command, build};
 
 const BLOCK_FRAMES: usize = 1024;
-/// Prolongement maximal après le contenu, pour la fin d'une réverbération.
-const MAX_TAIL_SECONDS: u32 = 10;
+/// Prolongement maximal après le contenu, pour la fin d'une réverbération. Un écho
+/// lent et très répété en demande beaucoup.
+const MAX_TAIL_SECONDS: u32 = 120;
+/// De même pour un plugin, qui peut jouer sans fin.
+const MAX_PLUGIN_TAIL_SECONDS: u32 = 10;
 /// Un plugin muet aussi longtemps a fini.
 const QUIET_SECONDS: u32 = 1;
 /// -80 dB.
@@ -58,13 +61,13 @@ pub fn render_offline<E: From<io::Error>>(
         }
         remaining -= frames as u64;
     }
-    if processor.has_plugins() && processor.content_end() > 0 {
+    if processor.content_end() > 0 && processor.is_ringing() {
         render_tail(&mut processor, sample_rate, &mut sink)?;
     }
     Ok(())
 }
 
-/// Laisse les plugins s'éteindre. Le silence final n'est pas écrit.
+/// Laisse les effets et les plugins s'éteindre. Le silence final n'est pas écrit.
 fn render_tail<E>(
     processor: &mut AudioProcessor,
     sample_rate: u32,
@@ -73,12 +76,16 @@ fn render_tail<E>(
     let blocks = |seconds: u32| (seconds * sample_rate) as usize / BLOCK_FRAMES;
     let silence = [0.0; BLOCK_FRAMES];
     let mut quiet = 0;
-    for _ in 0..blocks(MAX_TAIL_SECONDS) {
+    for block in 0..blocks(MAX_TAIL_SECONDS) {
+        let echoing = processor.has_echo();
+        if !echoing && (!processor.is_ringing() || block >= blocks(MAX_PLUGIN_TAIL_SECONDS)) {
+            break;
+        }
         let (mut left, mut right) = ([0.0; BLOCK_FRAMES], [0.0; BLOCK_FRAMES]);
         processor.process(&mut left, &mut right);
         if left.iter().chain(&right).all(|sample| sample.abs() < QUIET) {
             quiet += 1;
-            if quiet >= blocks(QUIET_SECONDS) {
+            if !echoing && quiet >= blocks(QUIET_SECONDS) {
                 break;
             }
             continue;
