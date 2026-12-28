@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "clap-essai"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap-sys",
  "objc2 0.6.5",
@@ -809,7 +809,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "daw-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_no_alloc",
  "rtrb",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "daw-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_no_alloc",
  "cpal",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "daw-plugins"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_no_alloc",
  "clap-sys",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "daw-ui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "assert_no_alloc",
  "daw-core",

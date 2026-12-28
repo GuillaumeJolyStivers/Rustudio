@@ -55,18 +55,16 @@
 - l'avis de nouvelle version, une fois le dépôt GitHub public (étape 31).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.4.x.
+0.5.x.
 
 ## À venir
 
 Les étapes 24 à 26 ont donné la version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30
-et 31 la version 0.4. La suite va de l'écriture d'un morceau à sa finition : composer, puis
-sculpter le son, puis retoucher et mixer, puis le matériel et la solidité, enfin
+et 31 la version 0.4, les étapes 32 à 35 la version 0.5. La suite va du son à la finition d'un morceau : sculpter le son, puis retoucher et mixer, puis le matériel et la solidité, enfin
 l'intelligence artificielle. Chaque groupe donne une version publiée.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.5 : composer plus vite** | Étapes 32 à 35 faites | Publiée après les tests sur macOS |
 | **Version 0.6 : sculpter le son** | | |
 | 36. Effets à la carte | Ordre des effets au choix, plugins compris ; égaliseur à huit bandes dessiné sur le spectre ; chorus, phaser et trémolo ; préréglages pour les effets intégrés | Les projets d'avant sonnent à l'identique, et déplacer un effet pendant la lecture ne claque pas |
 | 37. Moteur de sons | Trois sources mélangées au choix : table d'ondes avec position et déformations, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, son enregistré joué normalement ou en grains, bruit. Deux filtres en série ou en parallèle. Quatre enveloppes, quatre LFO calés sur le tempo, et une grille qui relie toute source de mouvement à tout réglage, molettes, vélocité et toucher compris. Jeu à une voix avec glissé | Tous les sons de la banque de Piano Rythme s'y refont, et 16 notes d'un son chargé jouent sans coupure à côté d'un projet de 40 pistes |
