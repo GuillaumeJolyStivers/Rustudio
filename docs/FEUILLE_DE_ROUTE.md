@@ -47,17 +47,16 @@
   Linux avec du son, et l'application sur un Mac (étape 23).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.2.x.
+0.3.x.
 
 ## À venir
 
 L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
-autres systèmes. Chaque groupe donne une version publiée. Le premier, étapes 24 à 26, a
-donné la version 0.2.
+autres systèmes. Chaque groupe donne une version publiée : les étapes 24 à 26 ont donné la
+version 0.2, les étapes 27 à 29 la version 0.3.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.3 : façonner le son** | | |
 | **Version 0.4 : partout** | | |
 | 30. Plugins partout | Fenêtres des plugins sous Linux et macOS, préréglages CLAP, plugins à plusieurs sorties, recherche par nom et favoris | Le même plugin s'ouvre avec sa fenêtre sur les trois systèmes |
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, avis de nouvelle version, paquets signés si les certificats sont achetés | Une mise à jour s'installe par-dessus l'ancienne sans perdre de réglage |
