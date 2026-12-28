@@ -4,6 +4,7 @@
 //! Elle a sa propre connexion au serveur, relevée à chaque image par `poll`.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use clap_sys::ext::gui::{CLAP_WINDOW_API_X11, clap_plugin_gui, clap_window, clap_window_handle};
 use clap_sys::plugin::clap_plugin;
@@ -41,6 +42,19 @@ pub(crate) struct PluginWindow {
     closed: Cell<bool>,
 }
 
+/// Numéro de fenêtre qui n'a pas servi récemment. Le serveur rend à une nouvelle connexion
+/// les numéros de la précédente : un gestionnaire de fenêtres en retard appliquerait à la
+/// fenêtre rouverte la fermeture de l'ancienne.
+fn fresh_id(connection: &RustConnection) -> Result<Window, x11rb::errors::ReplyOrIdError> {
+    static OPENED: AtomicU32 = AtomicU32::new(0);
+    let opened = OPENED.fetch_add(1, Ordering::Relaxed);
+    // Le numéro du processus éloigne aussi de la session d'avant.
+    for _ in 0..(std::process::id() % 1_000 + opened % 1_000) {
+        connection.generate_id()?;
+    }
+    connection.generate_id()
+}
+
 fn refused(error: impl std::fmt::Display) -> String {
     format!("fenêtre refusée par le serveur X11 ({error})")
 }
@@ -59,7 +73,7 @@ impl PluginWindow {
         let (root, background) = (screen.root, screen.black_pixel);
         let atoms = Atoms::new(&connection).map_err(refused)?;
         let atoms = atoms.reply().map_err(refused)?;
-        let window = connection.generate_id().map_err(refused)?;
+        let window = fresh_id(&connection).map_err(refused)?;
 
         let gui = Gui::create(plugin, gui, CLAP_WINDOW_API_X11)?;
         gui.set_scale(scale(&connection));
