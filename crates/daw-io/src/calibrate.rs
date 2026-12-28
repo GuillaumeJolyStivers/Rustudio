@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use daw_core::Command;
 use hound::WavReader;
 
+use crate::devices::AudioChoice;
 use crate::input::AudioInput;
 use crate::output::AudioOutput;
 
@@ -24,10 +25,12 @@ const MIN_AGREEING: usize = 5;
 
 /// Joue quelques temps de métronome et renvoie le retard, en secondes, d'une
 /// prise par rapport à ce qui était entendu. Bloquant, environ 6 secondes ; ouvre
-/// ses propres flux sur les périphériques par défaut.
-pub fn measure_latency() -> Result<f64, String> {
-    let (output, mut engine) = AudioOutput::open_default().map_err(|error| error.to_string())?;
-    let input = AudioInput::open_default().map_err(|error| error.to_string())?;
+/// ses propres flux sur les périphériques choisis.
+pub fn measure_latency(choice: &AudioChoice) -> Result<f64, String> {
+    let (output, mut engine) = AudioOutput::open(choice.output.as_ref(), choice.buffer)
+        .map_err(|error| error.to_string())?;
+    let (input, _) =
+        AudioInput::open(choice, engine.sample_rate()).map_err(|error| error.to_string())?;
     let name = format!("rustudio-latence-{}.wav", std::process::id());
     let path = std::env::temp_dir().join(name);
     // Reste d'une mesure interrompue par un plantage.

@@ -1,13 +1,14 @@
-//! Sortie audio par défaut du système, via cpal.
+//! Sortie audio, via cpal.
 
 use std::sync::{Arc, Mutex};
 
 use assert_no_alloc::assert_no_alloc;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, Stream, StreamConfig};
 use daw_core::{AudioProcessor, EngineHandle, create_engine};
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::devices::{DeviceRef, buffer_size, output_device};
 use crate::stream::{
     Status, StreamError, StreamFault, StreamInfo, for_format, frames_to_nanos, nanos,
 };
@@ -30,14 +31,19 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    /// Ouvre le périphérique par défaut et démarre un moteur à son taux natif.
-    pub fn open_default() -> Result<(Self, EngineHandle), StreamError> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .ok_or(StreamError::NoOutput)?;
+    /// Ouvre ce périphérique, ou celui du système, et démarre un moteur à son taux
+    /// natif. `buffer` : taille de tampon souhaitée, en échantillons.
+    pub fn open(
+        device: Option<&DeviceRef>,
+        buffer: Option<u32>,
+    ) -> Result<(Self, EngineHandle), StreamError> {
+        let device = output_device(device)?;
         let supported = device.default_output_config()?;
         let format = supported.sample_format();
-        let config = supported.config();
+        let config = StreamConfig {
+            buffer_size: buffer_size(buffer, supported.buffer_size()),
+            ..supported.config()
+        };
         let info = StreamInfo::new(&device, &config, format);
 
         let (handle, processor) = create_engine(config.sample_rate);

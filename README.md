@@ -12,7 +12,10 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Timeline** : 16 pistes, déplacer, rogner, couper, dupliquer, fondus, boucle,
   annulation sur 200 étapes.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
-- **Enregistrement** : micro, avec mesure et compensation de la latence.
+- **Enregistrement** : micro, avec mesure et compensation de la latence, et écoute à travers
+  la piste armée.
+- **Périphériques** : choix de la sortie, de l'entrée, de ses canaux et du tampon, sans
+  redémarrer.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`.
 - **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs, égaliseur et

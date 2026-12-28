@@ -3,16 +3,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use daw_io::AudioChoice;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Latence mesurée, en secondes, par couple entrée et sortie.
+    /// Latence mesurée, en secondes, par couple entrée et sortie, et par taille de
+    /// tampon si elle est imposée.
     #[serde(default)]
     latencies: BTreeMap<String, f64>,
     /// Dossiers de plugins ajoutés à ceux du système.
     #[serde(default)]
     pub plugin_folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub audio: AudioChoice,
 }
 
 impl Settings {
@@ -41,17 +45,23 @@ impl Settings {
         std::fs::write(path, json).map_err(|error| error.to_string())
     }
 
-    pub fn latency(&self, input: &str, output: &str) -> Option<f64> {
-        self.latencies.get(&key(input, output)).copied()
+    /// À défaut de mesure avec ce tampon, celle du tampon automatique : les pilotes
+    /// datent leurs tampons, elle en dépend peu.
+    pub fn latency(&self, input: &str, output: &str, buffer: Option<u32>) -> Option<f64> {
+        let exact = self.latencies.get(&key(input, output, buffer));
+        exact
+            .or_else(|| self.latencies.get(&key(input, output, None)))
+            .copied()
     }
 
-    pub fn set_latency(&mut self, input: &str, output: &str, seconds: f64) {
-        self.latencies.insert(key(input, output), seconds);
+    pub fn set_latency(&mut self, input: &str, output: &str, buffer: Option<u32>, seconds: f64) {
+        self.latencies.insert(key(input, output, buffer), seconds);
     }
 }
 
-fn key(input: &str, output: &str) -> String {
-    format!("{input} > {output}")
+fn key(input: &str, output: &str, buffer: Option<u32>) -> String {
+    let buffer = buffer.map_or(String::new(), |frames| format!(" @ {frames}"));
+    format!("{input} > {output}{buffer}")
 }
 
 fn file() -> Option<PathBuf> {
@@ -90,14 +100,19 @@ mod tests {
         let path = folder.join("sous-dossier").join("reglages.json");
         assert_eq!(Settings::read(&path), Settings::default());
         let mut settings = Settings::default();
-        settings.set_latency("Micro", "Casque", 0.08);
+        settings.set_latency("Micro", "Casque", None, 0.08);
+        settings.set_latency("Micro", "Casque", Some(256), 0.05);
+        settings.audio.buffer = Some(256);
         settings.write(&path).unwrap();
         let loaded = Settings::read(&path);
         std::fs::write(&path, "abîmé").unwrap();
         let broken = Settings::read(&path);
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(loaded.latency("Micro", "Casque"), Some(0.08));
-        assert_eq!(loaded.latency("Micro", "Enceintes"), None);
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.latency("Micro", "Casque", None), Some(0.08));
+        assert_eq!(loaded.latency("Micro", "Casque", Some(256)), Some(0.05));
+        assert_eq!(loaded.latency("Micro", "Casque", Some(512)), Some(0.08));
+        assert_eq!(loaded.latency("Micro", "Enceintes", None), None);
         assert_eq!(broken, Settings::default());
     }
 }

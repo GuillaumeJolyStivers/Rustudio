@@ -12,6 +12,7 @@ use crate::effects::{Delay, EffectSettings, lookahead_frames};
 use crate::live::{LiveInput, LiveOutput, live};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
+use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
 use crate::streaming::Streamer;
@@ -93,6 +94,10 @@ pub enum Command {
     /// Piste qui joue les notes de [`LiveInput`]. Les touches enfoncées sont
     /// relâchées sur l'ancienne.
     SetLiveTrack(Option<usize>),
+    /// Installe une entrée audio à écouter, à la place de la précédente.
+    SetMonitor(Box<MonitorSource>),
+    /// Piste à travers laquelle on écoute l'entrée, même à l'arrêt.
+    SetMonitorTrack(Option<usize>),
     SetTrackGain {
         track: usize,
         gain: f32,
@@ -156,6 +161,7 @@ impl Command {
 enum Retired {
     Playlist(Arc<Playlist>),
     Plugin(Box<dyn Plugin>),
+    Monitor(Box<MonitorSource>),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -236,6 +242,10 @@ pub(crate) fn build(
     let processor = AudioProcessor {
         commands: command_rx,
         live: live_output,
+        monitor: None,
+        monitor_wanted: None,
+        monitor_leaving: false,
+        monitor_track: 0,
         garbage: garbage_tx,
         shared,
         transport: Transport::new(fade_frames),
@@ -335,6 +345,7 @@ impl EngineHandle {
             match retired {
                 Retired::Playlist(playlist) => drop(playlist),
                 Retired::Plugin(plugin) => drop(plugin),
+                Retired::Monitor(source) => drop(source),
             }
         }
     }
@@ -358,6 +369,12 @@ impl StageLatency {
 pub struct AudioProcessor {
     commands: Consumer<Command>,
     live: LiveOutput,
+    monitor: Option<Box<MonitorSource>>,
+    monitor_wanted: Option<usize>,
+    /// Une nouvelle entrée attend que l'ancienne soit éteinte.
+    monitor_leaving: bool,
+    /// Piste où l'entrée s'entend encore, le temps du fondu.
+    monitor_track: usize,
     garbage: Producer<Retired>,
     shared: Arc<Shared>,
     transport: Transport,
@@ -469,11 +486,20 @@ impl AudioProcessor {
             }
         }
 
+        let (mut in_left, mut in_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+        let listening = self.listen(&mut in_left[..left.len()], &mut in_right[..left.len()]);
+        let total = left.len();
+        let input = |remaining: usize, frames: usize| {
+            let range = total - remaining..total - remaining + frames;
+            listening.then(|| [&in_left[range.clone()], &in_right[range]])
+        };
+
         // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut rest = (&mut left[..], &mut right[..]);
         let mut audible = self.transport.audible_frames(rest.0.len());
         while audible > 0 {
             let (frames, seam) = self.transport.next_segment(audible);
+            let input = input(rest.0.len(), frames);
             let (left, next_left) = rest.0.split_at_mut(frames);
             let (right, next_right) = rest.1.split_at_mut(frames);
             let mut fades = [0.0; INTERNAL_BLOCK];
@@ -484,7 +510,7 @@ impl AudioProcessor {
                 seam,
                 fades,
             };
-            self.render_segment(Some(source), left, right);
+            self.render_segment(Some(source), input, left, right);
             self.quiet_frames = 0;
             self.transport.advance(frames, self.content_end);
             rest = (next_left, next_right);
@@ -493,11 +519,29 @@ impl AudioProcessor {
         }
         if !rest.0.is_empty() {
             let frames = rest.0.len();
-            self.render_segment(None, rest.0, rest.1);
+            self.render_segment(None, input(frames, frames), rest.0, rest.1);
             self.quiet_frames = self.quiet_frames.saturating_add(frames);
         }
 
         self.meter.observe_master(left, right);
+    }
+
+    /// Lit l'entrée écoutée. Renvoie faux si elle est muette.
+    fn listen(&mut self, left: &mut [f32], right: &mut [f32]) -> bool {
+        let Some(source) = &mut self.monitor else {
+            return false;
+        };
+        if !source.is_running()
+            && let Some(track) = self.monitor_wanted
+        {
+            self.monitor_track = track;
+        }
+        // Changer de piste passe par un fondu.
+        source.render(
+            !self.monitor_leaving && self.monitor_wanted == Some(self.monitor_track),
+            left,
+            right,
+        )
     }
 
     fn is_ringing(&self) -> bool {
@@ -508,9 +552,15 @@ impl AudioProcessor {
 
     /// Rend un morceau d'un seul tenant. Sans `source`, la timeline est muette et
     /// seule la fin des effets s'entend.
-    fn render_segment(&mut self, source: Option<Source>, left: &mut [f32], right: &mut [f32]) {
+    fn render_segment(
+        &mut self,
+        source: Option<Source>,
+        input: Option<[&[f32]; 2]>,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
         let frames = left.len();
-        if source.is_none() && !self.is_ringing() {
+        if source.is_none() && input.is_none() && !self.is_ringing() {
             left.fill(0.0);
             right.fill(0.0);
             return;
@@ -523,7 +573,8 @@ impl AudioProcessor {
         let mut master = Mix::SILENCE;
         let mut buses = [Mix::SILENCE; MAX_BUSES];
         for (index, track) in self.tracks.iter_mut().enumerate() {
-            let activity = track.mix_into(&state, source, frames, &mut master, &mut buses);
+            let input = input.filter(|_| index == self.monitor_track);
+            let activity = track.mix_into(&state, source, input, frames, &mut master, &mut buses);
             self.meter.observe(Strip::Track(index), activity);
         }
         let (mix_left, mix_right) = (&mut master.left[..frames], &mut master.right[..frames]);
@@ -630,9 +681,14 @@ impl AudioProcessor {
                 // attend qu'il soit passé, au plus 5 ms.
                 return;
             }
-            if (next.moves_plugin() || matches!(next, Command::SetPlaylist { .. }))
-                && self.garbage.is_full()
+            if matches!(next, Command::SetMonitor(_))
+                && self.monitor.as_ref().is_some_and(|old| old.is_running())
             {
+                self.monitor_leaving = true;
+                return;
+            }
+            let replaces = matches!(next, Command::SetPlaylist { .. } | Command::SetMonitor(_));
+            if (next.moves_plugin() || replaces) && self.garbage.is_full() {
                 // Pas de place pour rendre l'ancien contenu : on attend que l'UI vide.
                 return;
             }
@@ -759,6 +815,12 @@ impl AudioProcessor {
                 }
             }
             Command::SetLiveTrack(track) => self.set_live_track(track),
+            Command::SetMonitor(source) => {
+                self.monitor_leaving = false;
+                let old = self.monitor.replace(source);
+                self.retire(old.map(Retired::Monitor));
+            }
+            Command::SetMonitorTrack(track) => self.monitor_wanted = track,
             Command::SetTrackGain { track, gain } => {
                 if let Some(track) = self.tracks.get_mut(track) {
                     track.channel.set_gain(gain);

@@ -10,6 +10,8 @@ use cpal::{Device, ErrorKind, SampleFormat, StreamConfig, StreamInstant};
 pub enum StreamError {
     NoOutput,
     NoInput,
+    /// Le périphérique choisi, nommé ici, n'est pas branché.
+    Missing(String),
     UnsupportedFormat(SampleFormat),
     Backend(cpal::Error),
 }
@@ -19,6 +21,7 @@ impl fmt::Display for StreamError {
         match self {
             Self::NoOutput => f.write_str("aucun périphérique de sortie audio"),
             Self::NoInput => f.write_str("aucune entrée audio (micro ou interface)"),
+            Self::Missing(name) => write!(f, "« {name} » n'est pas branché"),
             Self::UnsupportedFormat(format) => {
                 write!(f, "format d'échantillon non pris en charge : {format}")
             }

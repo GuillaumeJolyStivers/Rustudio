@@ -16,6 +16,7 @@ hound.workspace = true
 midir.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
+serde.workspace = true
 symphonia.workspace = true
 
 [lints]

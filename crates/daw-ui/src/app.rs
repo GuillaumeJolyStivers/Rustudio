@@ -6,14 +6,15 @@ use daw_core::{
     Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition, Strip,
 };
 use daw_io::{
-    AudioInput, AudioOutput, MidiInputs, NoteTake, RecordedNote, RecordedTake, Take, export_wav,
-    load_midi, measure_latency,
+    AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, RecordedNote,
+    RecordedTake, StreamError, Take, export_wav, load_midi, measure_latency,
 };
 use eframe::egui::{
     self, Button, CentralPanel, Color32, Context, DragValue, Event, Id, Key, Modal, Modifiers,
     Panel, Ui, ViewportCommand, vec2,
 };
 
+use crate::audio_panel::AudioPanel;
 use crate::document::Document;
 use crate::media::{Media, file_name};
 use crate::mixer;
@@ -48,6 +49,10 @@ struct Session {
     keyboards: MidiInputs,
     /// Piste que le moteur fait jouer par les claviers.
     live: Option<usize>,
+    /// Piste à travers laquelle le moteur fait entendre l'entrée.
+    monitored: Option<usize>,
+    /// Sortie ouverte ; `None` : celle du système.
+    device: Option<DeviceRef>,
 }
 
 enum Capture {
@@ -71,6 +76,7 @@ struct Recording {
 struct Calibration {
     input: String,
     output: String,
+    buffer: Option<u32>,
     result: Receiver<Result<f64, String>>,
 }
 
@@ -112,6 +118,7 @@ enum Action {
     Delete,
     AddTrack,
     AddMidiTrack,
+    AudioDevices,
 }
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
@@ -165,6 +172,11 @@ pub struct App {
     recording: Option<Recording>,
     calibration: Option<Calibration>,
     settings: Settings,
+    audio_panel: AudioPanel,
+    /// Écoute de l'entrée. Éteinte au lancement : sans casque, elle siffle.
+    monitoring: bool,
+    /// Position à retrouver après un changement de sortie, en secondes.
+    resume: Option<f64>,
     document: Document,
     media: Media,
     /// Fichiers ajoutés, en attente de décodage pour connaître leur durée.
@@ -207,6 +219,9 @@ impl App {
             recording: None,
             calibration: None,
             settings: Settings::load(),
+            audio_panel: AudioPanel::default(),
+            monitoring: false,
+            resume: None,
             document: Document::default(),
             media: Media::default(),
             imports: Vec::new(),
@@ -336,10 +351,24 @@ impl App {
 
     /// Ouvre (ou rouvre) la sortie audio. La synchronisation y recopiera le projet.
     fn open_session(&mut self, ctx: &Context) {
-        // Libère d'abord l'ancien périphérique.
+        if let Some(session) = &self.session {
+            let playhead = session.engine.transport().playhead;
+            self.resume = Some(playhead as f64 / f64::from(session.engine.sample_rate()));
+        }
+        // Libère d'abord l'ancien périphérique, et l'écoute reliée à son moteur.
+        self.input = None;
         self.session = None;
         self.notice = None;
-        match AudioOutput::open_default() {
+        let AudioChoice { output, buffer, .. } = &self.settings.audio;
+        let mut device = output.clone();
+        let mut opened = AudioOutput::open(device.as_ref(), *buffer);
+        if let Err(error @ StreamError::Missing(_)) = &opened {
+            let warning = format!("Sortie du système utilisée : {error}.");
+            device = None;
+            opened = AudioOutput::open(None, *buffer);
+            self.fail(warning);
+        }
+        match opened {
             Ok((output, mut engine)) => {
                 let Some(live) = engine.take_live_input() else {
                     return;
@@ -354,6 +383,8 @@ impl App {
                     sync: EngineSync::new(sample_rate),
                     keyboards,
                     live: None,
+                    monitored: None,
+                    device,
                 });
             }
             Err(error) => self.fail(error.to_string()),
@@ -500,6 +531,7 @@ impl App {
 
     fn replace_document(&mut self, document: Document) {
         self.send([Command::Pause, Command::Seek(0)]);
+        self.resume = None;
         self.document = document;
         self.plugins.close_windows();
         self.plugins.relocate(&mut self.document.project);
@@ -601,14 +633,77 @@ impl App {
         // Une piste MIDI n'a pas besoin du micro.
         if self.armed_track().is_none_or(Track::is_midi) {
             self.input = None;
-        } else if self.input.is_none() {
-            match AudioInput::open_default() {
-                Ok(input) => self.input = Some(input),
+        } else if self.input.is_none()
+            && let Some(session) = &mut self.session
+        {
+            match AudioInput::open(&self.settings.audio, session.engine.sample_rate()) {
+                Ok((input, listener)) => {
+                    // File pleine : rouvert à la prochaine image.
+                    if session.engine.send(Command::SetMonitor(listener)).is_ok() {
+                        self.input = Some(input);
+                    }
+                }
                 Err(error) => {
                     self.timeline.armed = None;
                     self.fail(format!("Enregistrement impossible : {error}."));
                 }
             }
+        }
+    }
+
+    /// Fait entendre l'entrée à travers la piste armée. Pendant une mesure de
+    /// latence, le métronome y reviendrait en écho.
+    fn update_monitoring(&mut self) {
+        let wanted = self
+            .timeline
+            .armed
+            .filter(|_| self.monitoring && self.input.is_some() && self.calibration.is_none());
+        // En cas d'échec, renvoyé à la prochaine image.
+        if let Some(session) = &mut self.session
+            && session.monitored != wanted
+            && session
+                .engine
+                .send(Command::SetMonitorTrack(wanted))
+                .is_ok()
+        {
+            session.monitored = wanted;
+        }
+    }
+
+    /// Applique les réglages audio modifiés dans leur fenêtre.
+    fn show_audio_panel(&mut self, ctx: &Context) {
+        let before = self.settings.audio.clone();
+        let rate = self.session.as_ref().map(|s| s.engine.sample_rate());
+        let editable = self.recording.is_none() && self.calibration.is_none();
+        self.audio_panel
+            .show(ctx, &mut self.settings.audio, rate, editable);
+        let after = &self.settings.audio;
+        if *after == before {
+            return;
+        }
+        if (&after.output, after.buffer) != (&before.output, before.buffer) {
+            self.open_session(ctx);
+        } else {
+            // Rouverte à la prochaine image si une piste est armée.
+            self.input = None;
+        }
+        if let Err(error) = self.settings.save() {
+            self.fail(format!("Réglages audio non mémorisés : {error}."));
+        }
+    }
+
+    /// Retrouve la position d'avant un changement de sortie, une fois le projet
+    /// revenu dans le moteur.
+    fn resume_position(&mut self, has_content: bool) {
+        if self.document.project.end() <= 0.0 {
+            self.resume = None;
+        } else if has_content
+            && self.media.pending() == 0
+            && let Some(session) = &self.session
+            && let Some(position) = self.resume.take()
+        {
+            let frame = position * f64::from(session.engine.sample_rate());
+            self.send([Command::Seek(frame as u64)]);
         }
     }
 
@@ -776,7 +871,8 @@ impl App {
 
     fn latency(&self) -> Option<f64> {
         let (input, output) = self.devices()?;
-        self.settings.latency(input, output)
+        self.settings
+            .latency(input, output, self.settings.audio.buffer)
     }
 
     fn start_calibration(&mut self, ctx: &Context) {
@@ -784,19 +880,26 @@ impl App {
             return;
         };
         let (input, output) = (input.to_owned(), output.to_owned());
+        let choice = AudioChoice {
+            // Celle du système, si la sortie choisie manque.
+            output: self.session.as_ref().and_then(|s| s.device.clone()),
+            ..self.settings.audio.clone()
+        };
+        let buffer = choice.buffer;
         // Seul le métronome de la mesure doit sonner.
         self.send([Command::Pause]);
         let (sender, result) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             // Le récepteur a disparu si l'application se ferme.
-            let _ = sender.send(measure_latency());
+            let _ = sender.send(measure_latency(&choice));
             ctx.request_repaint();
         });
         self.notice = None;
         self.calibration = Some(Calibration {
             input,
             output,
+            buffer,
             result,
         });
     }
@@ -812,8 +915,12 @@ impl App {
         };
         match result {
             Ok(latency) => {
-                self.settings
-                    .set_latency(&calibration.input, &calibration.output, latency);
+                self.settings.set_latency(
+                    &calibration.input,
+                    &calibration.output,
+                    calibration.buffer,
+                    latency,
+                );
                 let text = format!("Latence mesurée : {:.1} ms", latency * 1_000.0);
                 self.notice = Some(match self.settings.save() {
                     Ok(()) => Notice::Info(text),
@@ -1032,6 +1139,7 @@ impl App {
                 }
             }
             Action::Delete => project.remove_clips(selected),
+            Action::AudioDevices => self.audio_panel.open(ctx),
             Action::AddTrack => project.add_track(),
             Action::AddMidiTrack => {
                 let bar = 240.0 / f64::from(project.tempo);
@@ -1089,6 +1197,8 @@ impl App {
                 "",
                 Action::Export,
             );
+            ui.separator();
+            item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
         });
         ui.menu_button("Édition", |ui| {
             item(
@@ -1193,6 +1303,15 @@ impl App {
                 .clicked()
             {
                 action = Some(Action::Record);
+            }
+            if ui
+                .add(Button::selectable(self.monitoring, "Écoute").min_size(vec2(0.0, size.y)))
+                .on_hover_text(
+                    "Fait entendre le micro à travers la piste armée, avec ses effets. Mettez un casque : sur haut-parleurs, le son siffle.",
+                )
+                .clicked()
+            {
+                self.monitoring = !self.monitoring;
             }
 
             let mut tempo = self.document.project.tempo;
@@ -1332,8 +1451,10 @@ impl App {
                     format!("{:.0} ms", latency * 1_000.0)
                 });
                 ui.weak(format!(
-                    "Entrée : {} · {} Hz · latence {latency}",
-                    info.device, info.sample_rate
+                    "Entrée : {} · {} · {} Hz · latence {latency}",
+                    info.device,
+                    channels_text(input.channels()),
+                    info.sample_rate
                 ));
                 if self.calibration.is_some() {
                     ui.spinner();
@@ -1589,6 +1710,7 @@ impl eframe::App for App {
             }
         }
         self.update_input();
+        self.update_monitoring();
         self.update_keyboards();
         self.finish_imports();
         self.finish_export();
@@ -1610,6 +1732,7 @@ impl eframe::App for App {
         }
 
         let status = self.poll_engine();
+        self.resume_position(status.has_content);
         let shortcut = self.shortcuts(&ctx, status);
 
         let clicked = Panel::top("transport")
@@ -1706,6 +1829,7 @@ impl eframe::App for App {
         );
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
+        self.show_audio_panel(&ctx);
         self.confirm_dialog(&ctx);
         self.recovery_dialog(&ctx);
 
@@ -1726,6 +1850,14 @@ impl eframe::App for App {
         } else {
             ctx.request_repaint_after(IDLE_REFRESH);
         }
+    }
+}
+
+fn channels_text(channels: std::ops::Range<usize>) -> String {
+    if channels.len() == 1 {
+        format!("canal {}", channels.end)
+    } else {
+        format!("canaux {} et {}", channels.start + 1, channels.end)
     }
 }
 

@@ -59,6 +59,8 @@ pub(crate) struct Track {
     sequencer: Sequencer,
     /// L'instrument externe vient de produire un son.
     sounding: bool,
+    /// L'entrée audio passe par cette piste.
+    monitored: bool,
     /// Fin du contenu, extinction de la dernière note comprise.
     end: u64,
     pub channel: Channel,
@@ -84,6 +86,7 @@ impl Track {
             instrument: None,
             sequencer: Sequencer::new(),
             sounding: false,
+            monitored: false,
             end: 0,
             channel: Channel::new(sample_rate),
             muted: false,
@@ -207,7 +210,7 @@ impl Track {
 
     /// Prend les réglages sans transition si rien n'est audible ici.
     pub fn settle(&mut self) {
-        if self.synth.is_active() || self.sounding {
+        if self.synth.is_active() || self.sounding || self.monitored {
             return;
         }
         self.channel.settle();
@@ -219,7 +222,10 @@ impl Track {
 
     /// Vrai si une note, un effet ou un plugin peut s'entendre sans la timeline.
     pub fn is_ringing(&self) -> bool {
-        self.synth.is_active() || self.instrument.is_some() || self.channel.is_ringing()
+        self.synth.is_active()
+            || self.monitored
+            || self.instrument.is_some()
+            || self.channel.is_ringing()
     }
 
     pub fn playlist(&self) -> Option<&Playlist> {
@@ -232,12 +238,13 @@ impl Track {
     }
 
     /// Ajoute `frames` échantillons (au plus `INTERNAL_BLOCK`) au mixage général et
-    /// aux bus. Sans `source`, seules les notes jouées à la main et la
-    /// fin des effets s'entendent.
+    /// aux bus. Sans `source`, seules les notes jouées à la main, l'entrée écoutée
+    /// (`input`) et la fin des effets s'entendent.
     pub fn mix_into(
         &mut self,
         state: &PlayState,
         source: Option<Source>,
+        input: Option<[&[f32]; 2]>,
         frames: usize,
         master: &mut Mix,
         buses: &mut [Mix; MAX_BUSES],
@@ -268,6 +275,15 @@ impl Track {
             false
         };
         if played {
+            fed = true;
+            let output = left.iter_mut().zip(right.iter_mut());
+            for ((left, right), (in_left, in_right)) in output.zip(in_left.iter().zip(in_right)) {
+                *left += *in_left;
+                *right += *in_right;
+            }
+        }
+        self.monitored = input.is_some();
+        if let Some([in_left, in_right]) = input {
             fed = true;
             let output = left.iter_mut().zip(right.iter_mut());
             for ((left, right), (in_left, in_right)) in output.zip(in_left.iter().zip(in_right)) {

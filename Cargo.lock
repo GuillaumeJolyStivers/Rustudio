@@ -823,6 +823,7 @@ dependencies = [
  "midir",
  "rtrb",
  "rubato",
+ "serde",
  "symphonia",
 ]
 

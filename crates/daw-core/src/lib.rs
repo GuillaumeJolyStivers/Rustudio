@@ -17,6 +17,7 @@ mod engine;
 mod live;
 mod meter;
 mod metronome;
+mod monitor;
 mod offline;
 mod playlist;
 mod plugin;
@@ -33,6 +34,7 @@ pub use engine::{
 };
 pub use live::LiveInput;
 pub use meter::{MeterFrame, StereoPeak};
+pub use monitor::{MonitorInput, MonitorSource, monitor};
 pub use offline::render_offline;
 pub use playlist::{Playlist, Region, fade_curve};
 pub use plugin::{MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin};
