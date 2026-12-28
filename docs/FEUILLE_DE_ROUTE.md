@@ -33,7 +33,8 @@
 | 27. Étirement et hauteur | Durée de 25 à 400 % sans changer la hauteur, hauteur de ±12 demi-tons sans changer la durée, par le menu du clip ou avec Ctrl en tirant sa fin ; clips audio qui suivent le tempo, d'après celui du fichier. Une boucle amenée de 90 à 120 BPM garde ses coups à moins d'une milliseconde de la grille |
 | 28. Mixage avancé | Effets, plugins et courbes sur le mixage général ; compresseur d'une piste, d'un bus ou du mixage piloté par une autre piste, même muette ; saturation et porte de bruit ; niveau de la sortie en LUFS pendant la lecture. Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
 | 29. Écriture MIDI | Les autres clips en transparence dans l'éditeur, et le clip suivant de la piste ouvert d'un clic ; gamme du projet, accords posés d'un geste, transposition par degré, demi-ton ou octave, renversements, humanisation ; saisie pas à pas depuis un clavier MIDI, l'écran ou les lettres. Un accompagnement s'écrit sans quitter l'éditeur |
-| 30. Plugins partout | Fenêtre du plugin sous Windows, Linux (X11 ou XWayland) et macOS ; préréglages annoncés par les plugins, cherchés dans un processus à part ; sorties d'un instrument envoyées chacune dans un bus, à l'heure avec la piste ; recherche par nom et favoris. Fenêtre macOS écrite mais pas encore essayée |
+| 30. Plugins partout | Fenêtre du plugin sous Windows, Linux (X11 ou XWayland) et macOS ; préréglages annoncés par les plugins, cherchés dans un processus à part ; sorties d'un instrument envoyées chacune dans un bus, à l'heure avec la piste ; recherche par nom et favoris. Fenêtre macOS essayée avec le plugin de test |
+| 31. Distribution suivante | Double-clic sur un projet sous macOS, application fermée ou déjà ouverte ; avis de nouvelle version, une recherche par jour au plus, sans téléchargement ; mise à jour par-dessus l'ancienne version sans perte de réglage ; réglages lus champ par champ et écrits sans risque de coupure. Paquets toujours non signés, faute de certificats |
 
 ## À valider avec du vrai matériel
 
@@ -43,12 +44,11 @@
   et 17) ;
 - quelques plugins CLAP du commerce, instruments et effets (étape 13), avec leurs fenêtres,
   leurs préréglages et leurs sorties séparées (étape 30) ;
-- la fenêtre d'un plugin sur un Mac (étape 30) : `cargo test -p daw-plugins --test windows`
-  en ouvre une ;
 - une prise micro d'une heure (étape 9) ;
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
-  Linux avec du son, et l'application sur un Mac (étape 23).
+  Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
+- l'avis de nouvelle version, une fois le dépôt GitHub public (étape 31).
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
 0.3.x.
@@ -62,7 +62,7 @@ version 0.2, les étapes 27 à 29 la version 0.3.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.4 : partout** | | |
-| 31. Distribution suivante | Double-clic sur un projet sous macOS, avis de nouvelle version, paquets signés si les certificats sont achetés | Une mise à jour s'installe par-dessus l'ancienne sans perdre de réglage |
+| Paquets signés | Certificats Windows et Apple, à acheter d'abord | Windows et macOS ouvrent Rustudio sans avertissement |
 
 Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
 
@@ -134,6 +134,10 @@ version 0.2, les étapes 27 à 29 la version 0.3.
 - Après un changement de dépendances, relancer `node packaging/licences.mjs`. Le paquet
   Linux ne doit pas demander plus que la glibc 2.35 : `linux.sh` le vérifie, et
   `glibc.c` ramène à leur version d'origine les fonctions trop récentes.
+- L'application macOS reçoit les projets du Finder par un événement (`opened.rs`), à
+  écouter avant la fin du lancement. `packaging/macos/essai.sh` l'essaie sur GitHub.
+- Un nouveau réglage a une valeur par défaut : un réglage incompris ne fait pas perdre les
+  autres (`settings.rs`).
 - L'`AppId` de l'installateur Windows ne change jamais : il reconnaît la version installée.
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des

@@ -3,9 +3,9 @@
 Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI,
 mixage, effets, plugins CLAP et enregistrement.
 
-> Projet jeune, en version 0.1. Il est développé et essayé sous Windows 11. Les tests
-> automatiques passent aussi sous Linux et macOS. Sous Linux, seule l'ouverture a été
-> essayée ; sous macOS, l'application n'a pas encore été essayée.
+> Projet jeune, en version 0.3. Il est développé et essayé sous Windows 11. Les tests
+> automatiques passent aussi sous Linux et macOS. Sur ces deux systèmes, seule l'ouverture
+> de l'application et d'un projet a été essayée.
 
 ## Fonctions
 
@@ -73,7 +73,13 @@ protégé votre ordinateur » : choisir « Informations complémentaires », pui
 même ». macOS bloque la première ouverture : l'autoriser dans Réglages Système,
 « Confidentialité et sécurité ».
 
-Sous macOS, un projet s'ouvre depuis le menu Fichier, pas encore par un double-clic.
+Une fois installé, un double-clic sur un projet `.rustudio` l'ouvre.
+
+**Mettre à jour** : installer la nouvelle version par-dessus l'ancienne ; les réglages sont
+gardés. Une fois par jour au plus, Rustudio demande à GitHub le numéro de la dernière version
+publiée et l'affiche dans la barre de menus si elle est plus récente. Il n'envoie rien d'autre
+et ne télécharge rien. Cette recherche se coupe dans « Fichier », « À propos de Rustudio… ».
+Elle utilise `curl`, et ne trouve rien tant que le dépôt GitHub est privé.
 
 ## Compiler et lancer
 
