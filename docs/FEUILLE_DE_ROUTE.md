@@ -55,15 +55,63 @@ Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sor
 
 ## À venir
 
-L'ordre suit l'utilité : d'abord ce qui sert dans chaque projet, ensuite le son, enfin les
-autres systèmes. Chaque groupe donne une version publiée : les étapes 24 à 26 ont donné la
-version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30 et 31 la version 0.4.
+Les étapes 24 à 26 ont donné la version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30
+et 31 la version 0.4. La suite va de l'écriture d'un morceau à sa finition : composer, puis
+sculpter le son, puis retoucher et mixer, enfin le matériel et la solidité. Chaque
+groupe donne une version publiée.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| Paquets signés | Certificats Windows et Apple, à acheter d'abord | Windows et macOS ouvrent Rustudio sans avertissement |
+| **Version 0.5 : composer plus vite** | | |
+| 32. Pistes organisées | Couleur par piste, reprise par ses clips ; piste dupliquée avec ses effets et ses plugins ; dossiers de pistes repliables, avec mute et solo communs ; modèles de piste et de projet | Un projet de 40 pistes tient à l'écran une fois ses dossiers repliés, et un nouveau morceau part d'un modèle en deux clics |
+| 33. Boîte à rythme | Un même motif dans deux vues. En grille : une ligne par son, 16 pas ou plus, allumés d'un clic ou en glissant. En cercle : un anneau par son autour d'une aiguille qui tourne, chacun avec son nombre de pas, ses coups répartis régulièrement ou décalés en tournant l'anneau. Force, probabilité et roulement par pas, swing, plusieurs motifs par piste, retouche pendant la lecture | Une boucle de batterie se crée en moins d'une minute dans chaque vue, passe de l'une à l'autre sans rien perdre, et se dépose sur la timeline en clip de notes ordinaire |
+| 34. Arrangement | Insérer ou retirer des mesures partout à la fois ; copier ou déplacer une partie entre deux repères ; répéter un clip en tirant ; fondu enchaîné entre deux clips audio qui se touchent | Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
+| 35. Sons et rythme | Volet de fichiers avec dossiers favoris et écoute avant dépôt, calée sur le tempo ; swing repris par la quantification des notes ; tempo battu à la main | Une boucle s'écoute dans le tempo du projet en lecture, puis se dépose sans ouvrir l'explorateur |
+| **Version 0.6 : sculpter le son** | | |
+| 36. Effets à la carte | Ordre des effets au choix, plugins compris ; égaliseur à huit bandes dessiné sur le spectre ; chorus, phaser et trémolo ; préréglages pour les effets intégrés | Les projets d'avant sonnent à l'identique, et déplacer un effet pendant la lecture ne claque pas |
+| 37. Moteur de sons | Trois sources mélangées au choix : table d'ondes avec position et déformations, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, son enregistré joué normalement ou en grains, bruit. Deux filtres en série ou en parallèle. Quatre enveloppes, quatre LFO calés sur le tempo, et une grille qui relie toute source de mouvement à tout réglage, molettes, vélocité et toucher compris. Jeu à une voix avec glissé | Tous les sons de la banque de Piano Rythme s'y refont, et 16 notes d'un son chargé jouent sans coupure à côté d'un projet de 40 pistes |
+| 38. Créateur de sons | Fenêtre à deux niveaux : quelques réglages simples aux noms parlants, ou le détail complet. Onde dessinée à la souris ou tirée d'un fichier audio, table en relief, forme et spectre en direct, mouvement relié en tirant d'une source vers un réglage. Banque d'au moins 150 sons par familles, recherche, favoris ; sons personnels, partagés en fichier et repris de Piano Rythme. Mélange de deux sons, « Surprise » dosable, comparaison avant/après. Tout réglage s'automatise ; un son s'envoie sur une case de la boîte à rythme | Une personne qui n'a jamais fait de synthèse obtient une basse, une nappe et un kick à son goût en partant d'un modèle, sans ouvrir le détail |
+| 39. Échantillonneur et arpégiateur | Couches par vélocité, boucle et enveloppe par son ; arpégiateur calé sur le tempo, pour tout instrument | Un piano à plusieurs couches se joue sans coupure |
+| **Version 0.7 : retoucher et mixer** | | |
+| 40. Mixage et finition | Bus envoyés dans d'autres bus ; analyseur de spectre et corrélation stéréo ; crête vraie dans le limiteur et l'export ; morceau de référence à niveau égal ; export dans un format compressé | Un export ne dépasse jamais -1 dB en crête vraie, mesuré par un outil extérieur |
+| 41. Clips audio en détail | Lecture à l'envers ; attaques repérées, pour scinder ou caler sur la grille ; points d'ancrage qui étirent une partie du clip ; clip découpé envoyé dans un kit | Une batterie jouée à la main se cale sur la grille sans doubler ses coups |
+| 42. Voix | Accordeur sur l'entrée ; hauteur d'une voix affichée note par note, corrigée à la main ou vers la gamme du projet ; volume dessiné sur le clip | Une phrase chantée se corrige note par note, et les notes intactes restent telles quelles |
+| 43. Plusieurs cœurs | Pistes et bus répartis entre plusieurs threads audio, sans verrou ni allocation ; charge affichée par piste | Un projet trop lourd pour un cœur joue sans coupure, avec le même son qu'à l'export |
+| **Version 0.8 : matériel et solidité** | | |
+| 44. Contrôleurs et synchronisation | Bouton d'un contrôleur lié à un réglage en le tournant ; automation enregistrée pendant la lecture ; pistes MIDI vers un synthétiseur extérieur ; horloge MIDI envoyée | Une prise de volume faite au contrôleur se relit à l'identique, et un appareil extérieur reste calé dix minutes |
+| 45. Interface pour tous | Anglais en plus du français ; thème et taille de l'interface au choix ; raccourcis modifiables ; aide intégrée ; parcours complet au clavier et au lecteur d'écran | Une personne qui ne parle pas français enregistre et exporte un morceau sans aide |
+| 46. Solidité | Projet rouvert sans le plugin qui l'a fait planter ; versions précédentes du projet gardées et comparables ; fichiers manquants à retrouver ; essai continu de plusieurs heures ; format du projet figé pour la version 1.0 | Aucun plantage de plugin ne fait perdre plus de quelques secondes, et tous les projets depuis la 0.1 s'ouvrent |
 
-Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
+### Points délicats
+
+- **Étape 33** : elle joue le kit de l'échantillonneur et ne lui ajoute aucun moteur. Des
+  anneaux de longueurs différentes ne retombent ensemble qu'après plusieurs tours : le clip
+  posé doit couvrir ce cycle, ou s'arrêter à une longueur choisie. La probabilité se tire de
+  la position dans le morceau, pour que la lecture et l'export donnent le même son.
+- **Étape 36** : l'ordre des effets est aujourd'hui fixe dans `Effects`, et l'anticipation du
+  compresseur en dépend. L'ordre libre se fait avant les nouveaux effets.
+- **Étapes 37 et 38** : le synthétiseur actuel (une onde, une enveloppe, un filtre) reste tel
+  quel pour les anciens projets. Le créateur part de l'éditeur de sons de
+  [Piano Rythme](https://github.com/GuillaumeJolyStivers/Piano-app), sous licence MIT :
+  tables, réglages et banque se reprennent, mais son moteur est celui du navigateur et tout
+  est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
+  mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
+  callback, avec une version par octave pour ne pas siffler dans l'aigu.
+- **Étape 40** : des bus en chaîne remettent en cause les trois étages du mixeur et leur retard
+  commun ; les cercles sont à refuser, comme pour les compresseurs pilotés. Le format
+  compressé dépend d'une bibliothèque à la licence compatible.
+- **Étape 41** : les points d'ancrage changent le calcul de l'étirement. Le faire avant
+  l'étape 42, qui s'en sert.
+- **Étape 43** : la plus risquée. Elle commence par une mesure : si les grands projets tiennent
+  déjà sur un cœur, elle passe après la version 0.8.
+- **Étape 44** : une bonne part ne se valide qu'avec un vrai contrôleur et un vrai synthétiseur.
+
+### Hors étapes
+
+- Paquets signés : dès que des certificats Windows et Apple sont achetés. Terminé quand
+  Windows et macOS ouvrent Rustudio sans avertissement.
+- Écartés jusqu'à la version 0.8 : le format VST3, dont l'hôte demande beaucoup de travail ; la
+  vidéo ; le travail à plusieurs en ligne.
 
 ## Règles à conserver
 
