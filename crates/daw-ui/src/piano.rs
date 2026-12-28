@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::curve::{Point, controller_name};
-use crate::drums::Drums;
+use crate::drums::{Drums, swing_slider};
 use crate::harmony::{
     self, Chord, Human, MAX_TIMING_MS, MAX_VELOCITY_SPREAD, Mode, NOTE_NAMES, Random, Scale, Shift,
 };
@@ -20,7 +20,7 @@ use crate::kit::{self, key_name};
 use crate::media::Media;
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
-use crate::rhythm::{MAX_PATTERNS, Pattern};
+use crate::rhythm::{MAX_PATTERNS, Pattern, can_swing};
 use crate::steps::{Entry, Source, Steps, piano_key};
 
 const CONTROLS_WIDTH: f32 = 230.0;
@@ -146,6 +146,8 @@ pub struct PianoRoll {
     /// visent.
     active: bool,
     grid: f64,
+    /// Retard d'un pas sur deux à la quantification, en pas.
+    swing: f32,
     /// Pixels par seconde.
     scale: f64,
     /// Instant du projet au bord gauche.
@@ -192,6 +194,7 @@ impl PianoRoll {
             selected: BTreeSet::new(),
             active: false,
             grid: 0.25,
+            swing: 0.0,
             scale: 100.0,
             origin: 0.0,
             scroll: 0.0,
@@ -302,11 +305,15 @@ impl PianoRoll {
         self.grid
     }
 
+    pub fn swing(&self) -> f32 {
+        self.swing
+    }
+
     /// Cale sur la grille les notes choisies, ou toutes.
     pub fn quantize(&mut self, project: &mut Project) {
         let map = project.tempo_map();
         if let Some(clip) = self.clip_mut(project) {
-            clip.quantize(&map, self.grid, |index| {
+            clip.quantize(&map, self.grid, self.swing, |index| {
                 self.selected.is_empty() || self.selected.contains(&index)
             });
         }
@@ -867,6 +874,9 @@ impl PianoRoll {
             {
                 self.quantize(project);
             }
+        });
+        ui.horizontal(|ui| {
+            swing_slider(ui, &mut self.swing, can_swing(self.grid));
         });
         self.step_control(ui, project, playhead, request);
         self.velocity_control(ui, project, track, clip);

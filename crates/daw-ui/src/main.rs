@@ -3,7 +3,9 @@
 mod app;
 mod arrange;
 mod audio_panel;
+mod audition;
 mod automation;
+mod browser;
 mod collect;
 mod cursor;
 mod curve;
@@ -32,6 +34,7 @@ mod stretch;
 mod strip;
 mod sync;
 mod takes;
+mod taps;
 mod templates;
 mod tempo;
 mod timeline;

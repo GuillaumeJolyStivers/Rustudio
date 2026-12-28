@@ -25,7 +25,7 @@ use crate::folders::Folder;
 use crate::harmony::Scale;
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
-use crate::rhythm::{MAX_PATTERNS, Pattern};
+use crate::rhythm::{MAX_PATTERNS, Pattern, swung_steps};
 use crate::stretch::Stretch;
 use crate::takes::ClipTake;
 
@@ -313,22 +313,27 @@ impl Clip {
     }
 
     /// Cale le début des notes sur la grille du projet, de pas `step` en noires.
-    /// Leur durée ne change pas. `chosen` : rangs des notes, ou toutes.
-    pub fn quantize(&mut self, map: &TempoMap, step: f64, chosen: impl Fn(usize) -> bool) {
+    /// Un pas sur deux est en retard de `swing` pas, comme dans la boîte à rythme. Leur
+    /// durée ne change pas. `chosen` : rangs des notes, ou toutes.
+    pub fn quantize(
+        &mut self,
+        map: &TempoMap,
+        step: f64,
+        swing: f32,
+        chosen: impl Fn(usize) -> bool,
+    ) {
         let shift = self.start - self.offset;
         let heard = self.start - 1.0e-6..self.end() - 1.0e-6;
         for (index, note) in self.notes.iter_mut().flatten().enumerate() {
             if chosen(index) {
                 let old = note.start + shift;
                 let quarters = map.quarters(old);
-                let nearest = map.nearest(quarters, Some(step));
-                let mut time = map.seconds(nearest);
-                if heard.contains(&old) && !heard.contains(&time) {
-                    // Une note audible ne doit pas sortir du clip.
-                    let (before, after) = map.around(quarters, step);
-                    let inward = map.seconds(if nearest == after { before } else { after });
-                    time = if heard.contains(&inward) { inward } else { old };
-                }
+                let steps = swung_steps(map, quarters, step, swing);
+                let mut times = steps.iter().map(|step| map.seconds(*step));
+                // Une note audible ne doit pas sortir du clip.
+                let inside = heard.contains(&old);
+                let time = times.find(|time| !inside || heard.contains(time));
+                let time = time.unwrap_or(old);
                 note.start = (time - shift).max(0.0);
             }
         }
@@ -2329,15 +2334,43 @@ pub mod tests {
         clip.start += 0.1;
         clip.offset += 0.1;
         let map = TempoMap::default();
-        clip.quantize(&map, 0.5, |index| index != 2);
+        clip.quantize(&map, 0.5, 0.0, |index| index != 2);
         let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
         assert_eq!(starts, [108_000, 120_000, 139_200]);
         // Près de la fin du clip, vers l'intérieur plutôt que dehors.
         let clip = &mut project.tracks[0].clips[0];
         clip.length = 0.85;
-        clip.quantize(&map, 0.5, |_| true);
+        clip.quantize(&map, 0.5, 0.0, |_| true);
         let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
         assert_eq!(starts, [108_000, 120_000, 132_000]);
+    }
+
+    /// Le swing tombe aux mêmes instants que celui de la boîte à rythme.
+    #[test]
+    fn quantizing_can_swing() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        // À 120, une double croche dure 0,125 s.
+        let notes = [
+            note(2.01, 0.1, 60),
+            note(2.15, 0.1, 62),
+            note(2.24, 0.1, 64),
+            note(3.96, 0.1, 65),
+        ];
+        project.record(0, &performed(&notes));
+        let map = TempoMap::default();
+        let clip = &mut project.tracks[0].clips[0];
+        let mut straight = clip.clone();
+        clip.quantize(&map, 0.25, 0.5, |_| true);
+        let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
+        // Le deuxième et le dernier pas sont en retard d'une moitié ; le premier de la
+        // mesure suivante reste droit.
+        assert_eq!(starts, [96_000, 105_000, 108_000, 189_000]);
+        // Sur des triolets, rien à balancer.
+        let mut ternary = straight.clone();
+        ternary.quantize(&map, 1.0 / 3.0, 0.5, |_| true);
+        straight.quantize(&map, 1.0 / 3.0, 0.0, |_| true);
+        assert_eq!(ternary, straight);
     }
 
     #[test]

@@ -304,19 +304,8 @@ impl Drums {
                 });
         });
         ui.horizontal(|ui| {
-            ui.spacing_mut().slider_width = 80.0;
-            ui.label("Swing");
-            // Comme sur les machines : part du couple donnée au premier pas.
-            let mut percent = 50.0 + pattern.swing * 50.0;
-            let slider = Slider::new(&mut percent, 50.0..=50.0 + MAX_SWING * 50.0)
-                .fixed_decimals(0)
-                .suffix(" %");
-            let slider = ui
-                .add_enabled(pattern.swings(), slider)
-                .on_hover_text("Retarde un pas sur deux : 50 % droit, 67 % ternaire");
-            if slider.changed() {
-                pattern.swing = (percent - 50.0) / 50.0;
-            }
+            let swings = pattern.swings();
+            swing_slider(ui, &mut pattern.swing, swings);
         });
         if pattern.has_chance()
             && ui
@@ -882,6 +871,23 @@ fn line_sound(ui: &mut Ui, line: &mut Line, kit: Option<&Kit>) {
             .response
             .on_hover_text("Son joué par la ligne choisie");
     });
+}
+
+/// Swing d'un motif ou de la quantification, en pas de retard.
+pub fn swing_slider(ui: &mut Ui, swing: &mut f32, enabled: bool) {
+    ui.spacing_mut().slider_width = 80.0;
+    ui.label("Swing");
+    // Comme sur les machines : part du couple donnée au premier pas.
+    let mut percent = 50.0 + *swing * 50.0;
+    let slider = Slider::new(&mut percent, 50.0..=50.0 + MAX_SWING * 50.0)
+        .fixed_decimals(0)
+        .suffix(" %");
+    let slider = ui
+        .add_enabled(enabled, slider)
+        .on_hover_text("Retarde un pas sur deux : 50 % droit, 67 % ternaire");
+    if slider.changed() {
+        *swing = (percent - 50.0) / 50.0;
+    }
 }
 
 #[cfg(test)]

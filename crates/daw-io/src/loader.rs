@@ -107,28 +107,50 @@ pub fn load_shaped(
     {
         return scan(wav, observe);
     }
-    let mut converter = Converter {
-        target_rate,
-        resampler: None,
-        shaper: Shaper {
-            shape,
-            sample_rate: target_rate,
-            tools: None,
-            ready: Vec::new(),
-            received: 0,
-            sink: Sink {
-                limit,
-                memory: Vec::new(),
-                disk: None,
-                frames: 0,
-                observe,
-            },
-        },
-    };
+    let mut converter = Converter::new(target_rate, shape, limit, observe);
     decode(path, |channels, sample_rate| {
         converter.push(channels, sample_rate)
     })?;
     converter.finish()
+}
+
+/// Début d'un fichier, gardé en mémoire.
+pub struct Excerpt {
+    pub clip: AudioClip,
+    /// Le fichier tient tout entier dans l'extrait.
+    pub whole: bool,
+}
+
+/// Prépare au plus les `seconds` premières secondes de `path`, à la durée et à la
+/// hauteur demandées.
+pub fn load_excerpt(
+    path: &Path,
+    target_rate: u32,
+    shape: Shape,
+    seconds: f64,
+    observe: Observer,
+) -> Result<Excerpt, LoadError> {
+    let mut converter = Converter::new(target_rate, shape, usize::MAX, observe);
+    let (mut received, mut whole) = (0, true);
+    let decoded = decode(path, |channels, sample_rate| {
+        let left = (seconds * f64::from(sample_rate)) as usize - received;
+        let count = channels.first().map_or(0, |channel| channel.len());
+        whole = count <= left;
+        received += count.min(left);
+        let kept: Vec<_> = channels.iter().map(|c| &c[..count.min(left)]).collect();
+        converter.push(&kept, sample_rate)?;
+        // Arrête le décodage : la suite ne sert pas.
+        if whole {
+            Ok(())
+        } else {
+            Err(LoadError::Cancelled)
+        }
+    });
+    if whole {
+        decoded?;
+    }
+    let clip = converter.finish()?;
+    Ok(Excerpt { clip, whole })
 }
 
 /// Parcourt une fois un WAV qui restera à sa place.
@@ -286,7 +308,29 @@ struct Converter<'a> {
     shaper: Shaper<'a>,
 }
 
-impl Converter<'_> {
+impl<'a> Converter<'a> {
+    /// Au-delà de `limit` échantillons, le résultat va sur le disque.
+    fn new(target_rate: u32, shape: Shape, limit: usize, observe: Observer<'a>) -> Self {
+        Self {
+            target_rate,
+            resampler: None,
+            shaper: Shaper {
+                shape,
+                sample_rate: target_rate,
+                tools: None,
+                ready: Vec::new(),
+                received: 0,
+                sink: Sink {
+                    limit,
+                    memory: Vec::new(),
+                    disk: None,
+                    frames: 0,
+                    observe,
+                },
+            },
+        }
+    }
+
     fn push(&mut self, channels: &[&[f32]], sample_rate: u32) -> Result<(), LoadError> {
         if sample_rate == self.target_rate {
             return self.shaper.push(channels);

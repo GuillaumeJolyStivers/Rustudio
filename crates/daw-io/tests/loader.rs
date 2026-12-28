@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use daw_core::AudioClip;
-use daw_io::LoadError;
+use daw_io::{LoadError, Shape, load_excerpt};
 
 /// Charge, et vérifie que l'observateur a vu exactement tout l'audio.
 fn load_clip(path: &Path, rate: u32) -> Result<AudioClip, LoadError> {
@@ -202,4 +202,32 @@ fn a_file_is_loaded_longer_and_higher() {
         let apart = left.iter().zip(right).map(|(a, b)| (a + b).abs());
         assert!(apart.fold(0.0, f32::max) < 1.0e-3);
     }
+}
+
+#[test]
+fn an_excerpt_stops_early_and_stays_in_memory() {
+    let samples: Vec<i16> = (0..48_000).map(|i| (i / 2) as i16).collect();
+    let file = TempFile::new("extrait.wav", &wav(48_000, 1, &samples));
+    let load = |shape, seconds| {
+        load_excerpt(&file.0, 48_000, shape, seconds, &mut |_, _| {
+            ControlFlow::Continue(())
+        })
+    };
+    let start = load(Shape::default(), 0.25).unwrap();
+    assert!(!start.whole);
+    let (left, _) = start.clip.samples().unwrap();
+    assert_eq!(left.len(), 12_000);
+    assert!((left[11_999] - f32::from(samples[11_999]) / 32_768.0).abs() < 1.0e-4);
+
+    // Exactement la durée du fichier : rien ne manque.
+    let all = load(Shape::default(), 1.0).unwrap();
+    assert!(all.whole && all.clip.frames() == 48_000);
+    let slow = load(Shape::new(1.5, 0.0), 60.0).unwrap();
+    assert!(slow.whole && slow.clip.frames() == 72_000);
+    assert!(
+        load_excerpt(&file.0, 48_000, Shape::default(), 1.0, &mut |_, _| {
+            ControlFlow::Break(())
+        })
+        .is_err()
+    );
 }

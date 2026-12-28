@@ -29,6 +29,9 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Projet** : projets récents ; « Rassembler les fichiers » copie à côté du projet tous les
   sons qu'il utilise, puis l'enregistre : son dossier peut alors changer d'ordinateur.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
+- **Volet de fichiers** : F montre vos dossiers de sons favoris. Un clic fait entendre un
+  fichier, à l'arrêt ou pendant la lecture ; une boucle joue alors en mesure, au tempo du
+  projet. Glissez-la sur une piste, dans un kit, ou dessous pour en faire une piste.
 - **Enregistrement** : micro, avec mesure et compensation de la latence, écoute à travers
   la dernière piste armée, et décompte d'une mesure. Plusieurs pistes à la fois : clic droit
   sur R pour choisir l'entrée de chacune.
@@ -39,7 +42,7 @@ mixage, effets, plugins CLAP et enregistrement.
   redémarrer.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
   clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
-  enregistrés, puis dessinés sous les notes. Quantification.
+  enregistrés, puis dessinés sous les notes. Quantification, avec swing.
 - **Écriture** : gammes, accords, transposition, renversements et humanisation dans l'éditeur
   de notes, avec les autres clips en transparence. « Pas à pas » entre les notes une à une,
   au clavier MIDI ou avec les lettres du clavier.
@@ -49,7 +52,7 @@ mixage, effets, plugins CLAP et enregistrement.
   pendant la lecture ; allonger le clip les répète. « En boîte à rythme », dans l'éditeur de
   notes, fait un motif d'un clip existant.
 - **Tempo** : toutes les mesures, changements de tempo et de mesure en cours de route, avec
-  un clic droit sur la règle.
+  un clic droit sur la règle. « Battre », ou la touche T, règle le tempo à la main.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
   intégrée.
 - **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Porte de
@@ -125,6 +128,8 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | L / Ctrl+L | Activer la boucle / boucler sur la sélection |
 | P | N'enregistrer que dans la région de la boucle |
 | M | Métronome |
+| T | Battre le tempo, un coup par temps |
+| F | Volet de fichiers |
 | Maj+M | Poser un repère à la tête de lecture |
 | Ctrl+← / Ctrl+→ | Repère précédent / suivant |
 | Q | Quantifier les notes sur la grille |

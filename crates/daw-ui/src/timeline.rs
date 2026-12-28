@@ -299,6 +299,14 @@ struct Landing {
     mark: (f32, f32),
 }
 
+/// Endroit de la timeline où déposer un son.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    pub start: f64,
+    /// Piste visée ; `None` : une nouvelle.
+    pub track: Option<usize>,
+}
+
 /// Zoom, défilement et geste en cours.
 pub struct Timeline {
     /// Pixels par seconde.
@@ -356,6 +364,8 @@ pub struct Timeline {
     bars: usize,
     /// Fondre les clips choisis avec leurs voisins.
     pub crossfade: bool,
+    /// Couloirs sous la règle, à l'image précédente.
+    lanes: Rect,
 }
 
 impl Timeline {
@@ -393,6 +403,7 @@ impl Timeline {
             arrange: None,
             bars: 1,
             crossfade: false,
+            lanes: Rect::NOTHING,
         }
     }
 
@@ -497,6 +508,50 @@ impl Timeline {
         let (above, below) = rows.split_at(place.min(rows.len()));
         let above = above.iter().rev().find_map(track);
         above.or_else(|| below.iter().find_map(track))
+    }
+
+    /// Où tomberait un son lâché en `at`, au temps le plus proche sauf si `free`. `None` :
+    /// hors de la timeline.
+    pub fn place_at(&self, project: &Project, at: Pos2, free: bool) -> Option<Place> {
+        // Le nom des pistes compte aussi : le son tombe alors au bord gauche.
+        let area = self.lanes.with_min_x(self.lanes.left() - STRIP_WIDTH);
+        if !area.contains(at) {
+            return None;
+        }
+        let time = self.time(self.lanes, at.x.max(self.lanes.left()));
+        let start = if free {
+            time
+        } else {
+            project.tempo_map().snap(time, None)
+        };
+        let y = at.y - self.rows_top;
+        let mut rows = self.rows.iter();
+        let row = rows.find(|row| (row.top..row.bottom()).contains(&y));
+        let track = match row.map(|row| row.kind) {
+            Some(RowKind::Track(index)) => Some(index),
+            _ => None,
+        };
+        let track = track.filter(|index| {
+            let track = project.tracks.get(*index);
+            track.is_some_and(|track| !track.is_midi())
+        });
+        Some(Place { start, track })
+    }
+
+    /// Montre où tomberait un son de `seconds`.
+    pub fn paint_place(&self, ui: &Ui, place: Place, seconds: Option<f64>) {
+        let painter = ui.painter_at(self.lanes);
+        let row = place.track.and_then(|index| self.track_top(index));
+        let end = self.rows.last().map_or(0.0, Row::bottom);
+        let top = self.rows_top + row.unwrap_or(end);
+        let left = self.x(self.lanes, place.start);
+        let width = (seconds.unwrap_or(0.0) * self.scale) as f32;
+        let size = vec2(width, LANE_HEIGHT);
+        let rect = Rect::from_min_size(pos2(left, top), size).shrink2(vec2(0.0, 4.0));
+        let color = ui.visuals().selection.bg_fill;
+        painter.rect_filled(rect, 4, color.gamma_multiply(0.4));
+        painter.vline(left, self.lanes.y_range(), Stroke::new(1.0, color));
+        painter.vline(left, rect.y_range(), Stroke::new(3.0, color));
     }
 
     /// Arme ou désarme une piste.
@@ -670,6 +725,7 @@ impl Timeline {
                 }
             });
         let rows = lanes.with_min_y(ruler.bottom());
+        self.lanes = rows;
         self.apply_marquee(ui, rows, project);
         self.apply_swipe(ui, rows, &map);
         if let Some((track, place, take)) = self.picked.take() {
@@ -2736,6 +2792,37 @@ mod tests {
         close(harness.clip(2).1.start, 1.73);
         harness.gesture((2.0, y), (0.0, y), Modifiers::NONE);
         assert_eq!(harness.clip(2).1.start, 0.0);
+    }
+
+    #[test]
+    fn a_dragged_sound_finds_its_place() {
+        let mut harness = Harness::new();
+        harness.project.add_midi_track();
+        harness.meters.push(PeakMeter::new(Instant::now()));
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let place = |seconds: f32, y: f32, free| {
+            let at = harness.lanes.min + vec2(seconds * 100.0, y);
+            harness.timeline.place_at(&harness.project, at, free)
+        };
+        let found = place(1.1, LANE_HEIGHT * 1.5, false).unwrap();
+        close(found.start, 1.0);
+        assert_eq!(found.track, Some(1));
+        close(place(1.1, 5.0, true).unwrap().start, 1.1);
+        // Une piste MIDI, ou le vide : une nouvelle piste.
+        assert_eq!(place(1.0, LANE_HEIGHT * 2.5, false).unwrap().track, None);
+        assert_eq!(
+            place(1.0, LANE_HEIGHT * 3.0 + 9.0, false).unwrap().track,
+            None
+        );
+        // Sur le nom d'une piste : à gauche. Au-dessus de la règle : nulle part.
+        assert_eq!(
+            place(-0.3, 5.0, false).unwrap(),
+            Place {
+                start: 0.0,
+                track: Some(0)
+            }
+        );
+        assert_eq!(place(1.0, -30.0, false), None);
     }
 
     #[test]

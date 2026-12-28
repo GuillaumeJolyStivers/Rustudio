@@ -19,6 +19,7 @@ use crate::metronome::Metronome;
 use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
 use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin, is_audible};
+use crate::preview::{Beat, Preview, PreviewVoice};
 use crate::sampler::Bank;
 use crate::side::SideOutputs;
 use crate::sidechain::{MASTER, Sidechains};
@@ -181,6 +182,8 @@ pub enum Command {
         space: Option<Box<Space>>,
     },
     SetLimiter(LimiterSettings),
+    /// Fait entendre un son hors du projet, à la place du précédent. `None` : silence.
+    SetPreview(Option<Preview>),
 }
 
 impl Command {
@@ -215,6 +218,7 @@ enum Retired {
     Automation(Box<Automation>),
     Space(Box<Space>),
     Side(Box<SideOutputs>),
+    Preview(Preview),
 }
 
 /// Valeurs « dernier écrit gagne », où l'historique n'a pas d'intérêt.
@@ -329,6 +333,7 @@ pub(crate) fn build(
         limiter: Limiter::new(rate),
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
+        preview: PreviewVoice::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
         weighting: Weighting::new(sample_rate),
         loudness: loudness_tx,
@@ -429,6 +434,7 @@ impl EngineHandle {
                 Retired::Automation(automation) => drop(automation),
                 Retired::Space(space) => drop(space),
                 Retired::Side(side) => drop(side),
+                Retired::Preview(preview) => drop(preview),
             }
         }
     }
@@ -491,6 +497,7 @@ pub struct AudioProcessor {
     limiter: Limiter,
     master_gain: Smoother,
     metronome: Metronome,
+    preview: PreviewVoice,
     meter: MeterTap,
     weighting: Weighting,
     loudness: Producer<f64>,
@@ -615,7 +622,7 @@ impl AudioProcessor {
             self.tracks.iter_mut().for_each(Track::settle);
             self.buses.iter_mut().for_each(Channel::settle);
             self.master.settle();
-            if !self.is_ringing() {
+            if !self.is_ringing() && !self.preview.is_running() {
                 self.master_gain.snap();
             }
         }
@@ -745,7 +752,7 @@ impl AudioProcessor {
     ) {
         let frames = left.len();
         let silent = source.is_none() && count_in.is_none() && input.is_none();
-        if silent && !self.is_ringing() {
+        if silent && !self.is_ringing() && !self.preview.is_running() {
             self.limiter.reset();
             left.fill(0.0);
             right.fill(0.0);
@@ -824,15 +831,29 @@ impl AudioProcessor {
             }
         }
         self.click_delay.process(click_left, click_right);
+        let (mut heard_left, mut heard_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
+        let (heard_left, heard_right) = (&mut heard_left[..frames], &mut heard_right[..frames]);
+        let beat = source.map(|_| {
+            let length = 60.0 / f64::from(section.tempo) * f64::from(self.sample_rate);
+            // Le mixage sort en retard d'autant.
+            let late = self.click_delay.length() as f64 / length;
+            let (origin, _) = section.bar_at(section.start);
+            Beat {
+                quarters: quarters - origin - late,
+                length,
+            }
+        });
+        self.preview.render(beat, heard_left, heard_right);
 
         let output = left.iter_mut().zip(right.iter_mut());
         let mixed = mix_left.iter().zip(mix_right.iter());
-        for (((left, right), (mix_left, mix_right)), click) in
-            output.zip(mixed).zip(click_left.iter())
+        let heard = heard_left.iter().zip(heard_right.iter());
+        for ((((left, right), (mix_left, mix_right)), click), (heard_left, heard_right)) in
+            output.zip(mixed).zip(click_left.iter()).zip(heard)
         {
             let gain = self.master_gain.next_value();
-            *left = sanitize(mix_left * gain) + click;
-            *right = sanitize(mix_right * gain) + click;
+            *left = sanitize((mix_left + heard_left) * gain) + click;
+            *right = sanitize((mix_right + heard_right) * gain) + click;
         }
         // Le métronome y passe aussi : rien ne dépasse le plafond.
         let reduction = self.limiter.process(left, right);
@@ -913,6 +934,11 @@ impl AudioProcessor {
                 self.monitor_leaving = true;
                 return;
             }
+            if matches!(next, Command::SetPreview(_)) && self.preview.is_running() {
+                // Le temps d'un fondu.
+                self.preview.leave();
+                return;
+            }
             if let Command::SetBank { track, .. } = next {
                 let track = self.tracks.get_mut(*track);
                 if track.is_some_and(|track| !track.sampler.make_room()) {
@@ -928,6 +954,7 @@ impl AudioProcessor {
                     | Command::SetMonitor(_)
                     | Command::SetAutomation { .. }
                     | Command::SetSpace { .. }
+                    | Command::SetPreview(_)
             );
             if (next.moves_plugin() || replaces) && self.garbage.is_full() {
                 // Pas de place pour rendre l'ancien contenu : on attend que l'UI vide.
@@ -1146,6 +1173,10 @@ impl AudioProcessor {
             }
             Command::SetEffects { strip, effects } => self.set_effects(strip, effects),
             Command::SetLimiter(settings) => self.limiter.configure(settings),
+            Command::SetPreview(preview) => {
+                let old = self.preview.replace(preview);
+                self.retire(old.map(Retired::Preview));
+            }
             Command::SetSpace { strip, space } => {
                 let old = match self.channel_mut(strip) {
                     Some(channel) => channel.replace_space(space),

@@ -38,6 +38,7 @@
 | 32. Pistes organisées | Douze couleurs, reprises par les clips ; piste dupliquée avec ses clips, ses effets, ses plugins et leurs réglages ; dossiers à replier, à déplacer en bloc, à rendre muets ou solo d'un clic, dont les clips restent visibles en réduction ; modèles de piste, avec leurs bus, et de projet, dont deux fournis. Un projet de 40 pistes repliées tient dans la fenêtre d'origine, et un morceau part d'un modèle en deux clics |
 | 33. Boîte à rythme | Un même motif en grille ou en cercle : une ligne ou un anneau par son, chacun avec son nombre de pas ; frappes posées d'un clic ou en glissant, réparties régulièrement, décalées en tournant. Force, chance et roulement par frappe, swing, plusieurs motifs par piste et leurs variantes, retouche pendant la lecture. Le clip se cale sur le cycle complet, se répète en s'allongeant et peut redevenir un clip de notes. Faite avant l'étape 32 |
 | 34. Arrangement | Mesures insérées ou retirées depuis la règle ; partie entre deux repères, ou région tracée, à répéter, copier, déplacer ou retirer d'un clic droit ; clip répété en tirant son coin ; fondu enchaîné entre deux clips audio voisins, réglable en tirant. Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
+| 35. Sons et rythme | Volet de fichiers avec dossiers favoris et recherche dans les sous-dossiers ; un clic fait entendre un fichier, en mesure et au tempo du projet si c'est une boucle, et le glisser le dépose sur une piste, dans un kit ou sur une nouvelle piste. Tempo d'une boucle lu dans son nom ou déduit de sa durée, à corriger au besoin. Swing dans la quantification, avec la même échelle que la boîte à rythme ; tempo battu au clavier ou à la souris |
 
 ## À valider avec du vrai matériel
 
@@ -60,13 +61,12 @@ Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sor
 
 Les étapes 24 à 26 ont donné la version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30
 et 31 la version 0.4. La suite va de l'écriture d'un morceau à sa finition : composer, puis
-sculpter le son, puis retoucher et mixer, enfin le matériel et la solidité. Chaque
-groupe donne une version publiée.
+sculpter le son, puis retoucher et mixer, puis le matériel et la solidité, enfin
+l'intelligence artificielle. Chaque groupe donne une version publiée.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.5 : composer plus vite** | | |
-| 35. Sons et rythme | Volet de fichiers avec dossiers favoris et écoute avant dépôt, calée sur le tempo ; swing repris par la quantification des notes ; tempo battu à la main | Une boucle s'écoute dans le tempo du projet en lecture, puis se dépose sans ouvrir l'explorateur |
+| **Version 0.5 : composer plus vite** | Étapes 32 à 35 faites | Publiée après les tests sur macOS |
 | **Version 0.6 : sculpter le son** | | |
 | 36. Effets à la carte | Ordre des effets au choix, plugins compris ; égaliseur à huit bandes dessiné sur le spectre ; chorus, phaser et trémolo ; préréglages pour les effets intégrés | Les projets d'avant sonnent à l'identique, et déplacer un effet pendant la lecture ne claque pas |
 | 37. Moteur de sons | Trois sources mélangées au choix : table d'ondes avec position et déformations, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, son enregistré joué normalement ou en grains, bruit. Deux filtres en série ou en parallèle. Quatre enveloppes, quatre LFO calés sur le tempo, et une grille qui relie toute source de mouvement à tout réglage, molettes, vélocité et toucher compris. Jeu à une voix avec glissé | Tous les sons de la banque de Piano Rythme s'y refont, et 16 notes d'un son chargé jouent sans coupure à côté d'un projet de 40 pistes |
@@ -81,6 +81,9 @@ groupe donne une version publiée.
 | 44. Contrôleurs et synchronisation | Bouton d'un contrôleur lié à un réglage en le tournant ; automation enregistrée pendant la lecture ; pistes MIDI vers un synthétiseur extérieur ; horloge MIDI envoyée | Une prise de volume faite au contrôleur se relit à l'identique, et un appareil extérieur reste calé dix minutes |
 | 45. Interface pour tous | Anglais en plus du français ; thème et taille de l'interface au choix ; raccourcis modifiables ; aide intégrée ; parcours complet au clavier et au lecteur d'écran | Une personne qui ne parle pas français enregistre et exporte un morceau sans aide |
 | 46. Solidité | Projet rouvert sans le plugin qui l'a fait planter ; versions précédentes du projet gardées et comparables ; fichiers manquants à retrouver ; essai continu de plusieurs heures ; format du projet figé pour la version 1.0 | Aucun plantage de plugin ne fait perdre plus de quelques secondes, et tous les projets depuis la 0.1 s'ouvrent |
+| **Version 0.9 : intelligence artificielle** | | |
+| 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
+| 48. Génération d'audio par IA | Catalogue de modèles à télécharger depuis le logiciel, avec taille, licence et matériel conseillé, reprise du téléchargement et vérification du fichier ; calcul sur cet ordinateur, processeur ou carte graphique. Boucle, bruitage ou accompagnement tiré d'un texte, au tempo et dans la gamme du projet ; variante ou suite d'un clip choisi. Plusieurs propositions à écouter dans le volet de fichiers avant dépôt. Un agent peut aussi s'en servir | Sans connexion une fois le modèle installé, une boucle demandée par écrit se dépose calée sur le projet, sans coupure de la lecture pendant le calcul |
 
 ### Points délicats
 
@@ -101,12 +104,23 @@ groupe donne une version publiée.
 - **Étape 43** : la plus risquée. Elle commence par une mesure : si les grands projets tiennent
   déjà sur un cœur, elle passe après la version 0.8.
 - **Étape 44** : une bonne part ne se valide qu'avec un vrai contrôleur et un vrai synthétiseur.
+- **Étape 47** : l'agent passe par `Project`, comme l'interface, jamais par le moteur : l'annulation
+  et la copie de secours suivent seules. Écraser un fichier, enregistrer du son ou sortir du
+  dossier du projet demande toujours l'accord de la personne. Un texte lu dans un projet ou un nom
+  de fichier reste une donnée : il ne donne aucun droit à l'agent. Elle passe avant l'étape 48, qui
+  s'ajoute à ses commandes.
+- **Étape 48** : elle commence par un choix de modèles, sur la qualité, la taille et la licence : la
+  licence d'un modèle peut interdire un usage commercial, et s'affiche avant le téléchargement. Rien ne se
+  télécharge sans un clic. Le calcul tourne dans un processus à part, comme l'examen des plugins : il peut
+  manquer de mémoire sans emporter le projet. Un modèle n'est accepté que dans un format sans code
+  exécutable. Le résultat est un fichier audio ordinaire du projet, avec sa demande et son modèle
+  en mémoire pour le refaire.
 
 ### Hors étapes
 
 - Paquets signés : dès que des certificats Windows et Apple sont achetés. Terminé quand
   Windows et macOS ouvrent Rustudio sans avertissement.
-- Écartés jusqu'à la version 0.8 : le format VST3, dont l'hôte demande beaucoup de travail ; la
+- Écartés jusqu'à la version 0.9 : le format VST3, dont l'hôte demande beaucoup de travail ; la
   vidéo ; le travail à plusieurs en ligne.
 
 ## Règles à conserver
@@ -260,6 +274,16 @@ groupe donne une version publiée.
 - Un fondu enchaîné n'est pas enregistré à part : deux clips se chevauchent, et leurs fondus
   durent autant (`joints.rs`). Il prend le son au-delà de la jonction, d'un seul côté s'il
   le faut. Deux moitiés d'un clip coupé n'en reçoivent pas : le niveau y ferait une bosse.
+- L'écoute du volet de fichiers est une voix du moteur hors du projet (`daw-core/preview.rs`) :
+  toujours en mémoire, après les effets du mixage général, avant son volume et le limiteur.
+  L'export ne la connaît pas. Une boucle déduit sa place de l'instant du projet, à chaque bloc : elle
+  reste en mesure quand la lecture saute. À l'arrêt, elle tourne seule.
+- `audition.rs` prépare ce son à part de `Media`, avec le même étirement que le clip une fois
+  déposé. Il devine les boucles : un nom ou une durée ne suffit que si le son compte un nombre
+  entier de temps. Le choix fait à la main l'emporte, et vaut jusqu'à la fermeture.
+- Une boucle déposée suit le tempo et dure un nombre entier de temps ; un fichier ajouté par
+  « Importer » ou depuis l'explorateur reste tel quel.
+- Une série de coups pour battre le tempo ne fait qu'une étape d'annulation (`Taps::is_running`).
 - La gamme est enregistrée avec le projet, mais ne change rien au son : seul l'éditeur la lit.
 - Le pas à pas (`steps.rs`) a son propre curseur : la tête de lecture ne dépasse pas la fin du
   projet. Un accord se pose au relâchement de sa dernière touche : une seule annulation, et

@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use daw_core::effects::Reduction;
-use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
+use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Strip};
 use daw_io::{
     AudioChoice, AudioInput, AudioOutput, DeviceRef, InputChannels, MidiInputs, NoteTake,
     Performance, RecordedTake, StreamError, Take, bounce_wav, load_midi, measure_latency,
@@ -12,11 +12,14 @@ use daw_io::{
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    self, Button, CentralPanel, Color32, Context, Event, Id, Key, Modal, Modifiers, Panel,
-    PopupCloseBehavior, Ui, ViewportCommand, Window, vec2,
+    self, Button, CentralPanel, Color32, Context, DragAndDrop, Event, Id, Key, LayerId, Modal,
+    Modifiers, Order, Panel, PopupCloseBehavior, Pos2, Rect, Sense, TextStyle, Ui, ViewportCommand,
+    Window, vec2,
 };
 
 use crate::audio_panel::AudioPanel;
+use crate::audition;
+use crate::browser::{self, Browser, Dragged};
 use crate::collect;
 use crate::cursor;
 use crate::document::Document;
@@ -33,9 +36,10 @@ use crate::settings::{Settings, recovery_folder, template_folder};
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup};
 use crate::takes::{Looped, passes};
+use crate::taps::Taps;
 use crate::templates::{Kind, Templates};
 use crate::tempo;
-use crate::timeline::{self, Playback, Timeline};
+use crate::timeline::{self, Place, Playback, Timeline};
 use crate::updates::Updates;
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
@@ -50,7 +54,7 @@ const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 const TAKES_FOLDER: &str = "Enregistrements";
 const FROZEN_FOLDER: &str = "Pistes gelées";
 pub const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
-const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
+pub const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
 /// Flux audio ouvert et accès à son moteur.
 struct Session {
@@ -64,6 +68,13 @@ struct Session {
     monitored: Option<usize>,
     /// Sortie ouverte ; `None` : celle du système.
     device: Option<DeviceRef>,
+}
+
+/// Fichier ajouté, en attente de décodage pour connaître sa durée.
+struct Import {
+    path: PathBuf,
+    /// `None` : au début d'une nouvelle piste, tel quel.
+    place: Option<Place>,
 }
 
 /// Piste en train d'être rendue pour être gelée.
@@ -151,6 +162,7 @@ enum Action {
     TogglePunch,
     LoopSelection,
     ToggleMetronome,
+    ToggleBrowser,
     Quantize,
     Record,
     Duplicate,
@@ -176,7 +188,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 22] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 23] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -200,6 +212,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 22] = [
     (Modifiers::NONE, Key::L, Action::ToggleLoop),
     (Modifiers::NONE, Key::P, Action::TogglePunch),
     (Modifiers::NONE, Key::M, Action::ToggleMetronome),
+    (Modifiers::NONE, Key::F, Action::ToggleBrowser),
     (Modifiers::NONE, Key::Q, Action::Quantize),
     (Modifiers::NONE, Key::R, Action::Record),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
@@ -243,8 +256,8 @@ pub struct App {
     resume: Option<f64>,
     document: Document,
     media: Media,
-    /// Fichiers ajoutés, en attente de décodage pour connaître leur durée.
-    imports: Vec<PathBuf>,
+    imports: Vec<Import>,
+    browser: Browser,
     timeline: Timeline,
     piano: PianoRoll,
     clipboard: Clipboard,
@@ -262,6 +275,7 @@ pub struct App {
     limiter_reduction: f32,
     /// Changements de tempo et de mesure que la barre est en train de régler.
     tempo_held: Option<[f64; 2]>,
+    taps: Taps,
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
     master_meter: PeakMeter,
@@ -302,6 +316,7 @@ impl App {
             document: Document::default(),
             media: Media::default(),
             imports: Vec::new(),
+            browser: Browser::default(),
             timeline: Timeline::new(),
             piano: PianoRoll::new(),
             clipboard: Clipboard::default(),
@@ -315,6 +330,7 @@ impl App {
             master_reduction: Reduction::default(),
             limiter_reduction: 0.0,
             tempo_held: None,
+            taps: Taps::default(),
             editing: None,
             master_meter: PeakMeter::new(now),
             loudness: LoudnessMeter::default(),
@@ -463,6 +479,7 @@ impl App {
                 let keyboards = MidiInputs::new(live, move || ctx.request_repaint());
                 let sample_rate = engine.sample_rate();
                 self.media.set_sample_rate(sample_rate);
+                self.browser.audition.forget_engine();
                 self.session = Some(Session {
                     output,
                     engine,
@@ -502,11 +519,142 @@ impl App {
         if let Some(path) = projects.into_iter().next() {
             self.leave(ctx, Leave::Open(Some(path)));
         } else {
-            for path in &audio {
-                self.media.request(path);
+            for path in audio {
+                self.add_sound(path, None);
             }
-            self.imports.extend(audio);
-            self.import_midi(&midi);
+            self.import_midi(&midi, None);
+        }
+    }
+
+    /// Ajoute un fichier audio au projet, une fois décodé.
+    fn add_sound(&mut self, path: PathBuf, place: Option<Place>) {
+        self.media.request(&path);
+        self.imports.push(Import { path, place });
+    }
+
+    /// Dépose un fichier tiré du volet, ou montre où il tomberait.
+    fn drag_sound(&mut self, ui: &Ui, central: Rect) {
+        let ctx = ui.ctx().clone();
+        let Some(dragged) = DragAndDrop::payload::<Dragged>(&ctx) else {
+            return;
+        };
+        let path = &dragged.0;
+        let (at, free, released) = ctx.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.latest_pos(),
+                input.modifiers.alt,
+                pointer.any_released(),
+            )
+        });
+        let Some(at) = at.filter(|_| self.recording.is_none()) else {
+            return;
+        };
+        let project = &self.document.project;
+        let midi = has_extension(path, &MIDI_EXTENSIONS);
+        let in_kit = !midi && self.piano.drop_target(project, Some(at)).is_some();
+        let place = if project.tracks.is_empty() {
+            let start = Place {
+                start: 0.0,
+                track: None,
+            };
+            central.contains(at).then_some(start)
+        } else {
+            self.timeline.place_at(project, at, free)
+        };
+        // Les notes vont toujours sur de nouvelles pistes.
+        let place = place.map(|place| Place {
+            track: place.track.filter(|_| !midi),
+            ..place
+        });
+        if released {
+            DragAndDrop::clear_payload(&ctx);
+            if in_kit {
+                self.drop_on_kit(Some(at), vec![path.clone()]);
+            } else if let Some(place) = place {
+                self.drop_at(path.clone(), place);
+            }
+            return;
+        }
+        if let Some(place) = place.filter(|_| !in_kit && !project.tracks.is_empty()) {
+            let sound = self.browser.audition.sound.as_ref();
+            let sound = sound.filter(|sound| sound.path == *path && sound.whole);
+            let tempo = f64::from(project.tempo_map().at(place.start).tempo);
+            let seconds = sound.map(|sound| match sound.tempo {
+                Some(own) => audition::quarters(sound.seconds, own) * 60.0 / tempo,
+                None => sound.seconds,
+            });
+            self.timeline.paint_place(ui, place, seconds);
+        }
+        let layer = LayerId::new(Order::Tooltip, Id::unique("fichier tiré"));
+        let painter = ctx.layer_painter(layer);
+        let visuals = ui.visuals();
+        let text = painter.layout_no_wrap(
+            file_name(path),
+            TextStyle::Body.resolve(ui.style()),
+            visuals.strong_text_color(),
+        );
+        let corner = at + vec2(14.0, 10.0);
+        let back = Rect::from_min_size(corner, text.size()).expand2(vec2(6.0, 3.0));
+        painter.rect_filled(back, 4, visuals.window_fill);
+        painter.galley(corner, text, visuals.strong_text_color());
+    }
+
+    fn drop_at(&mut self, path: PathBuf, place: Place) {
+        if has_extension(&path, &MIDI_EXTENSIONS) {
+            self.import_midi(&[path], Some(place.start));
+        } else {
+            self.add_sound(path, Some(place));
+        }
+    }
+
+    /// Volet de fichiers, et ce qu'il fait entendre.
+    fn show_browser(&mut self, ui: &mut Ui, playhead: f64) {
+        let project = &self.document.project;
+        let tempo = f64::from(project.tempo_map().at(playhead).tempo);
+        let recording = self.recording.is_some();
+        let mut request = None;
+        if self.browser.open {
+            request = Panel::left("files")
+                .resizable(true)
+                .default_size(250.0)
+                .min_size(190.0)
+                .show(ui, |ui| {
+                    if recording {
+                        ui.disable();
+                    }
+                    let folders = &mut self.settings.sound_folders;
+                    self.browser.show(ui, folders, tempo)
+                })
+                .inner;
+        }
+        match request {
+            Some(browser::Request::Save) => {
+                if let Err(error) = self.settings.save() {
+                    self.fail(format!("Dossiers favoris non mémorisés : {error}."));
+                }
+            }
+            Some(browser::Request::Add(path)) => {
+                let place = Place {
+                    start: playhead,
+                    track: None,
+                };
+                self.drop_at(path, place);
+            }
+            None => {}
+        }
+        let audition = &mut self.browser.audition;
+        if recording || !self.browser.open {
+            // Le micro l'entendrait.
+            audition.stop();
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        let settled = !ui.input(|input| input.pointer.any_down());
+        match audition.update(ui.ctx(), session.engine.sample_rate(), tempo, settled) {
+            Ok(command) => self.send(command),
+            Err(error) => self.fail(error),
         }
     }
 
@@ -526,9 +674,9 @@ impl App {
     }
 
     /// Ajoute au kit ouvert les sons lâchés sur lui. Renvoie les autres fichiers.
-    fn drop_on_kit(&mut self, ctx: &Context, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    fn drop_on_kit(&mut self, at: Option<Pos2>, paths: Vec<PathBuf>) -> Vec<PathBuf> {
         let project = &mut self.document.project;
-        let target = self.piano.drop_target(project, cursor::position(ctx));
+        let target = self.piano.drop_target(project, at);
         let Some((track, key)) = target else {
             return paths;
         };
@@ -544,8 +692,8 @@ impl App {
         others
     }
 
-    /// Ajoute une piste par instrument de chaque fichier MIDI.
-    fn import_midi(&mut self, paths: &[PathBuf]) {
+    /// Ajoute une piste par instrument de chaque fichier MIDI, à partir de `start`.
+    fn import_midi(&mut self, paths: &[PathBuf], start: Option<f64>) {
         let mut problems = Vec::new();
         for path in paths {
             let name = file_name(path);
@@ -561,10 +709,19 @@ impl App {
             let alone = project.clips().next().is_none();
             self.fit_when_loaded |= alone;
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let first = project.tracks.len();
             if project.import_midi(&file, &stem) < file.tracks.len() {
                 problems.push(format!(
                     "{name} : pistes en trop, le projet est limité à {MAX_TRACKS}"
                 ));
+            }
+            if let Some(start) = start.filter(|start| *start > 0.0) {
+                let map = project.tempo_map();
+                let ahead = map.quarters(start);
+                let tracks = project.tracks.iter_mut().skip(first);
+                for clip in tracks.flat_map(|track| &mut track.clips) {
+                    clip.remap(|time| map.seconds(map.quarters(time) + ahead));
+                }
             }
             if !alone && !file.changes.is_empty() {
                 problems.push(format!(
@@ -580,27 +737,45 @@ impl App {
     /// Crée les pistes quand tous les fichiers ajoutés sont décodés : une seule
     /// étape d'annulation, dans l'ordre choisi.
     fn finish_imports(&mut self) {
-        let waiting =
-            |path: &PathBuf| self.media.get(path).is_none() && !self.media.has_failed(path);
+        let waiting = |import: &Import| {
+            self.media.get(&import.path).is_none() && !self.media.has_failed(&import.path)
+        };
         if self.imports.is_empty() || self.imports.iter().any(waiting) {
             return;
         }
         let project = &mut self.document.project;
         self.fit_when_loaded |= project.clips().next().is_none();
         let mut full = false;
-        for path in std::mem::take(&mut self.imports) {
+        for Import { path, place } in std::mem::take(&mut self.imports) {
             // Les échecs ont déjà été signalés.
             let Some(audio) = self.media.get(&path) else {
                 continue;
             };
+            let mut clip = Clip {
+                length: audio.duration(),
+                ..Clip::audio(project.next_id(), path.clone(), 0.0)
+            };
+            if let Some(place) = place {
+                let tempo = self.browser.audition.tempo_of(&path, clip.length);
+                if let Some(tempo) = tempo {
+                    // Une boucle compte un nombre entier de temps, pour se répéter juste.
+                    let whole = audition::quarters(clip.length, tempo) * 60.0 / tempo;
+                    clip.length = clip.length.min(whole);
+                    clip.stretch.tempo = Some(tempo);
+                }
+                clip.follow(place.start, &project.tempo_map());
+                self.timeline.selected = [clip.id].into();
+                // La piste a pu disparaître pendant le décodage.
+                let track = place.track.and_then(|index| project.tracks.get_mut(index));
+                if let Some(track) = track.filter(|track| track.accepts(&clip)) {
+                    track.clips.push(clip);
+                    continue;
+                }
+            }
             if project.tracks.len() >= MAX_TRACKS {
                 full = true;
                 break;
             }
-            let clip = Clip {
-                length: audio.duration(),
-                ..Clip::audio(project.next_id(), path.clone(), 0.0)
-            };
             project.tracks.push(Track {
                 name: file_name(&path),
                 clips: vec![clip],
@@ -1741,11 +1916,13 @@ impl App {
             Action::TogglePunch => project.toggle_punch(selected),
             Action::LoopSelection => project.loop_selection(selected),
             Action::ToggleMetronome => self.metronome = !self.metronome,
+            Action::ToggleBrowser => self.browser.open = !self.browser.open,
             Action::Quantize => {
                 let (map, step) = (project.tempo_map(), self.piano.step());
+                let swing = self.piano.swing();
                 for id in selected.iter() {
                     if let Some(clip) = project.clip_mut(*id) {
-                        clip.quantize(&map, step, |_| true);
+                        clip.quantize(&map, step, swing, |_| true);
                     }
                 }
             }
@@ -1807,6 +1984,21 @@ impl App {
         if let Some(session) = &self.session {
             let frame = time * f64::from(session.engine.sample_rate());
             self.send([Command::Seek(frame.round() as u64)]);
+        }
+    }
+
+    /// Un temps battu à la main, au clavier ou à la souris.
+    fn tap_tempo(&mut self, ctx: &Context, playhead: f64) {
+        let project = &mut self.document.project;
+        let map = project.tempo_map();
+        let quarters = map.quarters(playhead);
+        let [here, _] = project.mark_starts(quarters);
+        let now = ctx.input(|input| input.time);
+        if let Some((beats, place)) = self.taps.tap(now, here) {
+            // Le projet compte en noires ; on bat les temps de la mesure.
+            let tempo = beats * map.section(quarters).signature.beat();
+            let tempo = (tempo * 10.0).round() / 10.0;
+            project.set_tempo_at(place, (tempo as f32).clamp(MIN_TEMPO, MAX_TEMPO));
         }
     }
 
@@ -2058,6 +2250,16 @@ impl App {
             if control.changed() {
                 project.set_tempo_at(tempo_at, tempo);
             }
+            // Au moment de l'appui : relâcher ne bat rien.
+            let tap = ui
+                .add_enabled(!recording, Button::new("Battre").sense(Sense::click()))
+                .on_hover_text("T - battez la mesure, sur chaque temps : le tempo suit la moyenne des derniers coups");
+            if tap.is_pointer_button_down_on()
+                && ui.input(|input| input.pointer.primary_pressed())
+            {
+                self.tap_tempo(ui.ctx(), status.playhead);
+            }
+            let project = &mut self.document.project;
             let mut signature = map.section(signature_at).signature;
             let button = Button::new(tempo::signature_name(signature));
             let keep_open =
@@ -2106,6 +2308,13 @@ impl App {
             }
 
             ui.separator();
+            if ui
+                .add(Button::selectable(self.browser.open, "Fichiers"))
+                .on_hover_text("F - volet de fichiers : écouter des sons avant de les déposer")
+                .clicked()
+            {
+                action = Some(Action::ToggleBrowser);
+            }
             if ui
                 .add_enabled(
                     self.session.is_some() && !recording,
@@ -2417,6 +2626,16 @@ impl App {
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
             self.toggle_playback(status.playing);
         }
+        // Une touche tenue se répète : seul l'appui compte.
+        let tapped = ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(event, Event::Key { key: Key::T, pressed: true, repeat: false, modifiers, .. }
+                    if modifiers.is_none())
+            })
+        });
+        if tapped && self.recording.is_none() {
+            self.tap_tempo(ctx, status.playhead);
+        }
         ctx.input_mut(|input| {
             let clipboard = input.events.iter().find_map(|event| match event {
                 Event::Copy => Some(Action::Copy),
@@ -2439,6 +2658,8 @@ impl App {
         self.document.follow_patterns();
         let busy = ctx.input(|input| input.pointer.any_down())
             || ctx.text_edit_focused()
+            // Une série de coups ne s'annule qu'en une fois.
+            || ctx.input(|input| self.taps.is_running(input.time))
             // Rien ne doit interrompre la lecture pendant une prise.
             || self.recording.is_some();
         if !busy {
@@ -2561,7 +2782,7 @@ impl eframe::App for App {
             if self.recording.is_some() {
                 self.fail("Arrêtez d'abord l'enregistrement.");
             } else {
-                let others = self.drop_on_kit(&ctx, dropped);
+                let others = self.drop_on_kit(cursor::position(&ctx), dropped);
                 self.receive_files(&ctx, others);
             }
         }
@@ -2610,7 +2831,9 @@ impl eframe::App for App {
                 })
                 .inner;
         }
+        self.show_browser(ui, status.playhead);
         let mut started = None;
+        let central = ui.available_rect_before_wrap();
         let seek = CentralPanel::default()
             .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
             .show(ui, |ui| {
@@ -2646,6 +2869,7 @@ impl eframe::App for App {
                 )
             })
             .inner;
+        self.drag_sound(ui, central);
         if let Some(clip) = self.timeline.opened.take() {
             self.piano.open(clip);
         }
@@ -2761,7 +2985,7 @@ fn channels_text(channels: std::ops::Range<usize>) -> String {
     }
 }
 
-fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+pub fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension().is_some_and(|found| {
         extensions
             .iter()

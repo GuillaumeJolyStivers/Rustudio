@@ -19,6 +19,43 @@ pub const MAX_PATTERNS: usize = 64;
 pub const MIN_STRENGTH: f32 = 0.05;
 /// Retard extrême d'un pas sur deux, en pas : le second devient un sixième du couple.
 pub const MAX_SWING: f32 = 0.5;
+
+/// Vrai si un pas de `step` noires va par deux : ni triolet, ni plus d'une mesure.
+pub fn can_swing(step: f64) -> bool {
+    step.log2().fract() == 0.0
+}
+
+/// Pas de grille les plus proches d'une position en noires, le meilleur d'abord. Dans
+/// chaque mesure, un pas sur deux est en retard de `swing` pas.
+pub fn swung_steps(map: &TempoMap, quarters: f64, step: f64, swing: f32) -> Vec<f64> {
+    let swing = if can_swing(step) {
+        f64::from(swing)
+    } else {
+        0.0
+    };
+    let (start, end) = map.bar(quarters);
+    let first = ((quarters - start) / step).floor().max(1.0) - 1.0;
+    let mut steps: Vec<f64> = (0..4)
+        .map(|rank| {
+            let rank = first + f64::from(rank);
+            let late = if rank % 2.0 == 1.0 { swing } else { 0.0 };
+            let place = start + (rank + late) * step;
+            // La mesure suivante repart sur un pas droit.
+            if end - (start + rank * step) < SAME {
+                end
+            } else {
+                place.min(end)
+            }
+        })
+        .collect();
+    // À égale distance, le plus tardif, comme sans swing.
+    steps.sort_by(|a, b| {
+        let gap = |place: &f64| (place - quarters).abs();
+        gap(a).total_cmp(&gap(b)).then(b.total_cmp(a))
+    });
+    steps.dedup();
+    steps
+}
 /// Pas par noire, et nom de la valeur d'un pas.
 pub const DIVISIONS: [(u8, &str); 5] = [
     (2, "1/8"),

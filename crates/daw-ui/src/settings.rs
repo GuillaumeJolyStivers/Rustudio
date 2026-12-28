@@ -23,6 +23,9 @@ pub struct Settings {
     /// Identifiants des plugins favoris.
     #[serde(default)]
     pub favorite_plugins: BTreeSet<String>,
+    /// Dossiers favoris du volet de fichiers.
+    #[serde(default)]
+    pub sound_folders: Vec<PathBuf>,
     #[serde(default)]
     pub audio: AudioChoice,
     #[serde(default)]

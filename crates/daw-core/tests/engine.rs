@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::{
-    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, Signature, TempoMap, TempoMark,
-    create_engine, render_offline,
+    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, Preview, Signature, TempoMap,
+    TempoMark, create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -589,4 +589,83 @@ fn recording_rolls_past_the_content_and_around_the_loop() {
 fn the_processor_stays_small_on_the_stack() {
     let size = size_of::<AudioProcessor>();
     assert!(size < 16_384, "{size} octets");
+}
+
+fn listen(handle: &mut EngineHandle, clip: &Arc<AudioClip>, quarters: Option<f64>) {
+    let clip = Arc::clone(clip);
+    let preview = Some(Preview { clip, quarters });
+    handle.send(Command::SetPreview(preview)).unwrap();
+}
+
+#[test]
+fn a_sound_is_heard_without_playing_or_moving_the_project() {
+    let (mut handle, mut processor) = engine();
+    let sound = constant(0.5, 20_000);
+    listen(&mut handle, &sound, None);
+    let (left, _) = render(&mut processor, 10_000);
+    assert!(left.iter().all(|sample| (sample - 0.5).abs() < 1.0e-6));
+    let transport = handle.transport();
+    assert_eq!((transport.playhead, transport.end), (0, 0));
+
+    // Le remplacer passe par un fondu, et rend l'ancien.
+    let next = constant(-0.5, 20_000);
+    listen(&mut handle, &next, None);
+    let (left, _) = render(&mut processor, 1_000);
+    assert!(
+        left[..240]
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() < 0.01)
+    );
+    assert_eq!(left[999], -0.5);
+    handle.collect_garbage();
+    assert_eq!(Arc::strong_count(&sound), 1);
+
+    handle.send(Command::SetPreview(None)).unwrap();
+    let (left, _) = render(&mut processor, 1_000);
+    assert!(largest_step(&left) < 0.01 && left[999] == 0.0);
+    handle.collect_garbage();
+    assert_eq!(Arc::strong_count(&next), 1);
+
+    // Fini de lui-même, il est rendu au suivant.
+    listen(&mut handle, &sound, None);
+    render(&mut processor, 30_000);
+    handle.send(Command::SetPreview(None)).unwrap();
+    render(&mut processor, 128);
+    handle.collect_garbage();
+    assert_eq!(Arc::strong_count(&sound), 1);
+}
+
+/// Choisie n'importe quand, une boucle tombe en mesure, y compris quand la région répétée
+/// du projet ramène la lecture en arrière.
+#[test]
+fn a_loop_is_heard_in_time_with_the_project() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.0, 1_000_000));
+    // À 120, une mesure dure 96 000 échantillons.
+    handle
+        .send(Command::SetLoop(Some(96_000..240_000)))
+        .unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 31_234);
+    let bar: Vec<f32> = (0..96_000).map(|frame| frame as f32 / 192_000.0).collect();
+    let bar = Arc::new(AudioClip::mono(bar));
+    listen(&mut handle, &bar, Some(4.0));
+    let mut position = 31_234_u64;
+    for _ in 0..500 {
+        let (left, _) = render(&mut processor, 1_000);
+        position += 1_000;
+        if position > 240_000 {
+            position -= 144_000;
+        }
+        let inside = (position - 1) % 96_000;
+        // Hors des raccords.
+        if inside > 500 && position > 33_000 {
+            let expected = inside as f32 / 192_000.0;
+            let heard = left[999];
+            assert!(
+                (heard - expected).abs() < 1.0e-4,
+                "{position} : {heard} {expected}"
+            );
+        }
+    }
 }

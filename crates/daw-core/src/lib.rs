@@ -27,6 +27,7 @@ mod monitor;
 mod offline;
 mod playlist;
 mod plugin;
+mod preview;
 mod sampler;
 mod saturation;
 mod side;
@@ -59,6 +60,7 @@ pub use playlist::{Playlist, Region, fade_curve};
 pub use plugin::{
     Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
 };
+pub use preview::Preview;
 pub use sampler::{Bank, Zone};
 pub use side::SideOutputs;
 pub use space::Space;
