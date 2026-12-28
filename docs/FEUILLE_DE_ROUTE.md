@@ -35,6 +35,7 @@
 | 29. Écriture MIDI | Les autres clips en transparence dans l'éditeur, et le clip suivant de la piste ouvert d'un clic ; gamme du projet, accords posés d'un geste, transposition par degré, demi-ton ou octave, renversements, humanisation ; saisie pas à pas depuis un clavier MIDI, l'écran ou les lettres. Un accompagnement s'écrit sans quitter l'éditeur |
 | 30. Plugins partout | Fenêtre du plugin sous Windows, Linux (X11 ou XWayland) et macOS ; préréglages annoncés par les plugins, cherchés dans un processus à part ; sorties d'un instrument envoyées chacune dans un bus, à l'heure avec la piste ; recherche par nom et favoris. Fenêtre macOS essayée avec le plugin de test |
 | 31. Distribution suivante | Double-clic sur un projet sous macOS, application fermée ou déjà ouverte ; avis de nouvelle version, une recherche par jour au plus, sans téléchargement ; mise à jour par-dessus l'ancienne version sans perte de réglage ; réglages lus champ par champ et écrits sans risque de coupure. Paquets toujours non signés, faute de certificats |
+| 33. Boîte à rythme | Un même motif en grille ou en cercle : une ligne ou un anneau par son, chacun avec son nombre de pas ; frappes posées d'un clic ou en glissant, réparties régulièrement, décalées en tournant. Force, chance et roulement par frappe, swing, plusieurs motifs par piste et leurs variantes, retouche pendant la lecture. Le clip se cale sur le cycle complet, se répète en s'allongeant et peut redevenir un clip de notes. Faite avant l'étape 32 |
 
 ## À valider avec du vrai matériel
 
@@ -64,7 +65,6 @@ groupe donne une version publiée.
 |---|---|---|
 | **Version 0.5 : composer plus vite** | | |
 | 32. Pistes organisées | Couleur par piste, reprise par ses clips ; piste dupliquée avec ses effets et ses plugins ; dossiers de pistes repliables, avec mute et solo communs ; modèles de piste et de projet | Un projet de 40 pistes tient à l'écran une fois ses dossiers repliés, et un nouveau morceau part d'un modèle en deux clics |
-| 33. Boîte à rythme | Un même motif dans deux vues. En grille : une ligne par son, 16 pas ou plus, allumés d'un clic ou en glissant. En cercle : un anneau par son autour d'une aiguille qui tourne, chacun avec son nombre de pas, ses coups répartis régulièrement ou décalés en tournant l'anneau. Force, probabilité et roulement par pas, swing, plusieurs motifs par piste, retouche pendant la lecture | Une boucle de batterie se crée en moins d'une minute dans chaque vue, passe de l'une à l'autre sans rien perdre, et se dépose sur la timeline en clip de notes ordinaire |
 | 34. Arrangement | Insérer ou retirer des mesures partout à la fois ; copier ou déplacer une partie entre deux repères ; répéter un clip en tirant ; fondu enchaîné entre deux clips audio qui se touchent | Doubler un refrain déplace clips, courbes, tempo et repères ensemble, et s'annule en une fois |
 | 35. Sons et rythme | Volet de fichiers avec dossiers favoris et écoute avant dépôt, calée sur le tempo ; swing repris par la quantification des notes ; tempo battu à la main | Une boucle s'écoute dans le tempo du projet en lecture, puis se dépose sans ouvrir l'explorateur |
 | **Version 0.6 : sculpter le son** | | |
@@ -84,10 +84,6 @@ groupe donne une version publiée.
 
 ### Points délicats
 
-- **Étape 33** : elle joue le kit de l'échantillonneur et ne lui ajoute aucun moteur. Des
-  anneaux de longueurs différentes ne retombent ensemble qu'après plusieurs tours : le clip
-  posé doit couvrir ce cycle, ou s'arrêter à une longueur choisie. La probabilité se tire de
-  la position dans le morceau, pour que la lecture et l'export donnent le même son.
 - **Étape 36** : l'ordre des effets est aujourd'hui fixe dans `Effects`, et l'anticipation du
   compresseur en dépend. L'ordre libre se fait avant les nouveaux effets.
 - **Étapes 37 et 38** : le synthétiseur actuel (une onde, une enveloppe, un filtre) reste tel
@@ -235,6 +231,16 @@ groupe donne une version publiée.
   le calcul des LUFS (`LoudnessHistory`) restent côté interface.
 - L'éditeur de notes ne modifie qu'un clip à la fois ; les autres sont seulement dessinés. Les
   calculs sur les notes (`harmony.rs`) ne connaissent ni l'écran ni le projet.
+- Un clip lié à un motif (`Clip::pattern`) garde de vraies notes, récrites par
+  `Project::follow_patterns` dès que le projet change : lecture, export et fichier `.mid` n'en
+  savent rien, et le moteur n'a pas changé. Ces notes ne se retouchent donc pas une à une ; y
+  enregistrer, ajouter des prises ou supprimer le motif détache le clip, notes comprises.
+- Le motif part du début du contenu du clip, pas de la tête de mesure : scinder ou rogner ne
+  décale rien. La chance se tire de la touche, du tirage choisi et de la place dans le morceau
+  (`Pattern::draw`) : deux copies du clip diffèrent, mais chaque lecture et l'export sont
+  identiques.
+- Des lignes de longueurs différentes ne repartent ensemble qu'au bout d'un cycle, proposé
+  comme longueur du clip jusqu'à 64 mesures. Un motif a 32 lignes de 64 pas au plus.
 - La gamme est enregistrée avec le projet, mais ne change rien au son : seul l'éditeur la lit.
 - Le pas à pas (`steps.rs`) a son propre curseur : la tête de lecture ne dépasse pas la fin du
   projet. Un accord se pose au relâchement de sa dernière touche : une seule annulation, et

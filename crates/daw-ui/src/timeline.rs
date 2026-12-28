@@ -610,7 +610,13 @@ impl Timeline {
             // Une mesure, celle où l'on a cliqué.
             let start = map.bar_before(time);
             let length = map.bars_later(start, 1) - start;
-            self.opened = project.add_midi_clip(track, start, length).or(self.opened);
+            // Dans la marge d'un clip, c'est lui qu'on visait.
+            let mut clips = project.tracks[track].clips.iter();
+            let aimed = clips.find(|clip| (clip.start..clip.end()).contains(&time));
+            self.opened = match aimed.map(|clip| clip.id) {
+                Some(clip) => Some(clip),
+                None => project.add_midi_clip(track, start, length).or(self.opened),
+            };
         }
         match chosen {
             Some((index, TrackAction::Remove)) => {
@@ -1270,7 +1276,9 @@ impl Timeline {
             let rect = self.clip_rect(lane, clip);
             if rect.intersects(lane) {
                 seek = self.interact_clip(ui, lane, rect, clip, project).or(seek);
-                self.paint_clip(ui, &painter, lane, rect, clip, media, color);
+                let name = clip.pattern.and_then(|id| track.pattern(id));
+                let name = name.map(|pattern| pattern.name.as_str());
+                self.paint_clip(ui, &painter, lane, rect, (clip, name), media, color);
             }
         }
         if track.frozen.is_some() {
@@ -1545,7 +1553,7 @@ impl Timeline {
         painter: &Painter,
         lane: Rect,
         rect: Rect,
-        clip: &Clip,
+        (clip, pattern): (&Clip, Option<&str>),
         media: &Media,
         color: Color32,
     ) {
@@ -1561,7 +1569,7 @@ impl Timeline {
             outline,
             StrokeKind::Inside,
         );
-        let mut label = clip.label();
+        let mut label = pattern.map_or_else(|| clip.label(), str::to_owned);
         if clip.gain_db != 0.0 {
             label.push_str(&format!("  {:+.1} dB", clip.gain_db));
         }

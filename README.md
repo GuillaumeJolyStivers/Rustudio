@@ -32,6 +32,11 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Écriture** : gammes, accords, transposition, renversements et humanisation dans l'éditeur
   de notes, avec les autres clips en transparence. « Pas à pas » entre les notes une à une,
   au clavier MIDI ou avec les lettres du clavier.
+- **Boîte à rythme** : Édition, « Nouvelle boîte à rythme ». Le même motif se dessine en
+  grille ou en cercle, un anneau par son. Chaque ligne a son nombre de pas ; force, chance et
+  roulement se règlent par frappe, avec du swing. Plusieurs motifs par piste, retouchés
+  pendant la lecture ; allonger le clip les répète. « En boîte à rythme », dans l'éditeur de
+  notes, fait un motif d'un clip existant.
 - **Tempo** : toutes les mesures, changements de tempo et de mesure en cours de route, avec
   un clic droit sur la règle.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie

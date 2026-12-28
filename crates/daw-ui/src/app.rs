@@ -153,6 +153,7 @@ enum Action {
     Delete,
     AddTrack,
     AddMidiTrack,
+    AddRhythmTrack,
     AudioDevices,
     About,
     OpenRecent(usize),
@@ -523,9 +524,9 @@ impl App {
             .map(|path| std::path::absolute(&path).unwrap_or(path))
             .partition(|path| has_extension(path, &AUDIO_EXTENSIONS));
         if let Some(kit) = &mut project.tracks[track].kit
-            && let Some(first) = kit.add(sounds, key)
+            && let Some(first) = kit.add(sounds.clone(), key)
         {
-            self.piano.show_pad(first);
+            self.piano.dropped(project, track, first, &sounds);
         }
         others
     }
@@ -1752,6 +1753,9 @@ impl App {
                 // Prêt à recevoir des notes : quatre mesures, ouvertes.
                 self.timeline.opened = project.add_midi_clip(track, start, length);
             }
+            Action::AddRhythmTrack => {
+                self.timeline.opened = project.add_rhythm_track(playhead);
+            }
         }
     }
 
@@ -1891,6 +1895,13 @@ impl App {
                 "Nouvelle piste MIDI",
                 "",
                 Action::AddMidiTrack,
+            );
+            item(
+                ui,
+                has_room,
+                "Nouvelle boîte à rythme",
+                "",
+                Action::AddRhythmTrack,
             );
         });
         ui.menu_button("Plugins", |ui| {
@@ -2353,6 +2364,7 @@ impl App {
 
     /// Fige une étape d'annulation et recopie le projet vers le moteur.
     fn settle(&mut self, ctx: &Context) {
+        self.document.follow_patterns();
         let busy = ctx.input(|input| input.pointer.any_down())
             || ctx.text_edit_focused()
             // Rien ne doit interrompre la lecture pendant une prise.
@@ -2532,7 +2544,7 @@ impl eframe::App for App {
                 if self.document.project.tracks.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.weak(
-                            "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire des notes : Édition, Nouvelle piste MIDI.",
+                            "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire des notes : Édition, Nouvelle piste MIDI ou Nouvelle boîte à rythme.",
                         )
                     });
                     return None;

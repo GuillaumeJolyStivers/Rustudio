@@ -66,6 +66,13 @@ impl Document {
         self.project != self.saved
     }
 
+    /// À appeler à chaque image : les clips liés à un motif suivent ce qui change.
+    pub fn follow_patterns(&mut self) {
+        if self.project != self.committed {
+            self.project.follow_patterns();
+        }
+    }
+
     /// À appeler à chaque image où aucun geste n'est en cours : tout ce qui a
     /// changé depuis le dernier appel forme une seule étape d'annulation.
     /// Renvoie les noms des pistes que ces changements dégèlent.

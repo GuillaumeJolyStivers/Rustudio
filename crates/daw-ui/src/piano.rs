@@ -1,6 +1,7 @@
 //! Éditeur de notes d'un clip MIDI, et réglages de l'instrument de sa piste.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wave};
 use daw_core::{Command, Controller, LineKind, TempoMap};
@@ -11,6 +12,7 @@ use eframe::egui::{
 };
 
 use crate::curve::{Point, controller_name};
+use crate::drums::Drums;
 use crate::harmony::{
     self, Chord, Human, MAX_TIMING_MS, MAX_VELOCITY_SPREAD, Mode, NOTE_NAMES, Random, Scale, Shift,
 };
@@ -18,6 +20,7 @@ use crate::kit::{self, key_name};
 use crate::media::Media;
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
+use crate::rhythm::{MAX_PATTERNS, Pattern};
 use crate::steps::{Entry, Source, Steps, piano_key};
 use crate::timeline::CLIP_COLORS;
 
@@ -137,6 +140,8 @@ pub struct PianoRoll {
     pad: usize,
     /// Clip ouvert.
     clip: Option<u64>,
+    /// Ses notes n'ont pas pu devenir un motif.
+    unfit: bool,
     selected: BTreeSet<usize>,
     /// La dernière pression était dans l'éditeur : les raccourcis d'édition le
     /// visent.
@@ -176,12 +181,15 @@ pub struct PianoRoll {
     steps: Option<Steps>,
     /// Hauteurs à garder visibles à la prochaine image, avec le curseur.
     reveal: Option<(u8, u8)>,
+    /// À la place des notes, quand le clip suit un motif.
+    drums: Drums,
 }
 
 impl PianoRoll {
     pub fn new() -> Self {
         Self {
             clip: None,
+            unfit: false,
             selected: BTreeSet::new(),
             active: false,
             grid: 0.25,
@@ -208,6 +216,7 @@ impl PianoRoll {
             random: Random::new(0),
             steps: None,
             reveal: None,
+            drums: Drums::default(),
             area: None,
             rows: None,
             pad: 0,
@@ -226,6 +235,7 @@ impl PianoRoll {
     /// Passe à un autre clip sans déplacer la vue.
     fn enter(&mut self, clip: u64) {
         self.clip = Some(clip);
+        self.unfit = false;
         self.selected.clear();
         self.drag = None;
         self.marquee = None;
@@ -262,8 +272,10 @@ impl PianoRoll {
         self.active && self.is_open()
     }
 
+    /// Clip ouvert, si ses notes se retouchent : un motif récrit les siennes.
     fn clip_mut<'a>(&self, project: &'a mut Project) -> Option<&'a mut Clip> {
-        project.clip_mut(self.clip?)
+        let clip = project.clip_mut(self.clip?)?;
+        clip.pattern.is_none().then_some(clip)
     }
 
     fn notes_mut<'a>(&self, project: &'a mut Project) -> Option<&'a mut Vec<Note>> {
@@ -718,8 +730,14 @@ impl PianoRoll {
             self.close();
             return request;
         };
-        let count = |clip: &Clip| clip.notes.as_ref().map_or(0, Vec::len);
-        let count = count(&project.tracks[track].clips[clip]);
+        let shown = &project.tracks[track].clips[clip];
+        let mut count = shown.notes.as_ref().map_or(0, Vec::len);
+        if shown.pattern.is_some() {
+            self.release_steps(|_| true, &mut request);
+            self.steps = None;
+            self.rows = None;
+            count = 0;
+        }
         // Annuler a pu faire disparaître des notes.
         self.selected.retain(|index| *index < count);
 
@@ -744,7 +762,15 @@ impl PianoRoll {
         // Un autre clip a pu être choisi dans la liste.
         let found = self.clip.and_then(|id| project.find(id));
         if let Some((track, clip)) = found.filter(|_| roll.width() > KEYS_WIDTH + 40.0) {
-            self.roll(ui, roll, project, (track, clip), playhead, &mut request);
+            if project.tracks[track].clips[clip].pattern.is_some() {
+                let heard = self.drums.show(ui, roll, project, (track, clip), playhead);
+                if let Some(key) = heard {
+                    self.show_key(&project.tracks[track], key);
+                    self.sound(track, vec![key], &mut request);
+                }
+            } else {
+                self.roll(ui, roll, project, (track, clip), playhead, &mut request);
+            }
         }
         let (pressed, pointer, down) = ui.input(|input| {
             (
@@ -791,6 +817,25 @@ impl PianoRoll {
             ui.ctx().request_repaint();
             return None;
         }
+        if project.tracks[track].clips[clip].pattern.is_some() {
+            if let Some(next) = self.drums.controls(ui, project, (track, clip)) {
+                self.enter(next);
+            }
+        } else {
+            self.note_controls(ui, project, (track, clip), playhead, request);
+        }
+        ui.separator();
+        self.instrument_controls(ui, project, plugins, media, track)
+    }
+
+    fn note_controls(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        (track, clip): (usize, usize),
+        playhead: f64,
+        request: &mut Request,
+    ) {
         ui.horizontal(|ui| {
             ui.label("Autour");
             ComboBox::from_id_salt("around")
@@ -830,7 +875,56 @@ impl PianoRoll {
         self.chord_control(ui, project.scale);
         self.edit_control(ui, project);
         self.curve_control(ui, &mut project.tracks[track].clips[clip]);
-        ui.separator();
+        self.pattern_control(ui, project, (track, clip));
+    }
+
+    /// Fait un motif des notes du clip.
+    fn pattern_control(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        (track, clip): (usize, usize),
+    ) {
+        let has_room = project.tracks[track].patterns.len() < MAX_PATTERNS;
+        let single = project.tracks[track].clips[clip].takes.is_empty();
+        let button = ui
+            .add_enabled(has_room && single, Button::new("En boîte à rythme"))
+            .on_hover_text(
+                "Fait de ces notes un motif, calées sur les doubles croches : une ligne \
+                 par hauteur",
+            );
+        if button.clicked() {
+            let map = project.tempo_map();
+            let track = &mut project.tracks[track];
+            let name = track.pattern_name();
+            let kit = track.kit.as_ref();
+            match Pattern::from_clip(name, &track.clips[clip], &map, kit) {
+                Some(pattern) => {
+                    track.clips[clip].pattern = Some(pattern.id);
+                    track.patterns.push(pattern);
+                    self.unfit = false;
+                }
+                None => self.unfit = true,
+            }
+        }
+        if self.unfit {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Trop long pour un motif : 64 pas et 32 hauteurs au plus. Scindez le clip.",
+            );
+        }
+    }
+
+    /// Réglages de l'instrument. Renvoie la touche à faire entendre.
+    fn instrument_controls(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        plugins: &mut Plugins,
+        media: &Media,
+        track: usize,
+    ) -> Option<u8> {
+        let rhythm = self.shows_pattern(project);
         plugins.instrument(ui, project, track);
         let track = &mut project.tracks[track];
         let mut heard = None;
@@ -847,7 +941,7 @@ impl PianoRoll {
             ui.weak(STEP_HELP);
             ui.add_space(6.0);
         }
-        ui.weak(HELP);
+        ui.weak(if rhythm { crate::drums::HELP } else { HELP });
         heard
     }
 
@@ -1034,6 +1128,9 @@ impl PianoRoll {
         if !self.area?.contains(at) {
             return None;
         }
+        if self.shows_pattern(project) {
+            return Some((track, self.drums.key_at(at)));
+        }
         let key = self
             .rows
             .filter(|rows| rows.contains(at))
@@ -1041,9 +1138,36 @@ impl PianoRoll {
         Some((track, key.map(|key| key.min(MAX_PITCH))))
     }
 
-    /// Montre un son du kit.
-    pub fn show_pad(&mut self, pad: usize) {
-        self.pad = pad;
+    /// Montre le premier des sons ajoutés au kit, et leur donne une ligne du motif.
+    pub fn dropped(
+        &mut self,
+        project: &mut Project,
+        track: usize,
+        first: usize,
+        files: &[PathBuf],
+    ) {
+        self.pad = first;
+        let track = &mut project.tracks[track];
+        let clip = track.clips.iter().find(|clip| Some(clip.id) == self.clip);
+        let link = clip.and_then(|clip| clip.pattern);
+        let mut patterns = track.patterns.iter_mut();
+        if let Some(pattern) = patterns.find(|pattern| Some(pattern.id) == link)
+            && let Some(kit) = &track.kit
+        {
+            pattern.adopt(kit, files);
+        }
+    }
+
+    fn shows_pattern(&self, project: &Project) -> bool {
+        let found = self.clip.and_then(|id| project.find(id));
+        found.is_some_and(|(track, clip)| project.tracks[track].clips[clip].pattern.is_some())
+    }
+
+    /// Montre le son du kit que joue cette touche.
+    fn show_key(&mut self, track: &Track, key: u8) {
+        if let Some(pad) = track.kit.as_ref().and_then(|kit| kit.pad_at(key)) {
+            self.pad = pad;
+        }
     }
 
     /// Noms des sons au début des rangées.

@@ -24,6 +24,7 @@ use crate::curve::{Curve, Point};
 use crate::harmony::Scale;
 use crate::kit::Kit;
 use crate::media::{LoadedAudio, Media, file_name};
+use crate::rhythm::{MAX_PATTERNS, Pattern};
 use crate::stretch::Stretch;
 use crate::takes::ClipTake;
 
@@ -50,8 +51,8 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
 /// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
-/// et saturation. 16 : gamme. 17 : sorties séparées des instruments.
-const FILE_VERSION: u32 = 17;
+/// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
+const FILE_VERSION: u32 = 18;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -109,6 +110,9 @@ pub struct Clip {
     /// Molettes et contrôleurs d'un clip MIDI, un par contrôleur.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curves: Vec<Curve>,
+    /// Motif de la piste qui écrit les notes de ce clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<u64>,
     /// Position sur la timeline.
     pub start: f64,
     /// Début de la portion dans le fichier. Négatif si la prise choisie commence après
@@ -251,6 +255,7 @@ impl Clip {
             source,
             notes: None,
             curves: Vec::new(),
+            pattern: None,
             start,
             offset: 0.0,
             length: 0.0,
@@ -399,6 +404,9 @@ pub struct Track {
     /// Échantillonneur, à la place du synthétiseur intégré.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit: Option<Kit>,
+    /// Motifs de la boîte à rythme, posés ou non.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<Pattern>,
     /// Joue les notes à la place des instruments intégrés.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instrument_plugin: Option<PluginSlot>,
@@ -476,6 +484,7 @@ impl Track {
             sends: self.sends.clone(),
             instrument: self.instrument,
             kit: self.kit.clone(),
+            patterns: Vec::new(),
             instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
                 automation: Vec::new(),
                 state: None,
@@ -728,6 +737,8 @@ impl Default for Project {
 pub struct Clipboard {
     /// Rang de la piste et clip, tel qu'il était.
     clips: Vec<(usize, Clip)>,
+    /// Leurs motifs, pour un autre projet.
+    patterns: Vec<Pattern>,
     /// Du début du premier clip à la fin du dernier.
     start: f64,
     length: f64,
@@ -809,6 +820,8 @@ impl Placement<'_> {
             .filter(|start| *start > clips[index].start && *start >= clip_end - 1.0e-6)
             .fold(f64::INFINITY, f64::min);
         let clip = &mut clips[index];
+        // Ce qui s'ajoute ne vient pas du motif.
+        clip.pattern = None;
         if end > clip_end + 1.0e-6 {
             // Mesure entière, sans mordre sur le clip suivant plus que la note.
             let rounded = self.map.bar_after(end);
@@ -1318,6 +1331,11 @@ impl Project {
 
     pub fn copy(&self, selection: &Selection) -> Clipboard {
         let clips = self.selected_clips(selection);
+        let linked = clips.iter().filter_map(|(track, clip)| {
+            let pattern = self.tracks[*track].pattern(clip.pattern?)?;
+            Some(pattern.clone())
+        });
+        let patterns = linked.collect();
         let starts = clips.iter().map(|(_, clip)| clip.start);
         let start = starts.fold(f64::INFINITY, f64::min);
         let ends = clips.iter().map(|(_, clip)| clip.end());
@@ -1325,6 +1343,7 @@ impl Project {
             start,
             length: ends.fold(0.0, f64::max) - start,
             clips,
+            patterns,
             map: self.tempo_map(),
         }
     }
@@ -1361,7 +1380,17 @@ impl Project {
             } else {
                 copy.follow(time + (clip.start - clipboard.start), &map);
             }
-            self.tracks[target].clips.push(copy);
+            let target = &mut self.tracks[target];
+            if let Some(link) = clip.pattern
+                && target.pattern(link).is_none()
+                && target.patterns.len() < MAX_PATTERNS
+            {
+                let mut known = clipboard.patterns.iter();
+                target
+                    .patterns
+                    .extend(known.find(|pattern| pattern.id == link).cloned());
+            }
+            target.clips.push(copy);
             pasted.insert(id);
         }
         pasted
@@ -1841,7 +1870,9 @@ impl Project {
             if track.instrument.is_none() {
                 track.instrument_plugin = None;
                 track.kit = None;
+                track.patterns.clear();
             }
+            track.sanitize_patterns();
             if let Some(path) = &mut track.frozen {
                 *path = folder.join(&*path);
             }
@@ -1891,6 +1922,7 @@ impl Project {
             slot.id = id;
             automation::sanitize_plugin(&mut slot.automation, MAX_START_SECONDS);
         }
+        self.follow_patterns();
     }
 }
 

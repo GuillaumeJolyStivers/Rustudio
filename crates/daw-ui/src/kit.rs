@@ -279,7 +279,7 @@ pub fn key_name(key: u8) -> String {
     format!("{name}{}", i32::from(key) / 12 - 2)
 }
 
-fn key_control(value: &mut u8, range: RangeInclusive<u8>) -> DragValue<'_> {
+pub fn key_control(value: &mut u8, range: RangeInclusive<u8>) -> DragValue<'_> {
     DragValue::new(value)
         .range(range)
         .speed(0.1)
