@@ -4,8 +4,8 @@ Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI
 mixage, effets, plugins CLAP et enregistrement.
 
 > Projet jeune, en version 0.1. Il est développé et essayé sous Windows 11. Les tests
-> automatiques passent aussi sous Linux et macOS, mais l'application n'y a pas encore été
-> essayée.
+> automatiques passent aussi sous Linux et macOS. Sous Linux, seule l'ouverture a été
+> essayée ; sous macOS, l'application n'a pas encore été essayée.
 
 ## Fonctions
 
@@ -38,6 +38,22 @@ mixage, effets, plugins CLAP et enregistrement.
 - Une prise micro d'une heure.
 - Des plugins CLAP du commerce : seuls des plugins de test ont été essayés.
 - Un vrai clavier MIDI : les tests utilisent un clavier simulé.
+
+## Installer
+
+| Système | Fichier | Installation |
+|---|---|---|
+| Windows 10 et 11 | `Rustudio-…-windows-x64.exe` | L'ouvrir. Sans droits d'administrateur |
+| Ubuntu 22.04, Debian 12 et suivants | `rustudio_…_amd64.deb` | `sudo apt install ./rustudio_…_amd64.deb` |
+| Autres Linux (glibc 2.35) | `rustudio-…-linux-x86_64.tar.gz` | `tar -xzf rustudio-….tar.gz -C ~/.local` |
+| macOS 11 et suivants | `Rustudio-…-macos.dmg` | Glisser Rustudio dans Applications |
+
+Ces fichiers ne sont pas signés par un éditeur reconnu. Windows peut afficher « Windows a
+protégé votre ordinateur » : choisir « Informations complémentaires », puis « Exécuter quand
+même ». macOS bloque la première ouverture : l'autoriser dans Réglages Système,
+« Confidentialité et sécurité ».
+
+Sous macOS, un projet s'ouvre depuis le menu Fichier, pas encore par un double-clic.
 
 ## Compiler et lancer
 
@@ -97,6 +113,19 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+## Construire les paquets
+
+Chaque commande se lance sur le système visé et écrit dans `target/paquets` :
+
+```sh
+powershell -ExecutionPolicy Bypass -File packaging/windows/windows.ps1   # avec Inno Setup 6
+sh packaging/linux/linux.sh
+sh packaging/macos/macos.sh
+```
+
+Après un changement de dépendances, `node packaging/licences.mjs` refait la liste de leurs
+licences. `node packaging/icone.mjs` redessine l'icône.
+
 ## Licence
 
 Copyright (C) 2026 GuillaumeJolyStivers
@@ -106,4 +135,5 @@ termes de la licence publique générale GNU (GPL), version 3 ou, à votre choix
 version ultérieure. Il est distribué sans aucune garantie. Le texte complet est dans
 [LICENSE](LICENSE).
 
-Les dépendances gardent leurs propres licences.
+Les dépendances gardent leurs propres licences, réunies dans
+[LICENCES-TIERCES.txt](packaging/LICENCES-TIERCES.txt) et livrées avec chaque paquet.

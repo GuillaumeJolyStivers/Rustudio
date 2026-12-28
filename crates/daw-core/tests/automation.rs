@@ -308,7 +308,12 @@ impl Plugin for Spy {
 
 #[test]
 fn plugins_receive_their_curves_on_the_same_samples_in_playback_and_export() {
-    let log = || Arc::new(Mutex::new(Vec::with_capacity(10_000)));
+    let log = || {
+        let log = Arc::new(Mutex::new(Vec::with_capacity(10_000)));
+        // Sous macOS, un `Mutex` alloue à son premier verrouillage.
+        drop(log.lock().unwrap());
+        log
+    };
     let setup = |log: &Arc<Mutex<Vec<_>>>| {
         let plugin = |latency| {
             let spy = Spy {

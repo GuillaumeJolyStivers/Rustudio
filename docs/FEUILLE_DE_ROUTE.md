@@ -26,6 +26,7 @@
 | 20. Mesures et tempo | Toutes les mesures, changements de tempo et de mesure en cours de route, repris des fichiers `.mid` et réglés sur la règle ; grille, métronome, décompte, clips MIDI, échos et plugins les suivent |
 | 21. Échantillonneur | Un fichier audio par touche, ou transposé sur une étendue ; dépôt sur la touche voulue, groupes qui se coupent, batterie intégrée calculée et choisie d'office pour les percussions des `.mid`. Reste à valider : un vrai dépôt à la souris |
 | 22. Grands projets | 128 pistes et 16 bus ; pistes déplacées en tirant leur nom ; gel d'une piste, remplacée par son rendu audio et dégelée dès qu'on la modifie. 64 pistes égalisées et compressées, dont 40 lues sur le disque, jouent sans coupure |
+| 23. Distribution | Installateur Windows sans droits d'administrateur, projets ouverts par un double-clic ; paquet Debian et archive Linux (glibc 2.35) ; image disque macOS pour puces Apple et Intel ; icône et licences des dépendances. Paquets non signés |
 
 ## À valider avec du vrai matériel
 
@@ -34,16 +35,9 @@
 - une phrase jouée et enregistrée avec un vrai clavier MIDI, molettes comprises (étapes 14
   et 17) ;
 - quelques plugins CLAP du commerce, instruments et effets (étape 13) ;
-- une prise micro d'une heure (étape 9).
-
-## À venir
-
-L'ordre suit l'utilité et les dépendances : d'abord ne rien perdre et pouvoir choisir son
-matériel, ensuite les outils musicaux, enfin la distribution.
-
-| Étape | Contenu | Terminé quand |
-|---|---|---|
-| 23. Distribution | Installateur Windows, paquets Linux et macOS, icône, licences des dépendances | Rustudio s'installe et s'ouvre sur un PC sans Rust |
+- une prise micro d'une heure (étape 9) ;
+- l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
+  Linux avec du son, et l'application sur un Mac (étape 23).
 
 ## Règles à conserver
 
@@ -100,6 +94,10 @@ matériel, ensuite les outils musicaux, enfin la distribution.
   abandonné par l'utilisateur, ou repris par une autre session.
 - Mise en forme, Clippy et tests passent sous Windows et sous Linux (Ubuntu dans WSL) avant
   toute fusion dans `main`. GitHub ne teste que macOS, pour une version à publier.
+- Après un changement de dépendances, relancer `node packaging/licences.mjs`. Le paquet
+  Linux ne doit pas demander plus que la glibc 2.35 : `linux.sh` le vérifie, et
+  `glibc.c` ramène à leur version d'origine les fonctions trop récentes.
+- L'`AppId` de l'installateur Windows ne change jamais : il reconnaît la version installée.
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
   plugins.
