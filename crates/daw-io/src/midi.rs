@@ -1,19 +1,19 @@
-//! Claviers MIDI : jeu en direct et enregistrement de notes.
+//! Claviers MIDI : jeu en direct et enregistrement.
 //!
-//! Le pilote appelle depuis son propre thread. Chaque note part aussitôt vers le
-//! thread audio par une file sans verrou ; pendant une prise, elle est aussi datée
-//! et envoyée à [`NoteTake`]. Le verrou partagé entre claviers n'est jamais pris par
+//! Le pilote appelle depuis son propre thread. Chaque note ou mouvement de molette part aussitôt vers le
+//! thread audio par une file sans verrou ; pendant une prise, il est aussi daté
+//! et envoyé à [`NoteTake`]. Le verrou partagé entre claviers n'est jamais pris par
 //! le thread audio.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use daw_core::LiveInput;
+use daw_core::{ControlValues, Controller, LiveInput, controls_at_rest};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use rtrb::Consumer;
 
-use crate::keys::Keys;
+use crate::keys::{KeyEvent, Keys};
 use crate::output::AudioOutput;
 use crate::take::Anchor;
 
@@ -25,18 +25,22 @@ const REACH_SECONDS: f64 = 0.5;
 /// Une note jouée un peu avant le départ compte comme jouée au départ.
 const EARLY_SECONDS: f64 = 0.15;
 
-#[derive(Debug, Clone, Copy)]
-struct KeyEvent {
-    at: Instant,
-    pitch: u8,
-    /// `None` : fin de la note.
-    velocity: Option<f32>,
-}
-
-/// Destination des notes de tous les claviers.
+/// Destination de tous les claviers.
 struct Router {
     live: LiveInput,
-    take: Option<Sender<KeyEvent>>,
+    take: Option<Sender<(Instant, KeyEvent)>>,
+    /// Dernière position des molettes.
+    controls: ControlValues,
+}
+
+impl Router {
+    fn new(live: LiveInput) -> Self {
+        Self {
+            live,
+            take: None,
+            controls: controls_at_rest(),
+        }
+    }
 }
 
 type SharedRouter = Arc<Mutex<Router>>;
@@ -58,8 +62,8 @@ impl Keyboard {
     fn receive(&mut self, message: &[u8], at: Instant) {
         let router = &self.router;
         let mut played = false;
-        self.keys.receive(message, |pitch, velocity| {
-            route(router, at, pitch, velocity);
+        self.keys.receive(message, |event| {
+            route(router, at, event);
             played = true;
         });
         if played {
@@ -68,29 +72,34 @@ impl Keyboard {
     }
 }
 
-fn route(router: &SharedRouter, at: Instant, pitch: u8, velocity: Option<f32>) {
+fn route(router: &SharedRouter, at: Instant, event: KeyEvent) {
     let mut router = lock(router);
-    match velocity {
-        Some(velocity) => router.live.play(pitch, velocity),
-        None => router.live.stop(pitch),
+    match event {
+        KeyEvent::Note {
+            pitch,
+            velocity: Some(velocity),
+        } => router.live.play(pitch, velocity),
+        KeyEvent::Note {
+            pitch,
+            velocity: None,
+        } => router.live.stop(pitch),
+        KeyEvent::Control { controller, value } => {
+            router.controls[controller.index()] = value;
+            router.live.control(controller, value);
+        }
     }
     if let Some(take) = &router.take {
         // La prise vient de se terminer : ses notes sont déjà comptées.
-        let _ = take.send(KeyEvent {
-            at,
-            pitch,
-            velocity,
-        });
+        let _ = take.send((at, event));
     }
 }
 
 impl Drop for Keyboard {
-    /// Débranché touches enfoncées : rien ne doit continuer à sonner.
+    /// Débranché touches enfoncées ou molette levée : rien ne doit rester.
     fn drop(&mut self) {
         let router = &self.router;
         let at = Instant::now();
-        self.keys
-            .reset(|pitch, velocity| route(router, at, pitch, velocity));
+        self.keys.reset(|event| route(router, at, event));
     }
 }
 
@@ -114,7 +123,7 @@ impl MidiInputs {
     /// n'est ouvert avant [`Self::search`].
     pub fn new(live: LiveInput, wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
-            router: Arc::new(Mutex::new(Router { live, take: None })),
+            router: Arc::new(Mutex::new(Router::new(live))),
             wake: Arc::new(wake),
             ports: Vec::new(),
             searched: None,
@@ -196,10 +205,27 @@ pub struct RecordedNote {
     pub velocity: f32,
 }
 
+/// Molette ou contrôleur bougé, en secondes sur la timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RecordedControl {
+    pub time: f64,
+    pub controller: Controller,
+    pub value: f32,
+}
+
+/// Ce qui a été joué pendant une prise, trié.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Performance {
+    pub notes: Vec<RecordedNote>,
+    pub controls: Vec<RecordedControl>,
+}
+
 /// Enregistrement de notes en cours. Le détruire l'abandonne.
 pub struct NoteTake {
     router: SharedRouter,
-    events: Receiver<KeyEvent>,
+    events: Receiver<(Instant, KeyEvent)>,
+    /// Position des molettes au début de la prise.
+    controls: ControlValues,
     feed: Arc<Mutex<Consumer<Anchor>>>,
     anchors: Vec<Anchor>,
     /// Le même instant sur l'horloge du système et sur celle du flux audio.
@@ -222,10 +248,15 @@ impl NoteTake {
             while feed.pop().is_ok() {}
         }
         let (sender, events) = channel();
-        lock(router).take = Some(sender);
+        let controls = {
+            let mut router = lock(router);
+            router.take = Some(sender);
+            router.controls
+        };
         Ok(Self {
             router: Arc::clone(router),
             events,
+            controls,
             feed,
             anchors: Vec::new(),
             clock,
@@ -244,18 +275,35 @@ impl NoteTake {
 
     /// Termine la prise, commencée à la position `from` en secondes. Les touches
     /// encore enfoncées s'arrêtent maintenant.
-    pub fn finish(mut self, from: f64) -> Vec<RecordedNote> {
+    pub fn finish(mut self, from: f64) -> Performance {
         let stopped = Instant::now();
         lock(&self.router).take = None;
         self.poll();
         let mut recorded = Vec::new();
+        let mut controls = Vec::new();
+        // Dernière position de chaque molette avant le début.
+        let mut initial = self.controls;
         let mut held: [Option<(Instant, f32)>; 128] = [None; 128];
-        for event in self.events.try_iter() {
-            let key = &mut held[usize::from(event.pitch & 0x7f)];
+        for (at, event) in self.events.try_iter() {
+            let (pitch, velocity) = match event {
+                KeyEvent::Note { pitch, velocity } => (pitch, velocity),
+                KeyEvent::Control { controller, value } => {
+                    match self.heard_at(at).filter(|time| *time > from) {
+                        Some(time) => controls.push(RecordedControl {
+                            time,
+                            controller,
+                            value,
+                        }),
+                        None => initial[controller.index()] = value,
+                    }
+                    continue;
+                }
+            };
+            let key = &mut held[usize::from(pitch & 0x7f)];
             if let Some((start, velocity)) = key.take() {
-                recorded.extend(self.place(from, event.pitch, velocity, start, event.at));
+                recorded.extend(self.place(from, pitch, velocity, start, at));
             }
-            *key = event.velocity.map(|velocity| (event.at, velocity));
+            *key = velocity.map(|velocity| (at, velocity));
         }
         for (pitch, key) in (0..).zip(held) {
             if let Some((start, velocity)) = key {
@@ -263,7 +311,25 @@ impl NoteTake {
             }
         }
         recorded.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
-        recorded
+        // Une molette déjà levée au départ l'est dès le début de la prise. Prise sans
+        // lecture : rien ne peut être placé.
+        if !self.anchors.is_empty() {
+            for controller in Controller::all() {
+                let value = initial[controller.index()];
+                if value != controller.rest() {
+                    controls.push(RecordedControl {
+                        time: from,
+                        controller,
+                        value,
+                    });
+                }
+            }
+        }
+        controls.sort_by(|a, b| a.time.total_cmp(&b.time));
+        Performance {
+            notes: recorded,
+            controls,
+        }
     }
 
     /// `None` si la note a été jouée avant la prise.
@@ -349,7 +415,7 @@ mod tests {
             let (mut handle, processor) = create_engine(RATE);
             let live = handle.take_live_input().unwrap();
             assert!(handle.take_live_input().is_none());
-            let router = Arc::new(Mutex::new(Router { live, take: None }));
+            let router = Arc::new(Mutex::new(Router::new(live)));
             let (anchors, feed) = RingBuffer::new(8_192);
             Self {
                 handle,
@@ -442,7 +508,7 @@ mod tests {
         studio.render_until(3.5);
         take.poll();
         // `finish` arrête la dernière note à l'heure réelle : bien plus tard.
-        let recorded = take.finish(0.0);
+        let recorded = take.finish(0.0).notes;
         assert_eq!(recorded.len(), phrase.len());
         for (note, (start, length, pitch, velocity)) in recorded.iter().zip(phrase) {
             assert!((note.start - start).abs() < 0.001, "{note:?}");
@@ -480,6 +546,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wheel_gesture_is_recorded_as_played() {
+        let mut studio = Studio::new();
+        // Modulation déjà levée avant la prise, molette bougée pendant le décompte.
+        let now = studio.at(0.0);
+        studio.keyboard.receive(&[0xb0, 1, 127], now);
+        let mut take = studio.take();
+        studio.send(Command::SetRecording(true));
+        studio.send(Command::CountIn(4));
+        studio.send(Command::Play);
+        studio.render_until(1.0);
+        let at = studio.at(1.0);
+        studio.keyboard.receive(&[0xe0, 0, 80], at);
+        // Le décompte dure 2 s.
+        let gesture: Vec<(f64, u8)> = (0..40)
+            .map(|step| (0.25 + 0.013 * f64::from(step), 80 - step as u8))
+            .collect();
+        for (time, value) in &gesture {
+            studio.render_until(2.0 + time + DELAY);
+            let at = studio.at(2.0 + time + DELAY);
+            studio.keyboard.receive(&[0xe0, 0, *value], at);
+        }
+        studio.render_until(3.5);
+        take.poll();
+        let played = take.finish(0.0);
+        assert!(played.notes.is_empty());
+        let bend = |value: u8| (f32::from(value) - 64.0) / 64.0;
+        let first: Vec<_> = played.controls[..2]
+            .iter()
+            .map(|point| (point.time, point.controller, point.value))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                (0.0, Controller::MODULATION, 1.0),
+                (0.0, Controller::PITCH_BEND, bend(80))
+            ]
+        );
+        // Le premier geste répète la valeur du décompte : rien de neuf à noter.
+        let points = &played.controls[2..];
+        assert_eq!(points.len(), gesture.len() - 1);
+        for (point, (time, value)) in points.iter().zip(&gesture[1..]) {
+            assert_eq!(point.value, bend(*value));
+            assert!((point.time - time).abs() < 0.001, "{point:?} {time}");
+        }
+    }
+
+    #[test]
     fn notes_before_the_start_are_pulled_in_or_dropped() {
         let mut studio = Studio::new();
         let take = studio.take();
@@ -491,11 +604,11 @@ mod tests {
         studio.send(Command::SetRecording(true));
         studio.send(Command::Play);
         studio.render_until(1.0);
-        let recorded = take.finish(0.0);
+        let recorded = take.finish(0.0).notes;
         assert_eq!(recorded.len(), 1);
         assert_eq!((recorded[0].pitch, recorded[0].start), (52, 0.0));
         // Sans lecture, rien ne peut être placé.
-        assert_eq!(studio.take().finish(0.0), []);
+        assert_eq!(studio.take().finish(0.0), Performance::default());
     }
 
     #[test]

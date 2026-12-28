@@ -143,10 +143,12 @@ impl Instance {
         (counts, main)
     }
 
-    fn wants_midi(&self) -> bool {
+    /// Façons de recevoir des notes : CLAP, puis MIDI. Les deux si le plugin ne dit
+    /// rien.
+    fn dialects(&self) -> (bool, bool) {
         let extension: *const clap_plugin_note_ports = self.extension(CLAP_EXT_NOTE_PORTS);
         if extension.is_null() {
-            return false;
+            return (true, true);
         }
         // SAFETY: comme pour `ports`.
         unsafe {
@@ -154,9 +156,11 @@ impl Instance {
             let known = (*extension)
                 .get
                 .is_some_and(|get| get(self.plugin, 0, true, &mut info));
-            known
-                && info.supported_dialects & CLAP_NOTE_DIALECT_CLAP == 0
-                && info.supported_dialects & CLAP_NOTE_DIALECT_MIDI != 0
+            let accepts = |dialect| !known || info.supported_dialects & dialect != 0;
+            (
+                accepts(CLAP_NOTE_DIALECT_CLAP),
+                accepts(CLAP_NOTE_DIALECT_MIDI),
+            )
         }
     }
 
@@ -196,12 +200,16 @@ impl Instance {
         if latency > MAX_PLUGIN_LATENCY {
             return Err(format!("retard trop grand ({latency} échantillons)"));
         }
+        let (clap, midi) = self.dialects();
         let layout = Layout {
             inputs,
             main_input,
             outputs,
             main_output,
-            midi: self.wants_midi(),
+            // Les notes CLAP portent un identifiant, que le MIDI n'a pas ; les
+            // molettes, elles, sont plus souvent comprises en MIDI.
+            midi_notes: midi && !clap,
+            midi_controls: midi,
             latency,
             sample_rate,
         };

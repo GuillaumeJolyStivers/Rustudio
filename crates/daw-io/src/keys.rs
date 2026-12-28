@@ -1,12 +1,38 @@
-//! État d'un clavier MIDI : traduit ses messages en débuts et fins de notes.
+//! État d'un clavier MIDI : traduit ses messages en notes et en contrôleurs.
+
+use daw_core::{ControlValues, Controller, controls_at_rest};
 
 const NOTE_OFF: u8 = 0x80;
 const NOTE_ON: u8 = 0x90;
 const CONTROL: u8 = 0xb0;
+const BEND: u8 = 0xe0;
 const SUSTAIN: u8 = 64;
 const SOUND_OFF: u8 = 120;
+const CONTROLS_OFF: u8 = 121;
 /// 123 à 127 : toutes les notes doivent s'arrêter.
 const NOTES_OFF: u8 = 123;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum KeyEvent {
+    Note {
+        pitch: u8,
+        /// `None` : fin de la note.
+        velocity: Option<f32>,
+    },
+    Control {
+        controller: Controller,
+        value: f32,
+    },
+}
+
+impl KeyEvent {
+    fn end(pitch: u8) -> Self {
+        Self::Note {
+            pitch,
+            velocity: None,
+        }
+    }
+}
 
 /// Une note commencée finit toujours avant d'être rejouée. La pédale de maintien
 /// prolonge les notes : aucun instrument n'a besoin de la connaître.
@@ -14,6 +40,7 @@ pub(crate) struct Keys {
     down: [bool; 128],
     sounding: [bool; 128],
     pedal: bool,
+    controls: ControlValues,
 }
 
 impl Keys {
@@ -22,12 +49,13 @@ impl Keys {
             down: [false; 128],
             sounding: [false; 128],
             pedal: false,
+            controls: controls_at_rest(),
         }
     }
 
-    /// `emit(hauteur, vélocité)` : `None` pour une fin. Le canal est ignoré, comme
-    /// tout message qui ne concerne pas une note.
-    pub fn receive(&mut self, message: &[u8], mut emit: impl FnMut(u8, Option<f32>)) {
+    /// Traduit un message. Le canal est ignoré, comme tout message sans effet sur les
+    /// notes ou les contrôleurs.
+    pub fn receive(&mut self, message: &[u8], mut emit: impl FnMut(KeyEvent)) {
         let &[status, first, second] = message else {
             return;
         };
@@ -36,17 +64,20 @@ impl Keys {
         match status & 0xf0 {
             NOTE_ON if second > 0 => {
                 if self.sounding[key] {
-                    emit(first, None);
+                    emit(KeyEvent::end(first));
                 }
                 self.down[key] = true;
                 self.sounding[key] = true;
-                emit(first, Some(f32::from(second) / 127.0));
+                emit(KeyEvent::Note {
+                    pitch: first,
+                    velocity: Some(f32::from(second) / 127.0),
+                });
             }
             NOTE_ON | NOTE_OFF => {
                 self.down[key] = false;
                 if self.sounding[key] && !self.pedal {
                     self.sounding[key] = false;
-                    emit(first, None);
+                    emit(KeyEvent::end(first));
                 }
             }
             CONTROL if first == SUSTAIN => {
@@ -55,25 +86,61 @@ impl Keys {
                     self.release(emit);
                 }
             }
-            CONTROL if first == SOUND_OFF || first >= NOTES_OFF => self.reset(emit),
+            CONTROL if first == CONTROLS_OFF => self.rest(emit),
+            CONTROL if first == SOUND_OFF || first >= NOTES_OFF => self.stop(emit),
+            CONTROL => {
+                if let Some(controller) = Controller::change(first) {
+                    self.control(controller, f32::from(second) / 127.0, emit);
+                }
+            }
+            BEND => {
+                let bend = f32::from(u16::from(second) << 7 | u16::from(first));
+                self.control(Controller::PITCH_BEND, (bend - 8_192.0) / 8_192.0, emit);
+            }
             _ => {}
         }
     }
 
-    /// Termine tout, touches enfoncées comprises.
-    pub fn reset(&mut self, emit: impl FnMut(u8, Option<f32>)) {
+    fn control(&mut self, controller: Controller, value: f32, mut emit: impl FnMut(KeyEvent)) {
+        let current = &mut self.controls[controller.index()];
+        if *current != value {
+            *current = value;
+            emit(KeyEvent::Control { controller, value });
+        }
+    }
+
+    /// Termine tout et remet les molettes au repos.
+    pub fn reset(&mut self, mut emit: impl FnMut(KeyEvent)) {
+        self.stop(&mut emit);
+        self.rest(emit);
+    }
+
+    /// Remet au repos les molettes et l'expression, comme le demande la norme : le
+    /// volume et le panoramique restent.
+    fn rest(&mut self, mut emit: impl FnMut(KeyEvent)) {
+        for controller in [
+            Controller::PITCH_BEND,
+            Controller::MODULATION,
+            Controller::EXPRESSION,
+        ] {
+            self.control(controller, controller.rest(), &mut emit);
+        }
+    }
+
+    /// Termine toutes les notes, touches enfoncées comprises.
+    fn stop(&mut self, emit: impl FnMut(KeyEvent)) {
         self.down = [false; 128];
         self.pedal = false;
         self.release(emit);
     }
 
     /// Termine ce que seule la pédale tenait.
-    fn release(&mut self, mut emit: impl FnMut(u8, Option<f32>)) {
+    fn release(&mut self, mut emit: impl FnMut(KeyEvent)) {
         for pitch in 0..128_u8 {
             let key = usize::from(pitch);
             if self.sounding[key] && !self.down[key] {
                 self.sounding[key] = false;
-                emit(pitch, None);
+                emit(KeyEvent::end(pitch));
             }
         }
     }
@@ -87,8 +154,10 @@ mod tests {
         let mut keys = Keys::new();
         let mut events = Vec::new();
         for message in messages {
-            keys.receive(message, |pitch, velocity| {
-                events.push((pitch, velocity.is_some()));
+            keys.receive(message, |event| {
+                if let KeyEvent::Note { pitch, velocity } = event {
+                    events.push((pitch, velocity.is_some()));
+                }
             });
         }
         events
@@ -132,6 +201,41 @@ mod tests {
                 (60, true),
                 (60, false),
                 (64, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn wheels_and_controllers_are_translated_once() {
+        let mut keys = Keys::new();
+        let mut events = Vec::new();
+        let messages: [&[u8]; 9] = [
+            &[0xe0, 0, 64],
+            &[0xe3, 0, 0],
+            &[0xe0, 127, 127],
+            &[0xe0, 127, 127],
+            &[0xb0, 1, 127],
+            &[0xb0, 7, 0],
+            // Banque et réglage étendu : ignorés.
+            &[0xb0, 0, 3],
+            &[0xb0, 101, 0],
+            &[0xb0, 121, 0],
+        ];
+        for message in messages {
+            keys.receive(message, |event| match event {
+                KeyEvent::Control { controller, value } => events.push((controller, value)),
+                KeyEvent::Note { .. } => panic!("{event:?}"),
+            });
+        }
+        assert_eq!(
+            events,
+            [
+                (Controller::PITCH_BEND, -1.0),
+                (Controller::PITCH_BEND, 8_191.0 / 8_192.0),
+                (Controller::MODULATION, 1.0),
+                (Controller::VOLUME, 0.0),
+                (Controller::PITCH_BEND, 0.0),
+                (Controller::MODULATION, 0.0),
             ]
         );
     }

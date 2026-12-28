@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use crate::channel::{Activity, Channel, GAIN_SMOOTHING_SECONDS};
+use crate::control::{ControlPlayer, ControlValues, Controller};
 use crate::dsp::Smoother;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
-use crate::plugin::{PlayState, Plugin, Sequencer, is_audible};
+use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
@@ -57,6 +58,7 @@ pub(crate) struct Track {
     /// Remplace le synthétiseur.
     instrument: Option<Box<dyn Plugin>>,
     sequencer: Sequencer,
+    controls: ControlPlayer,
     /// L'instrument externe vient de produire un son.
     sounding: bool,
     /// L'entrée audio passe par cette piste.
@@ -85,6 +87,7 @@ impl Track {
             uses_synth: true,
             instrument: None,
             sequencer: Sequencer::new(),
+            controls: ControlPlayer::new(),
             sounding: false,
             monitored: false,
             end: 0,
@@ -110,7 +113,11 @@ impl Track {
 
     /// Règle le synthétiseur intégré, ou le fait taire avec `None`.
     pub fn set_instrument(&mut self, settings: Option<SynthSettings>) {
-        self.uses_synth = settings.is_some();
+        if self.uses_synth != settings.is_some() {
+            self.uses_synth = settings.is_some();
+            self.synth.rest();
+            self.controls.reset();
+        }
         match settings {
             Some(settings) => self.synth.configure(settings),
             None => self.synth.silence(),
@@ -127,6 +134,8 @@ impl Track {
     ) -> Option<Box<dyn Plugin>> {
         self.sequencer.reset();
         self.synth.silence();
+        self.synth.rest();
+        self.controls.reset();
         self.sounding = false;
         std::mem::replace(&mut self.instrument, instrument)
     }
@@ -152,6 +161,16 @@ impl Track {
     pub fn stop_note(&mut self, pitch: u8) {
         self.sequencer.stop(pitch);
         self.synth.stop(pitch);
+    }
+
+    /// Molette ou contrôleur bougé par l'utilisateur.
+    pub fn set_control(&mut self, controller: Controller, value: f32) {
+        self.controls.set(controller, value);
+    }
+
+    /// Reprend la position de toutes les molettes de l'utilisateur.
+    pub fn set_controls(&mut self, values: &ControlValues) {
+        self.controls.set_all(values);
     }
 
     fn update_end(&mut self) {
@@ -256,19 +275,25 @@ impl Track {
             _ => false,
         };
         let notes = self.playlist.as_ref().map_or(&[][..], |list| list.notes());
+        let lanes = self.playlist.as_ref().map_or(&[][..], |list| list.lanes());
+        let timeline = source.map(|source| (lanes, source.position));
+        let controls = self.controls.advance(timeline, frames);
         let (mut in_left, mut in_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
         let (in_left, in_right) = (&mut in_left[..frames], &mut in_right[..frames]);
         let played = if let Some(instrument) = &mut self.instrument {
             // Pas de fondu du transport : à l'arrêt, les notes sont relâchées et
             // l'instrument s'éteint à sa façon.
             let timeline = source.map(|source| (notes, source.position));
-            let events = self.sequencer.advance(timeline, frames);
+            let events = Events {
+                notes: self.sequencer.advance(timeline, frames),
+                controls,
+            };
             instrument.process(state, events, in_left, in_right);
             self.sounding = is_audible(in_left, in_right);
             self.sounding
         } else if self.uses_synth {
             let timeline = source.map(|source| (notes, source.position, source.fades));
-            let played = self.synth.render(timeline, in_left);
+            let played = self.synth.render(timeline, controls, in_left);
             in_right.copy_from_slice(in_left);
             played
         } else {

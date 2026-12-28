@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::synth::Note;
 use daw_core::{
-    AudioClip, AudioProcessor, Command, EngineHandle, Playlist, Region, Strip, create_engine,
-    render_offline,
+    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Playlist, Region,
+    Strip, create_engine, render_offline,
 };
 use daw_plugins::{Catalog, Place, PluginKey, PluginState, Rack, Wanted, describe};
 
@@ -18,6 +18,8 @@ static ALLOCATOR: AllocDisabler = AllocDisabler;
 
 const RATE: u32 = 48_000;
 const SYNTH: &str = "rustudio.essai.synthe";
+/// Le même, qui comprend aussi le MIDI.
+const MIDI_SYNTH: &str = "rustudio.essai.midi";
 const GAIN: &str = "rustudio.essai.gain";
 const LEVEL: u32 = 1;
 const DELAY: u32 = 2;
@@ -124,7 +126,7 @@ fn a_file_lists_its_plugins() {
         .iter()
         .map(|plugin| (plugin.key.id.as_str(), plugin.instrument))
         .collect();
-    assert_eq!(found, [(SYNTH, true), (GAIN, false)]);
+    assert_eq!(found, [(SYNTH, true), (GAIN, false), (MIDI_SYNTH, true)]);
     assert_eq!(plugins[1].name, "Gain d'essai");
     assert!(describe(Path::new("absent.clap")).is_err());
     let text = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -232,13 +234,88 @@ fn settings_are_saved_undone_and_restored() {
     studio.assert_no_fault(1);
 }
 
+/// La même mélodie qu'attendu, sous le cosinus du plugin d'essai.
+fn bent_tone(points: &[ControlPoint], frames: usize) -> Vec<f32> {
+    let (mut phase, mut bend) = (0.0_f64, 0.0_f64);
+    (0..frames as u64)
+        .map(|time| {
+            if let Some(point) = points.iter().find(|point| point.time == time) {
+                bend = f64::from(point.value) * 2.0;
+            }
+            if !(1_000..21_000).contains(&time) {
+                return 0.0;
+            }
+            let sample = (phase * std::f64::consts::TAU).cos() as f32 * 0.25;
+            phase = (phase + 440.0 * (bend / 12.0).exp2() / f64::from(RATE)).fract();
+            sample
+        })
+        .collect()
+}
+
+#[test]
+fn a_wheel_gesture_reaches_both_kinds_of_instruments_identically() {
+    // Commence avant la note, continue pendant.
+    let points: Vec<_> = (0..200)
+        .map(|step: u64| ControlPoint {
+            time: 500 + 61 * step,
+            controller: Controller::PITCH_BEND,
+            // Valeurs exactes d'une molette à 14 bits.
+            value: (step as f32 * 40.0 - 4_096.0) / 8_192.0,
+        })
+        .collect();
+    let expected = bent_tone(&points, 24_000);
+    let content = || {
+        let playlist = Playlist::new(Vec::<Region>::new())
+            .with_notes(vec![MELODY])
+            .with_controls(points.clone());
+        Command::SetPlaylist {
+            track: 0,
+            playlist: Some(Arc::new(playlist)),
+        }
+    };
+    let compare = |played: &[f32]| {
+        for (index, (played, expected)) in played.iter().zip(&expected).enumerate() {
+            assert!(
+                (played - expected).abs() < 1.0e-4,
+                "{index}: {played} {expected}"
+            );
+        }
+    };
+    for id in [SYNTH, MIDI_SYNTH] {
+        let mut studio = Studio::new();
+        let key = key(id);
+        let instrument = [wanted(7, &key, Place::Instrument(0))];
+        studio.settle(&instrument);
+        studio.send(content());
+        studio.send(Command::Play);
+        compare(&studio.run(24_000));
+
+        let mut setup = vec![content()];
+        setup.extend(studio.rack.offline(&instrument, RATE).unwrap());
+        let exported = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            render_offline(RATE, setup, 1.0, |left, _| {
+                output.extend_from_slice(left);
+                Ok::<(), std::io::Error>(())
+            })
+            .unwrap();
+            output
+        });
+        compare(&exported.join().unwrap()[..21_000]);
+        studio.settle(&instrument);
+        studio.assert_no_fault(7);
+    }
+}
+
+const MELODY: Note = Note {
+    start: 1_000,
+    length: 20_000,
+    pitch: 69,
+    velocity: 1.0,
+};
+
 fn melody() -> Command {
-    let notes = vec![Note {
-        start: 1_000,
-        length: 20_000,
-        pitch: 69,
-        velocity: 1.0,
-    }];
+    let notes = vec![MELODY];
     Command::SetPlaylist {
         track: 0,
         playlist: Some(Arc::new(
@@ -380,7 +457,10 @@ fn the_search_remembers_results_and_failures() {
     let (catalog, count) = search(false);
     assert_eq!(count, 2);
     let names: Vec<_> = catalog.plugins().iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["Gain d'essai", "Synthé d'essai"]);
+    assert_eq!(
+        names,
+        ["Gain d'essai", "Synthé d'essai", "Synthé MIDI d'essai"]
+    );
     assert_eq!(catalog.failures().count(), 1);
     assert_eq!(search(false).1, 0, "tout est connu");
     assert_eq!(search(true).1, 1, "l'échec est réessayé");

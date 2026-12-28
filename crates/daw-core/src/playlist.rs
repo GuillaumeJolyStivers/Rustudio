@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::clip::AudioClip;
+use crate::control::{ControlPoint, Lane, lanes};
 use crate::disk::{DiskClip, Fetch};
 use crate::engine::INTERNAL_BLOCK;
 use crate::synth::Note;
@@ -68,6 +69,7 @@ pub struct Playlist {
     /// Fin de la dernière note, 0 s'il n'y en a pas. Calculée ici, et non sur le
     /// thread audio.
     notes_end: u64,
+    lanes: Vec<Lane>,
     end: u64,
 }
 
@@ -101,6 +103,7 @@ impl Playlist {
             regions: placed,
             notes: Vec::new(),
             notes_end: 0,
+            lanes: Vec::new(),
             end: regions.iter().map(Region::end).max().unwrap_or(0),
         }
     }
@@ -112,6 +115,16 @@ impl Playlist {
         self.notes_end = notes.iter().map(Note::end).max().unwrap_or(0);
         self.notes = notes;
         self
+    }
+
+    /// Ajoute les courbes des contrôleurs, suivies par l'instrument de la piste.
+    pub fn with_controls(mut self, points: Vec<ControlPoint>) -> Self {
+        self.lanes = lanes(points);
+        self
+    }
+
+    pub(crate) fn lanes(&self) -> &[Lane] {
+        &self.lanes
     }
 
     pub(crate) fn notes(&self) -> &[Note] {
@@ -205,6 +218,7 @@ impl Playlist {
             regions,
             notes: self.notes.clone(),
             notes_end: self.notes_end,
+            lanes: self.lanes.clone(),
             end: self.end,
         }
     }

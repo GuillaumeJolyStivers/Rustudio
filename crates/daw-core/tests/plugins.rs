@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::synth::Note;
 use daw_core::{
-    AudioClip, AudioProcessor, Command, EngineHandle, MAX_PLUGIN_LATENCY, NoteEvent, PlayState,
-    Playlist, Plugin, Region, Strip, create_engine, render_offline,
+    AudioClip, AudioProcessor, Command, ControlPoint, Controller, EngineHandle, Events,
+    MAX_PLUGIN_LATENCY, PlayState, Playlist, Plugin, Region, Strip, create_engine, render_offline,
 };
 
 #[global_allocator]
@@ -16,13 +16,14 @@ static ALLOCATOR: AllocDisabler = AllocDisabler;
 const RATE: u32 = 48_000;
 
 /// Retarde, puis répète le son `echoes` fois toutes les demi-secondes. Une note
-/// tenue ajoute un signal constant.
+/// tenue ajoute un signal constant, que la molette de hauteur change.
 struct Fake {
     history: Vec<[f32; 2]>,
     position: usize,
     latency: usize,
     echoes: usize,
     held: i32,
+    bend: f32,
     alive: Arc<AtomicUsize>,
 }
 
@@ -35,6 +36,7 @@ impl Fake {
             latency,
             echoes,
             held: 0,
+            bend: 0.0,
             alive: Arc::clone(alive),
         }))
     }
@@ -51,18 +53,18 @@ impl Plugin for Fake {
         self.latency
     }
 
-    fn process(
-        &mut self,
-        _state: &PlayState,
-        notes: &[NoteEvent],
-        left: &mut [f32],
-        right: &mut [f32],
-    ) {
+    fn process(&mut self, _state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]) {
         let mask = self.history.len() - 1;
-        let mut notes = notes.iter().peekable();
+        let mut notes = events.notes.iter().peekable();
+        let mut controls = events.controls.iter().peekable();
         for (index, (left, right)) in left.iter_mut().zip(right).enumerate() {
             while let Some(note) = notes.next_if(|note| note.time as usize == index) {
                 self.held += if note.velocity.is_some() { 1 } else { -1 };
+            }
+            while let Some(event) = controls.next_if(|event| event.time as usize == index) {
+                if event.controller == Controller::PITCH_BEND {
+                    self.bend = event.value;
+                }
             }
             self.history[self.position & mask] = [*left, *right];
             let mut output = [0.0; 2];
@@ -72,11 +74,12 @@ impl Plugin for Fake {
                 output[0] += past[0] * 0.5_f32.powi(echo as i32);
                 output[1] += past[1] * 0.5_f32.powi(echo as i32);
             }
-            let tone = self.held as f32 * 0.25;
+            let tone = self.held as f32 * 0.25 * (1.0 + self.bend);
             [*left, *right] = [output[0] + tone, output[1] + tone];
             self.position += 1;
         }
         assert!(notes.next().is_none(), "note hors du bloc");
+        assert!(controls.next().is_none(), "molette hors du bloc");
     }
 }
 
@@ -129,6 +132,82 @@ fn note(start: u64, length: u64) -> Command {
         track: 0,
         playlist: Some(Arc::new(playlist)),
     }
+}
+
+#[test]
+fn a_wheel_gesture_is_replayed_and_exported_sample_by_sample() {
+    let alive = Arc::new(AtomicUsize::new(0));
+    // Une montée puis une descente, à des instants quelconques.
+    let points: Vec<_> = (0..100_u64)
+        .map(|step| ControlPoint {
+            time: 1_001 + 37 * step,
+            controller: Controller::PITCH_BEND,
+            value: (50 - step.abs_diff(50) as i32) as f32 / 50.0 * 0.5,
+        })
+        .collect();
+    let content = |points: &[ControlPoint]| {
+        let notes = vec![Note {
+            start: 500,
+            length: 20_000,
+            pitch: 60,
+            velocity: 1.0,
+        }];
+        let playlist = Playlist::new(Vec::<Region>::new())
+            .with_notes(notes)
+            .with_controls(points.to_vec());
+        Command::SetPlaylist {
+            track: 0,
+            playlist: Some(Arc::new(playlist)),
+        }
+    };
+    let mut expected = vec![0.0; 10_000];
+    let mut bend = 0.0;
+    for (time, sample) in (0..).zip(&mut expected) {
+        let point = points.iter().find(|point| point.time == time);
+        bend = point.map_or(bend, |point| point.value);
+        *sample = if time < 500 { 0.0 } else { 0.25 * (1.0 + bend) };
+    }
+    let instrument = || Command::SetInstrumentPlugin {
+        track: 0,
+        plugin: Fake::boxed(0, 0, &alive),
+    };
+
+    let exported = export(vec![content(&points), instrument()]);
+    assert_eq!(exported[..10_000], expected);
+    let (mut handle, mut processor) = create_engine(RATE);
+    send(
+        &mut handle,
+        vec![content(&points), instrument(), Command::Play],
+    );
+    assert_eq!(run(&mut processor, 10_000)[500..], expected[500..]);
+    // Revenir au milieu du geste retrouve sa valeur.
+    send(&mut handle, vec![Command::Pause]);
+    run(&mut processor, 2_000);
+    send(&mut handle, vec![Command::Seek(3_000), Command::Play]);
+    assert_eq!(run(&mut processor, 1_000)[500..], expected[3_500..4_000]);
+
+    // Même molette jouée à la main, sur une note tenue.
+    let mut live = handle.take_live_input().unwrap();
+    send(
+        &mut handle,
+        vec![Command::Pause, Command::SetLiveTrack(Some(0))],
+    );
+    run(&mut processor, 2_000);
+    live.play(60, 1.0);
+    live.control(Controller::PITCH_BEND, -0.5);
+    assert_eq!(run(&mut processor, 512)[..], [0.125; 512]);
+    // La position de la molette ne reste pas sur la piste quittée.
+    send(&mut handle, vec![Command::SetLiveTrack(None)]);
+    run(&mut processor, 512);
+    send(
+        &mut handle,
+        vec![Command::PlayNote {
+            track: 0,
+            pitch: 60,
+            velocity: 1.0,
+        }],
+    );
+    assert_eq!(run(&mut processor, 512)[..], [0.25; 512]);
 }
 
 fn effect(strip: Strip, slot: usize, plugin: Option<Box<dyn Plugin>>) -> Command {

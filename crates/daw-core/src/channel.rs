@@ -1,7 +1,7 @@
 use crate::dsp::{Smoother, pan_gains};
 use crate::effects::{Delay, EffectSettings, Effects};
 use crate::meter::StereoPeak;
-use crate::plugin::{MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
+use crate::plugin::{Events, MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
 
 /// Constante de temps du lissage des gains.
 pub(crate) const GAIN_SMOOTHING_SECONDS: f32 = 0.01;
@@ -151,7 +151,7 @@ impl Channel {
     ) -> Option<Activity> {
         if self.has_plugins() {
             for plugin in self.plugins.iter_mut().flatten() {
-                plugin.process(state, &[], left, right);
+                plugin.process(state, Events::default(), left, right);
             }
             fed = is_audible(left, right);
             self.sounding = fed;

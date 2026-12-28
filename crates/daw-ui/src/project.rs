@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use daw_core::effects::EffectSettings;
 use daw_core::synth::{self, SynthSettings};
 use daw_core::{
-    DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, Strip, dsp,
-    fade_curve,
+    ControlPoint, Controller, DEFAULT_TEMPO, MAX_BUSES, MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS,
+    MIN_TEMPO, Region, Strip, dsp, fade_curve,
 };
-use daw_io::MidiFile;
+use daw_io::{MidiFile, Performance};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
 use serde::{Deserialize, Serialize};
 
+use crate::curve::{Curve, Point};
 use crate::media::{LoadedAudio, file_name};
 
 /// En bas de course, un curseur de volume coupe complètement le son.
@@ -32,7 +33,8 @@ pub const MIN_NOTE_SECONDS: f64 = 0.01;
 const MAX_START_SECONDS: f64 = 86_400.0;
 
 /// 2 : fondus des clips. 3 : effets et bus. 4 : pistes MIDI. 5 : plugins.
-const FILE_VERSION: u32 = 5;
+/// 6 : contrôleurs MIDI.
+const FILE_VERSION: u32 = 6;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -88,6 +90,9 @@ pub struct Clip {
     /// Présent seulement pour un clip MIDI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<Note>>,
+    /// Molettes et contrôleurs d'un clip MIDI, un par contrôleur.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<Curve>,
     /// Position sur la timeline.
     pub start: f64,
     /// Début de la portion dans le fichier.
@@ -139,6 +144,58 @@ impl Clip {
                     velocity: note.velocity,
                 }
             })
+    }
+
+    /// Clip MIDI vide, de longueur nulle.
+    fn midi(id: u64, start: f64) -> Self {
+        Self {
+            id,
+            source: PathBuf::new(),
+            notes: Some(Vec::new()),
+            curves: Vec::new(),
+            start,
+            offset: 0.0,
+            length: 0.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+        }
+    }
+
+    pub fn curve(&self, controller: Controller) -> Option<&Curve> {
+        let mut curves = self.curves.iter();
+        curves.find(|curve| curve.controller == controller)
+    }
+
+    /// Courbe d'un contrôleur, créée vide au besoin.
+    pub fn curve_mut(&mut self, controller: Controller) -> &mut Curve {
+        let found = self
+            .curves
+            .iter()
+            .position(|curve| curve.controller == controller);
+        let index = found.unwrap_or_else(|| {
+            self.curves.push(Curve::new(controller));
+            self.curves.len() - 1
+        });
+        &mut self.curves[index]
+    }
+
+    /// Cale le début des notes sur un pas de grille, compté depuis le début du
+    /// projet. Leur durée ne change pas. `chosen` : rangs des notes, ou toutes.
+    pub fn quantize(&mut self, step: f64, chosen: impl Fn(usize) -> bool) {
+        let shift = self.start - self.offset;
+        let heard = self.start - 1.0e-6..self.end() - 1.0e-6;
+        for (index, note) in self.notes.iter_mut().flatten().enumerate() {
+            if chosen(index) {
+                let old = note.start + shift;
+                let mut time = (old / step).round() * step;
+                if heard.contains(&old) && !heard.contains(&time) {
+                    // Une note audible ne doit pas sortir du clip.
+                    let inward = if time > old { time - step } else { time + step };
+                    time = if heard.contains(&inward) { inward } else { old };
+                }
+                note.start = (time - shift).max(0.0);
+            }
+        }
     }
 
     /// Allonge un clip MIDI jusqu'à la mesure qui contient `end`, compté depuis le
@@ -212,6 +269,53 @@ pub struct Track {
 }
 
 impl Track {
+    /// Courbes des contrôleurs, telles que l'instrument doit les suivre. Chaque clip
+    /// ne règne que sur sa durée : à sa fin, ses contrôleurs reviennent au repos.
+    pub fn placed_controls(&self, sample_rate: u32) -> Vec<ControlPoint> {
+        let frames = |seconds: f64| (seconds * f64::from(sample_rate)).round() as u64;
+        let clips = || self.clips.iter().filter(|clip| clip.is_midi());
+        let mut placed = Vec::new();
+        // D'abord les retours au repos : à instant égal, un clip qui commence gagne.
+        for clip in clips() {
+            for curve in &clip.curves {
+                let end = clip.end();
+                let continued = clips().any(|other| {
+                    other.start <= end
+                        && end < other.end()
+                        && other.id != clip.id
+                        && other.curve(curve.controller).is_some()
+                });
+                if !continued && !curve.points.is_empty() {
+                    placed.push(ControlPoint {
+                        time: frames(end),
+                        controller: curve.controller,
+                        value: curve.controller.rest(),
+                    });
+                }
+            }
+        }
+        for clip in clips() {
+            let shift = clip.start - clip.offset;
+            let to = clip.offset + clip.length - 1.0e-6;
+            for curve in clip.curves.iter().filter(|curve| !curve.points.is_empty()) {
+                let controller = curve.controller;
+                placed.push(ControlPoint {
+                    time: frames(clip.start),
+                    controller,
+                    value: curve.value_at(clip.offset),
+                });
+                let inside = curve.points.iter();
+                let inside = inside.filter(|point| point.time > clip.offset && point.time < to);
+                placed.extend(inside.map(|point| ControlPoint {
+                    time: frames(point.time + shift),
+                    controller,
+                    value: point.value,
+                }));
+            }
+        }
+        placed
+    }
+
     pub fn is_midi(&self) -> bool {
         self.instrument.is_some()
     }
@@ -351,6 +455,54 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(partial);
         error.to_string()
     })
+}
+
+/// Range ce qui est joué dans les clips d'une piste.
+struct Placement {
+    next_id: u64,
+    /// Durée d'une mesure.
+    bar: f64,
+    /// Clip créé pour cette prise : il s'allonge jusqu'au clip suivant.
+    created: Option<usize>,
+}
+
+impl Placement {
+    /// Rang du clip qui reçoit ce qui dure de `start` à `end`, allongé pour le
+    /// contenir. En crée un s'il le faut.
+    fn clip_for(&mut self, clips: &mut Vec<Clip>, start: f64, end: f64) -> usize {
+        let holds = |clip: &Clip| start >= clip.start - 1.0e-6 && start < clip.end() - 1.0e-6;
+        let earlier = clips.iter().map(|clip| clip.start);
+        let latest = earlier.filter(|other| *other <= start).fold(0.0, f64::max);
+        let index = clips
+            .iter()
+            .position(holds)
+            .or_else(|| self.created.filter(|index| clips[*index].start >= latest))
+            .unwrap_or_else(|| {
+                let ends = clips.iter().map(Clip::end);
+                let free = ends
+                    .filter(|end| *end <= start + 1.0e-6)
+                    .fold(0.0, f64::max);
+                let first_bar = (start / self.bar + 1.0e-6).floor() * self.bar;
+                clips.push(Clip::midi(self.next_id, first_bar.max(free)));
+                self.next_id += 1;
+                self.created = Some(clips.len() - 1);
+                clips.len() - 1
+            });
+        // Un geste sans durée doit quand même tomber dans le clip.
+        let end = end.max(start + MIN_CLIP_SECONDS);
+        let starts = clips.iter().map(|clip| clip.start);
+        let clip_end = clips[index].end();
+        let next = starts
+            .filter(|start| *start > clips[index].start && *start >= clip_end - 1.0e-6)
+            .fold(f64::INFINITY, f64::min);
+        let clip = &mut clips[index];
+        if end > clip_end + 1.0e-6 {
+            // Mesure entière, sans mordre sur le clip suivant plus que la note.
+            let rounded = (end / self.bar - 1.0e-6).ceil() * self.bar;
+            clip.length = rounded.min(next).max(end) - clip.start;
+        }
+        index
+    }
 }
 
 impl Project {
@@ -573,85 +725,74 @@ impl Project {
             return None;
         }
         track.clips.push(Clip {
-            id,
-            source: PathBuf::new(),
-            notes: Some(Vec::new()),
-            start,
-            offset: 0.0,
             length,
-            fade_in: 0.0,
-            fade_out: 0.0,
+            ..Clip::midi(id, start)
         });
         Some(id)
     }
 
-    /// Ajoute des notes jouées, triées, datées depuis le début du projet. Elles vont
-    /// dans le clip qui se trouve là, sinon dans un nouveau. Renvoie les clips touchés.
-    pub fn record_notes(
-        &mut self,
-        track: usize,
-        notes: impl IntoIterator<Item = Note>,
-    ) -> Selection {
+    /// Ajoute ce qui vient d'être joué, daté depuis le début du projet, au clip qui se
+    /// trouve là, sinon à un nouveau. Une molette rejouée remplace son ancien
+    /// mouvement. Renvoie les clips touchés.
+    pub fn record(&mut self, track: usize, played: &Performance) -> Selection {
         let mut touched = Selection::new();
-        let mut next_id = self.next_id();
+        let next_id = self.next_id();
         let bar = 240.0 / f64::from(self.tempo);
         let Some(track) = self.tracks.get_mut(track).filter(|track| track.is_midi()) else {
             return touched;
         };
-        // Clip créé pour cette prise : il s'allonge jusqu'au clip suivant.
-        let mut created: Option<usize> = None;
-        for note in notes {
-            let clips = &mut track.clips;
-            let holds =
-                |clip: &Clip| note.start >= clip.start - 1.0e-6 && note.start < clip.end() - 1.0e-6;
-            let earlier = clips.iter().map(|clip| clip.start);
-            let latest = earlier
-                .filter(|start| *start <= note.start)
-                .fold(0.0, f64::max);
-            let index = clips
-                .iter()
-                .position(holds)
-                .or_else(|| created.filter(|index| clips[*index].start >= latest))
-                .unwrap_or_else(|| {
-                    let ends = clips.iter().map(Clip::end);
-                    let free = ends
-                        .filter(|end| *end <= note.start + 1.0e-6)
-                        .fold(0.0, f64::max);
-                    let first_bar = (note.start / bar + 1.0e-6).floor() * bar;
-                    clips.push(Clip {
-                        id: next_id,
-                        source: PathBuf::new(),
-                        notes: Some(Vec::new()),
-                        start: first_bar.max(free),
-                        offset: 0.0,
-                        length: 0.0,
-                        fade_in: 0.0,
-                        fade_out: 0.0,
-                    });
-                    next_id += 1;
-                    created = Some(clips.len() - 1);
-                    clips.len() - 1
+        let clips = &mut track.clips;
+        let mut place = Placement {
+            next_id,
+            bar,
+            created: None,
+        };
+        let mut notes = played.notes.iter().peekable();
+        let mut controls = played.controls.iter().peekable();
+        let mut gestures: Vec<(usize, Curve)> = Vec::new();
+        loop {
+            // Dans l'ordre du temps, pour que les clips créés se suivent.
+            let next_note = notes.peek().map(|note| note.start);
+            let next_control = controls.peek().map(|control| control.time);
+            let index = if let Some(time) = next_control
+                && next_note.is_none_or(|start| time < start)
+            {
+                let Some(control) = controls.next() else {
+                    break;
+                };
+                let index = place.clip_for(clips, time, time);
+                let known = gestures.iter().position(|(clip, curve)| {
+                    *clip == index && curve.controller == control.controller
                 });
-            let length = note.length.max(MIN_NOTE_SECONDS);
-            let end = note.start + length;
-            let starts = clips.iter().map(|clip| clip.start);
-            let clip_end = clips[index].end();
-            let next = starts
-                .filter(|start| *start > clips[index].start && *start >= clip_end - 1.0e-6)
-                .fold(f64::INFINITY, f64::min);
-            let clip = &mut clips[index];
-            if end > clip_end + 1.0e-6 {
-                // Mesure entière, sans mordre sur le clip suivant plus que la note.
-                let rounded = (end / bar - 1.0e-6).ceil() * bar;
-                clip.length = rounded.min(next).max(end) - clip.start;
-            }
-            let start = (note.start - clip.start).max(0.0) + clip.offset;
-            clip.notes.get_or_insert_default().push(Note {
-                start,
-                length,
-                ..note
-            });
-            touched.insert(clip.id);
+                let gesture = known.unwrap_or_else(|| {
+                    gestures.push((index, Curve::new(control.controller)));
+                    gestures.len() - 1
+                });
+                gestures[gesture].1.points.push(Point {
+                    time: (time - clips[index].start).max(0.0) + clips[index].offset,
+                    value: control.value,
+                });
+                index
+            } else if let Some(note) = notes.next() {
+                let length = note.length.max(MIN_NOTE_SECONDS);
+                let index = place.clip_for(clips, note.start, note.start + length);
+                let clip = &mut clips[index];
+                let start = (note.start - clip.start).max(0.0) + clip.offset;
+                clip.notes.get_or_insert_default().push(Note {
+                    start,
+                    length,
+                    pitch: note.pitch,
+                    velocity: note.velocity,
+                });
+                index
+            } else {
+                break;
+            };
+            touched.insert(clips[index].id);
+        }
+        for (index, gesture) in gestures {
+            let curve = clips[index].curve_mut(gesture.controller);
+            curve.replace(gesture.points);
         }
         touched
     }
@@ -682,15 +823,18 @@ impl Project {
                 .collect();
             let end = notes.iter().map(Note::end).fold(0.0, f64::max);
             let mut clip = Clip {
-                id: self.next_id(),
-                source: PathBuf::new(),
                 notes: Some(notes),
-                start: 0.0,
-                offset: 0.0,
-                length: 0.0,
-                fade_in: 0.0,
-                fade_out: 0.0,
+                ..Clip::midi(self.next_id(), 0.0)
             };
+            for control in &source.controls {
+                let time = control.time * beat;
+                if time <= MAX_START_SECONDS {
+                    clip.curve_mut(control.controller).points.push(Point {
+                        time,
+                        value: control.value,
+                    });
+                }
+            }
             clip.cover(end, self.tempo);
             self.add_midi_track();
             if let Some(track) = self.tracks.last_mut() {
@@ -718,6 +862,9 @@ impl Project {
             for note in clip.notes.iter_mut().flatten() {
                 note.start *= ratio;
                 note.length *= ratio;
+            }
+            for point in clip.curves.iter_mut().flat_map(|curve| &mut curve.points) {
+                point.time *= ratio;
             }
         }
     }
@@ -879,6 +1026,13 @@ impl Project {
                     (clip.fade_in, clip.fade_out) = (0.0, 0.0);
                 } else {
                     clip.source = folder.join(&clip.source);
+                    clip.curves.clear();
+                }
+                clip.curves.retain(|curve| curve.controller.is_valid());
+                clip.curves.sort_by_key(|curve| curve.controller);
+                clip.curves.dedup_by_key(|curve| curve.controller);
+                for curve in &mut clip.curves {
+                    curve.sanitize(MAX_START_SECONDS);
                 }
                 for note in clip.notes.iter_mut().flatten() {
                     note.start = note.start.clamp(0.0, MAX_START_SECONDS);
@@ -907,6 +1061,7 @@ pub mod tests {
             id,
             source: PathBuf::from("clip.wav"),
             notes: None,
+            curves: Vec::new(),
             start,
             offset: 0.0,
             length,
@@ -1116,6 +1271,109 @@ pub mod tests {
             .collect()
     }
 
+    fn performed(notes: &[Note]) -> Performance {
+        let notes = notes.iter().map(|note| daw_io::RecordedNote {
+            start: note.start,
+            length: note.length,
+            pitch: note.pitch,
+            velocity: note.velocity,
+        });
+        Performance {
+            notes: notes.collect(),
+            controls: Vec::new(),
+        }
+    }
+
+    /// (échantillon, valeur) de la molette de hauteur de la première piste.
+    fn bends(project: &Project) -> Vec<(u64, f32)> {
+        let playlist = project.tracks[0].placed_controls(48_000);
+        let mut points: Vec<_> = playlist
+            .iter()
+            .filter(|point| point.controller == Controller::PITCH_BEND)
+            .map(|point| (point.time, point.value))
+            .collect();
+        points.sort_by_key(|point| point.0);
+        points
+    }
+
+    #[test]
+    fn a_recorded_gesture_follows_its_clip() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        let mut played = performed(&[note(2.5, 0.25, 60)]);
+        played.controls = [(2.25, 0.5), (3.0, 1.0), (4.5, -1.0)]
+            .map(|(time, value)| daw_io::RecordedControl {
+                time,
+                controller: Controller::PITCH_BEND,
+                value,
+            })
+            .to_vec();
+        assert_eq!(project.record(0, &played).len(), 1);
+        assert_eq!(clips(&project), [(2.0, 6.0, 1)]);
+        let expected = [
+            (96_000, 0.0),
+            (108_000, 0.5),
+            (144_000, 1.0),
+            (216_000, -1.0),
+            (288_000, 0.0),
+        ];
+        assert_eq!(bends(&project), expected);
+
+        // Coupé en plein geste : la suite garde la valeur atteinte, sans retour au
+        // repos entre les deux.
+        project.split_at(3.5, &Selection::new());
+        let split = bends(&project);
+        assert_eq!(split.len(), 6);
+        assert!(split.contains(&(168_000, 1.0)));
+
+        // Rejoué par-dessus : seul ce passage change.
+        played.notes.clear();
+        played.controls.truncate(1);
+        played.controls[0].time = 3.0;
+        played.controls[0].value = -0.5;
+        project.record(0, &played);
+        assert!(bends(&project).contains(&(144_000, -0.5)));
+        assert!(!bends(&project).contains(&(144_000, 1.0)));
+
+        // Au double du tempo, tout arrive deux fois plus tôt.
+        project.set_tempo(240.0);
+        assert!(bends(&project).contains(&(54_000, 0.5)));
+
+        let saved = project.to_json().unwrap();
+        let mut reopened = Project::from_json(saved).unwrap();
+        for (clip, original) in reopened.tracks[0]
+            .clips
+            .iter_mut()
+            .zip(&project.tracks[0].clips)
+        {
+            clip.id = original.id;
+        }
+        assert_eq!(reopened, project);
+    }
+
+    #[test]
+    fn quantizing_moves_starts_to_the_project_grid() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        project.record(
+            0,
+            &performed(&[note(2.13, 0.2, 60), note(2.49, 0.2, 62), note(2.9, 0.2, 64)]),
+        );
+        let clip = &mut project.tracks[0].clips[0];
+        // Un clip rogné ne décale pas la grille.
+        clip.start += 0.1;
+        clip.offset += 0.1;
+        clip.quantize(0.25, |index| index != 2);
+        let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
+        assert_eq!(starts, [108_000, 120_000, 139_200]);
+        // Près de la fin du clip, vers l'intérieur plutôt que dehors.
+        let clip = &mut project.tracks[0].clips[0];
+        clip.length = 0.85;
+        clip.quantize(0.25, |_| true);
+        let starts: Vec<_> = played(&project).iter().map(|note| note.0).collect();
+        assert_eq!(starts, [108_000, 120_000, 132_000]);
+    }
+
     #[test]
     fn a_recorded_phrase_is_played_back_as_it_was() {
         // Une mesure dure 2 s.
@@ -1127,7 +1385,7 @@ pub mod tests {
             note(3.9, 0.001, 67),
             note(9.0, 3.5, 72),
         ];
-        let touched = project.record_notes(0, phrase);
+        let touched = project.record(0, &performed(&phrase));
         assert_eq!(touched.len(), 1);
         assert_eq!(clips(&project), [(2.0, 14.0, 4)]);
         assert_eq!(
@@ -1158,7 +1416,7 @@ pub mod tests {
             note(7.5, 0.2, 54),
             note(8.5, 0.2, 55),
         ];
-        let touched = project.record_notes(0, phrase);
+        let touched = project.record(0, &performed(&phrase));
         assert_eq!(touched.len(), 5);
         assert_eq!(
             clips(&project),
@@ -1178,7 +1436,7 @@ pub mod tests {
         assert!(placed.map(|(start, _, pitch)| (start, pitch)).eq(expected));
         // Une piste audio refuse les notes.
         project.add_track();
-        assert!(project.record_notes(1, phrase).is_empty());
+        assert!(project.record(1, &performed(&phrase)).is_empty());
     }
 
     #[test]
@@ -1191,6 +1449,11 @@ pub mod tests {
                 length: 2.0,
                 pitch: 60,
                 velocity: 1.0,
+            }],
+            controls: vec![daw_io::MidiControl {
+                time: 5.0,
+                controller: Controller::PITCH_BEND,
+                value: 0.25,
             }],
         };
         let mut file = MidiFile {
@@ -1205,6 +1468,7 @@ pub mod tests {
         assert!(names.eq(["Piano", "chanson (percussions)"]));
         assert_eq!(clips(&project), [(0.0, 8.0, 1)]);
         assert_eq!(played(&project), [(192_000, 96_000, 60)]);
+        assert!(bends(&project).contains(&(240_000, 0.25)));
 
         // Ajouté à un projet qui a déjà son tempo : les notes le suivent.
         file.tempo = Some(120.0);

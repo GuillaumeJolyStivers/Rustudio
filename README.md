@@ -12,12 +12,13 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Timeline** : 16 pistes, déplacer, rogner, couper, dupliquer, fondus, boucle,
   annulation sur 200 étapes.
 - **Audio** : import WAV, MP3 et FLAC. Les longs fichiers sont lus depuis le disque.
-- **Enregistrement** : micro, avec mesure et compensation de la latence, et écoute à travers
-  la piste armée.
+- **Enregistrement** : micro, avec mesure et compensation de la latence, écoute à travers
+  la piste armée, et décompte d'une mesure.
 - **Périphériques** : choix de la sortie, de l'entrée, de ses canaux et du tampon, sans
   redémarrer.
 - **MIDI** : éditeur de notes, synthétiseur intégré à 16 voix, jeu et enregistrement au
-  clavier, import de fichiers `.mid`.
+  clavier, import de fichiers `.mid`. Molette de hauteur, modulation et contrôleurs
+  enregistrés, puis dessinés sous les notes. Quantification.
 - **Mixage** : volume, panoramique, muet, solo, 4 bus et leurs départs, égaliseur et
   compresseur par tranche.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du
@@ -59,6 +60,7 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | R | Enregistrer sur la piste armée |
 | L / Ctrl+L | Activer la boucle / boucler sur la sélection |
 | M | Métronome |
+| Q | Quantifier les notes sur la grille |
 | S | Scinder à la tête de lecture |
 | Ctrl+D | Dupliquer |
 | Suppr | Supprimer |

@@ -10,6 +10,7 @@
 
 mod channel;
 mod clip;
+mod control;
 mod disk;
 pub mod dsp;
 pub mod effects;
@@ -27,6 +28,9 @@ mod track;
 mod transport;
 
 pub use clip::AudioClip;
+pub use control::{
+    BEND_SEMITONES, ControlEvent, ControlPoint, ControlValues, Controller, controls_at_rest,
+};
 pub use disk::SampleSource;
 pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
@@ -37,5 +41,7 @@ pub use meter::{MeterFrame, StereoPeak};
 pub use monitor::{MonitorInput, MonitorSource, monitor};
 pub use offline::render_offline;
 pub use playlist::{Playlist, Region, fade_curve};
-pub use plugin::{MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin};
+pub use plugin::{
+    Events, MAX_BLOCK, MAX_PLUGIN_LATENCY, MAX_PLUGINS, NoteEvent, PlayState, Plugin,
+};
 pub use transport::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO, MusicalPosition};

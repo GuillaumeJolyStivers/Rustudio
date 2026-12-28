@@ -10,14 +10,16 @@ use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::id::clap_id;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::process::{CLAP_PROCESS_ERROR, clap_process};
-use daw_core::{MAX_BLOCK, NoteEvent, PlayState, Plugin};
+use daw_core::{
+    BEND_SEMITONES, ControlEvent, Controller, Events, MAX_BLOCK, NoteEvent, PlayState, Plugin,
+};
 use rtrb::Consumer;
 
 use crate::host::Host;
 
 /// Réglages transmis par bloc ; le reste attend le suivant.
 const PARAMS_PER_BLOCK: usize = 64;
-const EVENT_CAPACITY: usize = 512;
+const EVENT_CAPACITY: usize = 1024;
 const BEATS_PER_BAR: f64 = 4.0;
 
 #[derive(Clone, Copy)]
@@ -26,6 +28,7 @@ pub(crate) union Event {
     header: clap_event_header,
     note: clap_event_note,
     midi: clap_event_midi,
+    expression: clap_event_note_expression,
     param: clap_event_param_value,
 }
 
@@ -54,19 +57,70 @@ pub(crate) fn param_event(id: clap_id, value: f64) -> Event {
     }
 }
 
+fn midi_event(time: u32, data: [u8; 3]) -> Event {
+    Event {
+        midi: clap_event_midi {
+            header: header::<clap_event_midi>(time, CLAP_EVENT_MIDI),
+            port_index: 0,
+            data,
+        },
+    }
+}
+
+/// Le message qu'un clavier enverrait, à l'unité près.
+fn control_event(event: &ControlEvent) -> Event {
+    let data = match event.controller.number() {
+        Some(number) => [0xb0, number, (event.value * 127.0).round() as u8],
+        None => {
+            let bend = (8_192.0 + event.value * 8_192.0).round().min(16_383.0) as u16;
+            [0xe0, (bend & 0x7f) as u8, (bend >> 7) as u8]
+        }
+    };
+    midi_event(event.time, data)
+}
+
+/// Contrôleurs traduits pour un plugin qui ne connaît pas le MIDI.
+const EXPRESSIONS: [(Controller, clap_note_expression); 6] = [
+    (Controller::PITCH_BEND, CLAP_NOTE_EXPRESSION_TUNING),
+    (Controller::MODULATION, CLAP_NOTE_EXPRESSION_VIBRATO),
+    (Controller::VOLUME, CLAP_NOTE_EXPRESSION_VOLUME),
+    (Controller::PAN, CLAP_NOTE_EXPRESSION_PAN),
+    (Controller::EXPRESSION, CLAP_NOTE_EXPRESSION_EXPRESSION),
+    (Controller::BRIGHTNESS, CLAP_NOTE_EXPRESSION_BRIGHTNESS),
+];
+
+/// `note` : identifiant et hauteur ; `None` pour toutes les notes en cours.
+fn expression_event(time: u32, rank: usize, value: f32, note: Option<(i32, u8)>) -> Event {
+    let (controller, expression_id) = EXPRESSIONS[rank];
+    let value = match controller {
+        // En demi-tons.
+        Controller::PITCH_BEND => value * BEND_SEMITONES,
+        // Un gain, neutre au repos.
+        Controller::VOLUME => (value / controller.rest()).powi(2),
+        // Le centre du MIDI, 64 sur 127, tombe au milieu.
+        Controller::PAN | Controller::BRIGHTNESS => (value * 127.0 / 128.0).min(1.0),
+        _ => value,
+    };
+    Event {
+        expression: clap_event_note_expression {
+            header: header::<clap_event_note_expression>(time, CLAP_EVENT_NOTE_EXPRESSION),
+            expression_id,
+            note_id: note.map_or(-1, |(id, _)| id),
+            port_index: 0,
+            channel: 0,
+            key: note.map_or(-1, |(_, pitch)| i16::from(pitch)),
+            value: f64::from(value),
+        },
+    }
+}
+
 fn note_event(note: &NoteEvent, midi: bool) -> Event {
     if midi {
         let (status, velocity) = match note.velocity {
             Some(velocity) => (0x90, (velocity * 127.0).round().clamp(1.0, 127.0) as u8),
             None => (0x80, 0),
         };
-        return Event {
-            midi: clap_event_midi {
-                header: header::<clap_event_midi>(note.time, CLAP_EVENT_MIDI),
-                port_index: 0,
-                data: [status, note.pitch, velocity],
-            },
-        };
+        return midi_event(note.time, [status, note.pitch, velocity]);
     }
     let type_ = match note.velocity {
         Some(_) => CLAP_EVENT_NOTE_ON,
@@ -206,8 +260,10 @@ pub(crate) struct Layout {
     pub main_input: Option<usize>,
     pub outputs: Vec<u32>,
     pub main_output: Option<usize>,
-    /// Le plugin ne comprend les notes qu'en MIDI.
-    pub midi: bool,
+    /// Le plugin reçoit les notes en MIDI plutôt qu'en événements CLAP.
+    pub midi_notes: bool,
+    /// Les contrôleurs, de même.
+    pub midi_controls: bool,
     pub latency: usize,
     pub sample_rate: u32,
 }
@@ -219,6 +275,9 @@ pub(crate) struct Processor {
     inputs: Ports,
     outputs: Ports,
     events: Vec<Event>,
+    /// Valeur de chaque contrôleur de `EXPRESSIONS`, à redire à chaque note : une
+    /// expression ne vaut que pour les notes en cours.
+    expressions: [f32; EXPRESSIONS.len()],
     params: Consumer<(clap_id, f64)>,
     steady_time: i64,
     started: bool,
@@ -246,6 +305,7 @@ impl Processor {
             outputs: Ports::new(&layout.outputs, layout.main_output),
             layout,
             events: Vec::with_capacity(EVENT_CAPACITY),
+            expressions: EXPRESSIONS.map(|(controller, _)| controller.rest()),
             params,
             steady_time: 0,
             started: false,
@@ -298,7 +358,52 @@ impl Processor {
         }
     }
 
-    fn run(&mut self, state: &PlayState, notes: &[NoteEvent], left: &mut [f32], right: &mut [f32]) {
+    /// Ajoute les événements du bloc, par ordre de temps.
+    fn fill_events(&mut self, events: Events) {
+        let mut controls = events.controls.iter().peekable();
+        for note in events.notes {
+            while let Some(event) = controls.next_if(|event| event.time <= note.time) {
+                self.push_control(event);
+            }
+            self.push(note_event(note, self.layout.midi_notes));
+            if note.velocity.is_none() || self.layout.midi_controls {
+                continue;
+            }
+            for rank in 0..EXPRESSIONS.len() {
+                let value = self.expressions[rank];
+                if value != EXPRESSIONS[rank].0.rest() {
+                    let note_key = Some((note.id, note.pitch));
+                    self.push(expression_event(note.time, rank, value, note_key));
+                }
+            }
+        }
+        for event in controls {
+            self.push_control(event);
+        }
+    }
+
+    fn push_control(&mut self, event: &ControlEvent) {
+        if self.layout.midi_controls {
+            self.push(control_event(event));
+            return;
+        }
+        let known = EXPRESSIONS
+            .iter()
+            .position(|(controller, _)| *controller == event.controller);
+        if let Some(rank) = known {
+            self.expressions[rank] = event.value;
+            self.push(expression_event(event.time, rank, event.value, None));
+        }
+    }
+
+    /// Ne dépasse jamais la place réservée : pas d'allocation.
+    fn push(&mut self, event: Event) {
+        if self.events.len() < EVENT_CAPACITY {
+            self.events.push(event);
+        }
+    }
+
+    fn run(&mut self, state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]) {
         if !self.started {
             self.start();
         }
@@ -312,10 +417,7 @@ impl Processor {
             };
             self.events.push(param_event(id, value));
         }
-        let room = EVENT_CAPACITY - self.events.len();
-        let midi = self.layout.midi;
-        let notes = notes.iter().take(room);
-        self.events.extend(notes.map(|note| note_event(note, midi)));
+        self.fill_events(events);
 
         self.fill_inputs(left, right);
         self.outputs.clear();
@@ -351,19 +453,13 @@ impl Plugin for Processor {
         self.layout.latency
     }
 
-    fn process(
-        &mut self,
-        state: &PlayState,
-        notes: &[NoteEvent],
-        left: &mut [f32],
-        right: &mut [f32],
-    ) {
+    fn process(&mut self, state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]) {
         let frames = left.len().min(right.len()).min(MAX_BLOCK);
         if frames > 0 {
             let host = Arc::as_ptr(&self.host);
             // SAFETY: `self.host` garde l'hôte en vie pendant l'appel.
             unsafe { &*host }.on_audio_thread(|| {
-                self.run(state, notes, &mut left[..frames], &mut right[..frames])
+                self.run(state, events, &mut left[..frames], &mut right[..frames])
             });
         }
     }

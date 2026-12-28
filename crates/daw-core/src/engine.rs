@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::channel::{Channel, GAIN_SMOOTHING_SECONDS};
+use crate::control::controls_at_rest;
 use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
-use crate::live::{LiveInput, LiveOutput, live};
+use crate::live::{LiveEvent, LiveInput, LiveOutput, live};
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::monitor::MonitorSource;
@@ -59,6 +60,9 @@ pub enum Command {
     /// Pendant un enregistrement, la lecture ignore la boucle et continue après
     /// la fin du contenu.
     SetRecording(bool),
+    /// Le prochain `Play` attend ce nombre de temps, battus par le métronome même
+    /// s'il est coupé. `Pause` annule.
+    CountIn(u32),
     /// Remplace tout le contenu d'une piste.
     SetPlaylist {
         track: usize,
@@ -177,6 +181,7 @@ pub(crate) struct Shared {
     pub(crate) playhead: AtomicU64,
     end: AtomicU64,
     tempo: AtomicU32,
+    counting: AtomicU64,
     disk_waits: AtomicU32,
 }
 
@@ -187,6 +192,8 @@ pub struct TransportSnapshot {
     /// Fin du contenu ou de la boucle ; 0 : rien à lire.
     pub end: u64,
     pub tempo: f32,
+    /// Échantillons avant la fin du décompte ; 0 : aucun décompte.
+    pub counting: u64,
 }
 
 /// La file de commandes est saturée : le thread audio ne tourne probablement plus.
@@ -225,6 +232,7 @@ pub(crate) fn build(
         playhead: AtomicU64::new(0),
         end: AtomicU64::new(0),
         tempo: AtomicU32::new(DEFAULT_TEMPO.to_bits()),
+        counting: AtomicU64::new(0),
         disk_waits: AtomicU32::new(0),
     });
     let rate = sample_rate as f32;
@@ -240,6 +248,7 @@ pub(crate) fn build(
         live: Some(live_input),
     };
     let processor = AudioProcessor {
+        sample_rate,
         commands: command_rx,
         live: live_output,
         monitor: None,
@@ -314,6 +323,7 @@ impl EngineHandle {
             playhead: self.shared.playhead.load(Ordering::Relaxed),
             end: self.shared.end.load(Ordering::Relaxed),
             tempo: f32::from_bits(self.shared.tempo.load(Ordering::Relaxed)),
+            counting: self.shared.counting.load(Ordering::Relaxed),
         }
     }
 
@@ -367,6 +377,7 @@ impl StageLatency {
 
 /// Moitié temps réel du moteur, à déplacer dans le callback audio.
 pub struct AudioProcessor {
+    sample_rate: u32,
     commands: Consumer<Command>,
     live: LiveOutput,
     monitor: Option<Box<MonitorSource>>,
@@ -425,7 +436,8 @@ impl AudioProcessor {
 
     /// Position entendue à la fin du dernier bloc rendu, si la lecture avance.
     pub fn playing_position(&self) -> Option<u64> {
-        (self.transport.is_playing() && !self.transport.is_starved())
+        let advancing = self.transport.is_playing() && self.transport.counting() == 0;
+        (advancing && !self.transport.is_starved())
             .then(|| self.transport.playhead().checked_sub(self.latency() as u64))
             .flatten()
     }
@@ -478,7 +490,9 @@ impl AudioProcessor {
         if self.transport.is_silent() {
             // Rien n'entre dans le mixeur : les réglages s'appliquent sans
             // transition, sauf là où un effet s'éteint encore.
-            self.metronome.silence();
+            if self.transport.counting() == 0 {
+                self.metronome.silence();
+            }
             self.tracks.iter_mut().for_each(Track::settle);
             self.buses.iter_mut().for_each(Channel::settle);
             if !self.is_ringing() {
@@ -494,8 +508,17 @@ impl AudioProcessor {
             listening.then(|| [&in_left[range.clone()], &in_right[range]])
         };
 
-        // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut rest = (&mut left[..], &mut right[..]);
+        let (counted, beat) = self.transport.count(total);
+        if counted > 0 {
+            let input = input(total, counted);
+            let (left, next_left) = rest.0.split_at_mut(counted);
+            let (right, next_right) = rest.1.split_at_mut(counted);
+            self.render_segment(None, Some(beat), input, left, right);
+            self.quiet_frames = self.quiet_frames.saturating_add(counted);
+            rest = (next_left, next_right);
+        }
+        // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut audible = self.transport.audible_frames(rest.0.len());
         while audible > 0 {
             let (frames, seam) = self.transport.next_segment(audible);
@@ -510,7 +533,7 @@ impl AudioProcessor {
                 seam,
                 fades,
             };
-            self.render_segment(Some(source), input, left, right);
+            self.render_segment(Some(source), None, input, left, right);
             self.quiet_frames = 0;
             self.transport.advance(frames, self.content_end);
             rest = (next_left, next_right);
@@ -519,7 +542,7 @@ impl AudioProcessor {
         }
         if !rest.0.is_empty() {
             let frames = rest.0.len();
-            self.render_segment(None, input(frames, frames), rest.0, rest.1);
+            self.render_segment(None, None, input(frames, frames), rest.0, rest.1);
             self.quiet_frames = self.quiet_frames.saturating_add(frames);
         }
 
@@ -551,16 +574,19 @@ impl AudioProcessor {
     }
 
     /// Rend un morceau d'un seul tenant. Sans `source`, la timeline est muette et
-    /// seule la fin des effets s'entend.
+    /// seule la fin des effets s'entend, avec le métronome du décompte s'il en est à
+    /// la position `count_in`.
     fn render_segment(
         &mut self,
         source: Option<Source>,
+        count_in: Option<u64>,
         input: Option<[&[f32]; 2]>,
         left: &mut [f32],
         right: &mut [f32],
     ) {
         let frames = left.len();
-        if source.is_none() && input.is_none() && !self.is_ringing() {
+        let silent = source.is_none() && count_in.is_none() && input.is_none();
+        if silent && !self.is_ringing() {
             left.fill(0.0);
             right.fill(0.0);
             return;
@@ -606,6 +632,11 @@ impl AudioProcessor {
                 .zip(source.fades)
             {
                 *click = self.metronome.next_sample(position, clicking) * fade;
+            }
+        } else if let Some(position) = count_in {
+            self.metronome.locate(position, self.transport.tempo());
+            for (click, position) in click_left.iter_mut().zip(position..) {
+                *click = self.metronome.next_sample(position, true);
             }
         }
         self.click_delay.process(click_left, click_right);
@@ -699,16 +730,28 @@ impl AudioProcessor {
         self.transport.set_ducked(false);
     }
 
-    /// Transmet les notes jouées en direct. Celles qui n'ont pas de piste sont
+    /// Transmet les notes et les molettes jouées en direct. Les notes sans piste sont
     /// perdues : elles ne doivent pas sonner plus tard.
     fn play_live(&mut self) {
         let mut started = 0_u128;
         for _ in 0..self.live.waiting() {
-            let Some(note) = self.live.peek() else {
+            let Some(event) = self.live.peek() else {
                 break;
             };
-            let key = 1_u128 << note.pitch;
-            if note.velocity.is_some() {
+            let track = self.live.track.and_then(|track| self.tracks.get_mut(track));
+            let (pitch, velocity) = match event {
+                LiveEvent::Note { pitch, velocity } => (pitch, velocity),
+                LiveEvent::Control { controller, value } => {
+                    self.live.pop();
+                    self.live.controls[controller.index()] = controller.clamp(value);
+                    if let Some(track) = track {
+                        track.set_control(controller, value);
+                    }
+                    continue;
+                }
+            };
+            let key = 1_u128 << pitch;
+            if velocity.is_some() {
                 started |= key;
             } else if started & key != 0 {
                 // Frappe plus courte qu'un bloc : finie tout de suite, elle ne
@@ -716,13 +759,13 @@ impl AudioProcessor {
                 break;
             }
             self.live.pop();
-            let Some(track) = self.live.track.and_then(|track| self.tracks.get_mut(track)) else {
+            let Some(track) = track else {
                 continue;
             };
-            self.live.held[usize::from(note.pitch)] = note.velocity.is_some();
-            match note.velocity {
-                Some(velocity) => track.play_note(note.pitch, velocity),
-                None => track.stop_note(note.pitch),
+            self.live.held[usize::from(pitch)] = velocity.is_some();
+            match velocity {
+                Some(velocity) => track.play_note(pitch, velocity),
+                None => track.stop_note(pitch),
             }
         }
     }
@@ -738,6 +781,11 @@ impl AudioProcessor {
                     old.stop_note(pitch);
                 }
             }
+            old.set_controls(&controls_at_rest());
+        }
+        // Les molettes n'ont pas bougé : leur position suit sur la nouvelle piste.
+        if let Some(new) = track.and_then(|track| self.tracks.get_mut(track)) {
+            new.set_controls(&self.live.controls);
         }
         self.live.held.fill(false);
         self.live.track = track;
@@ -764,6 +812,7 @@ impl AudioProcessor {
                 range.filter(|range| range.end.saturating_sub(range.start) >= MIN_LOOP_FRAMES),
             ),
             Command::SetRecording(recording) => self.transport.set_recording(recording),
+            Command::CountIn(beats) => self.transport.count_in(beats, self.sample_rate),
             Command::SetPlaylist { track, playlist } => {
                 let retired = match self.tracks.get_mut(track) {
                     Some(track) => track.replace_playlist(playlist),
@@ -932,5 +981,8 @@ impl AudioProcessor {
         shared
             .tempo
             .store(self.transport.tempo().to_bits(), Ordering::Relaxed);
+        shared
+            .counting
+            .store(self.transport.counting(), Ordering::Relaxed);
     }
 }

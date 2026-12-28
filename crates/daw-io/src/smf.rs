@@ -3,9 +3,9 @@
 use std::fmt;
 use std::path::Path;
 
-use daw_core::{DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO};
+use daw_core::{Controller, DEFAULT_TEMPO, MAX_TEMPO, MIN_TEMPO};
 
-use crate::keys::Keys;
+use crate::keys::{KeyEvent, Keys};
 
 /// Bien au-delà d'un vrai fichier MIDI.
 const MAX_BYTES: u64 = 64 << 20;
@@ -25,6 +25,14 @@ pub struct MidiNote {
     pub velocity: f32,
 }
 
+/// Molette ou contrôleur bougé, à un instant en noires.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MidiControl {
+    pub time: f64,
+    pub controller: Controller,
+    pub value: f32,
+}
+
 /// Notes d'un canal d'une piste du fichier.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MidiTrack {
@@ -32,6 +40,8 @@ pub struct MidiTrack {
     pub drums: bool,
     /// Triées par départ, jamais vides.
     pub notes: Vec<MidiNote>,
+    /// Dans l'ordre du fichier.
+    pub controls: Vec<MidiControl>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -241,6 +251,7 @@ fn read_track(
                 name: name.clone(),
                 drums: index == DRUMS,
                 notes: channel.notes,
+                controls: channel.controls,
             });
         }
     }
@@ -250,6 +261,7 @@ struct Channel {
     keys: Keys,
     held: [Option<(f64, f32)>; 128],
     notes: Vec<MidiNote>,
+    controls: Vec<MidiControl>,
 }
 
 impl Channel {
@@ -258,20 +270,29 @@ impl Channel {
             keys: Keys::new(),
             held: [None; 128],
             notes: Vec::new(),
+            controls: Vec::new(),
         }
     }
 
     fn receive(&mut self, message: &[u8], time: f64) {
         let (held, notes) = (&mut self.held, &mut self.notes);
-        self.keys.receive(message, |pitch, velocity| {
-            note(held, notes, time, pitch, velocity)
+        self.keys.receive(message, |event| match event {
+            KeyEvent::Note { pitch, velocity } => note(held, notes, time, pitch, velocity),
+            KeyEvent::Control { controller, value } => self.controls.push(MidiControl {
+                time,
+                controller,
+                value,
+            }),
         });
     }
 
     fn finish(&mut self, time: f64) {
         let (held, notes) = (&mut self.held, &mut self.notes);
-        self.keys
-            .reset(|pitch, velocity| note(held, notes, time, pitch, velocity));
+        self.keys.reset(|event| {
+            if let KeyEvent::Note { pitch, velocity } = event {
+                note(held, notes, time, pitch, velocity);
+            }
+        });
     }
 }
 
@@ -345,6 +366,9 @@ mod tests {
             &[0, 0x90, 60, 127],
             // État implicite ; vélocité nulle : fin de note.
             &[48, 64, 64],
+            &[0, 0xe0, 0, 96],
+            &[0, 0xb0, 1, 127],
+            &[0, 0x90, 70, 0],
             &[48, 60, 0],
             &[0, 0x99, 36, 100],
             // 200 divisions, sur deux octets. Notes jamais terminées.
@@ -370,6 +394,19 @@ mod tests {
             piano.notes,
             [note(0.0, 1.0, 60, 127), note(0.5, end - 0.5, 64, 64)]
         );
+        let control = |controller, value| MidiControl {
+            time: 0.5,
+            controller,
+            value,
+        };
+        assert_eq!(
+            piano.controls,
+            [
+                control(Controller::PITCH_BEND, 0.5),
+                control(Controller::MODULATION, 1.0)
+            ]
+        );
+        assert!(drums.controls.is_empty());
         assert_eq!(drums.notes, [note(1.0, end - 1.0, 36, 100)]);
     }
 

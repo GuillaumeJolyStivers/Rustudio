@@ -1,4 +1,5 @@
-//! Deux plugins CLAP minimaux : un instrument et un effet. Ils vérifient que
+//! Trois plugins CLAP minimaux : un instrument, un effet, et le même instrument qui
+//! comprend aussi le MIDI. Ils vérifient que
 //! l'hôte respecte les règles de CLAP et comptent ses fautes dans un paramètre en
 //! lecture seule.
 
@@ -70,9 +71,18 @@ const fn descriptor(
     }
 }
 
-static DESCRIPTORS: [clap_plugin_descriptor; 2] = [
+/// Rang de l'effet et de l'instrument MIDI parmi les descripteurs.
+const GAIN: usize = 1;
+const MIDI: usize = 2;
+
+static DESCRIPTORS: [clap_plugin_descriptor; 3] = [
     descriptor(c"rustudio.essai.synthe", c"Synthé d'essai", &SYNTH_FEATURES),
     descriptor(c"rustudio.essai.gain", c"Gain d'essai", &GAIN_FEATURES),
+    descriptor(
+        c"rustudio.essai.midi",
+        c"Synthé MIDI d'essai",
+        &SYNTH_FEATURES,
+    ),
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -82,11 +92,15 @@ struct Voice {
     key: i16,
     phase: f64,
     velocity: f32,
+    /// Demi-tons ajoutés à cette note seule.
+    tuning: f64,
 }
 
 /// Réservé au thread audio.
 struct Audio {
     voices: [Voice; VOICES],
+    /// Molette de hauteur reçue en MIDI, en demi-tons.
+    bend: f64,
     delay: Vec<[f32; 2]>,
     position: usize,
 }
@@ -95,6 +109,8 @@ struct Essai {
     plugin: clap_plugin,
     host: *const clap_host,
     instrument: bool,
+    /// Accepte les messages MIDI.
+    midi: bool,
     level: AtomicU64,
     delay: AtomicU32,
     /// Retard annoncé, fixé à l'activation.
@@ -219,6 +235,7 @@ unsafe extern "C" fn activate(plugin: *const clap_plugin, rate: f64, min: u32, m
     // SAFETY: inactif, aucun traitement n'est en cours.
     let audio = unsafe { &mut *this.audio.get() };
     audio.voices = Default::default();
+    audio.bend = 0.0;
     audio.delay = vec![[0.0; 2]; delay as usize];
     audio.position = 0;
     true
@@ -268,12 +285,38 @@ impl Audio {
                 key: event.key,
                 phase: 0.0,
                 velocity: event.velocity as f32,
+                tuning: 0.0,
             };
             return true;
         }
         let mut voices = self.voices.iter_mut();
         let found = voices.find(|v| v.active && v.id == event.note_id && v.key == event.key);
         found.map(|voice| voice.active = false).is_some()
+    }
+
+    /// Faux si l'événement vise une note qui ne sonne pas.
+    fn expression(&mut self, event: &clap_event_note_expression) -> bool {
+        if event.expression_id != CLAP_NOTE_EXPRESSION_TUNING {
+            return true;
+        }
+        let all = event.note_id == -1 && event.key == -1;
+        let mut found = all;
+        for voice in self.voices.iter_mut().filter(|voice| voice.active) {
+            if all || (voice.id == event.note_id && voice.key == event.key) {
+                voice.tuning = event.value;
+                found = true;
+            }
+        }
+        found
+    }
+
+    /// Faux si le message est malformé.
+    fn midi(&mut self, [status, first, second]: [u8; 3]) -> bool {
+        if status == 0xe0 {
+            let bend = f64::from(u16::from(second) << 7 | u16::from(first));
+            self.bend = (bend - 8_192.0) / 8_192.0 * 2.0;
+        }
+        matches!(status, 0xb0 | 0xe0) && first < 128 && second < 128
     }
 }
 
@@ -334,13 +377,21 @@ unsafe extern "C" fn process(
                 if matches!(header.type_, CLAP_EVENT_NOTE_ON | CLAP_EVENT_NOTE_OFF) {
                     let event = &*std::ptr::from_ref(header).cast::<clap_event_note>();
                     this.check(audio.note(event, header.type_ == CLAP_EVENT_NOTE_ON));
+                } else if header.type_ == CLAP_EVENT_NOTE_EXPRESSION {
+                    let event = &*std::ptr::from_ref(header).cast::<clap_event_note_expression>();
+                    this.check(!this.midi && audio.expression(event));
+                } else if header.type_ == CLAP_EVENT_MIDI {
+                    let event = &*std::ptr::from_ref(header).cast::<clap_event_midi>();
+                    this.check(this.midi && audio.midi(event.data));
                 }
             }
+            let bend = audio.bend;
             let mut sample = 0.0;
             for voice in audio.voices.iter_mut().filter(|voice| voice.active) {
                 // Un cosinus : la note s'entend dès son premier échantillon.
                 sample += (voice.phase * std::f64::consts::TAU).cos() as f32 * voice.velocity;
-                let hz = 440.0 * ((f64::from(voice.key) - 69.0) / 12.0).exp2();
+                let pitch = f64::from(voice.key) + voice.tuning + bend;
+                let hz = 440.0 * ((pitch - 69.0) / 12.0).exp2();
                 voice.phase = (voice.phase + hz / rate).fract();
             }
             [left[index], right[index]] = [sample * level; 2];
@@ -392,7 +443,7 @@ unsafe extern "C" fn note_port_count(plugin: *const clap_plugin, is_input: bool)
 }
 
 unsafe extern "C" fn note_port_get(
-    _plugin: *const clap_plugin,
+    plugin: *const clap_plugin,
     index: u32,
     _is_input: bool,
     info: *mut clap_note_port_info,
@@ -400,9 +451,11 @@ unsafe extern "C" fn note_port_get(
     if index != 0 {
         return false;
     }
+    // SAFETY: appelé par l'hôte avec notre plugin.
+    let midi = unsafe { essai(plugin) }.midi;
     let mut port = clap_note_port_info {
         id: 0,
-        supported_dialects: CLAP_NOTE_DIALECT_CLAP,
+        supported_dialects: CLAP_NOTE_DIALECT_CLAP | if midi { CLAP_NOTE_DIALECT_MIDI } else { 0 },
         preferred_dialect: CLAP_NOTE_DIALECT_CLAP,
         name: [0; _],
     };
@@ -766,7 +819,8 @@ unsafe extern "C" fn factory_create(
             on_main_thread: Some(on_main_thread),
         },
         host,
-        instrument: index == 0,
+        instrument: index != GAIN,
+        midi: index == MIDI,
         level: AtomicU64::new(1.0_f64.to_bits()),
         delay: AtomicU32::new(0),
         latency: AtomicU32::new(0),
@@ -777,6 +831,7 @@ unsafe extern "C" fn factory_create(
         restart: AtomicBool::new(false),
         audio: UnsafeCell::new(Audio {
             voices: Default::default(),
+            bend: 0.0,
             delay: Vec::new(),
             position: 0,
         }),

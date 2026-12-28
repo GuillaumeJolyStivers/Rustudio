@@ -4,6 +4,8 @@ use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
+use crate::control::{BEND_SEMITONES, ControlEvent, Controller};
+use crate::dsp::Smoother;
 use crate::engine::INTERNAL_BLOCK;
 
 const VOICES: usize = 16;
@@ -12,6 +14,11 @@ const VOICE_LEVEL: f32 = 0.25;
 /// Niveau où une note qui s'éteint est considérée comme finie (-80 dB).
 const SILENCE: f32 = 1.0e-4;
 const GLIDE_SECONDS: f32 = 0.02;
+/// Lissage des molettes, qui avancent par marches.
+const CONTROL_SECONDS: f32 = 0.003;
+const VIBRATO_HZ: f32 = 5.5;
+/// Vibrato de la molette de modulation au maximum, de chaque côté.
+const VIBRATO_SEMITONES: f32 = 0.5;
 
 pub const MAX_PITCH: u8 = 127;
 pub const ENVELOPE_RANGE: RangeInclusive<f32> = 1.0..=5_000.0;
@@ -171,7 +178,13 @@ impl Voice {
     }
 
     /// Ajoute la voix à `output`.
-    fn render(&mut self, settings: &Coefficients, sample_rate: f32, output: &mut [f32]) {
+    fn render(
+        &mut self,
+        settings: &Coefficients,
+        expression: &Expression,
+        sample_rate: f32,
+        output: &mut [f32],
+    ) {
         for (index, output) in output.iter_mut().enumerate() {
             if let Some(start) = self.pending
                 && start.wait == index
@@ -204,8 +217,9 @@ impl Voice {
                     self.stage = Stage::Release;
                 }
             }
-            let input = oscillator(settings.wave, self.phase, self.step);
-            self.phase = (self.phase + self.step).fract();
+            let step = (self.step * expression.pitch[index]).min(0.5);
+            let input = oscillator(settings.wave, self.phase, step);
+            self.phase = (self.phase + step).fract();
             // Filtre passe-bas à variables d'état, stable quand on le règle.
             let [a1, a2, a3] = settings.filter;
             let [first, second] = &mut self.filter;
@@ -214,7 +228,7 @@ impl Voice {
             let v2 = *second + a2 * *first + a3 * v3;
             *first = 2.0 * v1 - *first;
             *second = 2.0 * v2 - *second;
-            *output += v2 * self.envelope * self.gain;
+            *output += v2 * self.envelope * self.gain * expression.level[index];
         }
     }
 }
@@ -243,11 +257,94 @@ fn oscillator(wave: Wave, phase: f32, step: f32) -> f32 {
     }
 }
 
+/// Effet des molettes sur chaque échantillon d'un bloc, commun à toutes les voix.
+struct Expression {
+    /// Facteur appliqué à la fréquence.
+    pitch: [f32; INTERNAL_BLOCK],
+    level: [f32; INTERNAL_BLOCK],
+}
+
+/// Position lissée des molettes.
+struct Wheels {
+    /// En demi-tons.
+    bend: Smoother,
+    modulation: Smoother,
+    volume: f32,
+    expression: f32,
+    level: Smoother,
+    /// Avancement du vibrato, de 0 à 1.
+    vibrato: f32,
+    vibrato_step: f32,
+}
+
+impl Wheels {
+    fn new(sample_rate: f32) -> Self {
+        let smoother = |value| Smoother::new(value, CONTROL_SECONDS, sample_rate);
+        Self {
+            bend: smoother(0.0),
+            modulation: smoother(0.0),
+            volume: 1.0,
+            expression: 1.0,
+            level: smoother(1.0),
+            vibrato: 0.0,
+            vibrato_step: VIBRATO_HZ / sample_rate,
+        }
+    }
+
+    fn receive(&mut self, controller: Controller, value: f32) {
+        // Courbe habituelle des contrôleurs de volume, sans effet au repos.
+        let gain = |value: f32| (value / controller.rest()).powi(2);
+        match controller {
+            Controller::PITCH_BEND => self.bend.set_target(value * BEND_SEMITONES),
+            Controller::MODULATION => self.modulation.set_target(value),
+            Controller::VOLUME => self.volume = gain(value),
+            Controller::EXPRESSION => self.expression = gain(value),
+            _ => return,
+        }
+        self.level.set_target(self.volume * self.expression);
+    }
+
+    fn snap(&mut self) {
+        self.bend.snap();
+        self.modulation.snap();
+        self.level.snap();
+    }
+
+    fn advance(&mut self, events: &[ControlEvent], frames: usize) -> Expression {
+        let mut output = Expression {
+            pitch: [1.0; INTERNAL_BLOCK],
+            level: [1.0; INTERNAL_BLOCK],
+        };
+        let mut events = events.iter().peekable();
+        for index in 0..frames {
+            while let Some(event) = events.next_if(|event| event.time as usize <= index) {
+                self.receive(event.controller, event.value);
+            }
+            let modulation = self.modulation.next_value();
+            let mut semitones = self.bend.next_value();
+            if modulation > 0.0 {
+                let wave = (self.vibrato * std::f32::consts::TAU).sin();
+                semitones += wave * modulation * VIBRATO_SEMITONES;
+                self.vibrato = (self.vibrato + self.vibrato_step).fract();
+            } else {
+                // Le vibrato repart toujours du même point : un export est répétable.
+                self.vibrato = 0.0;
+            }
+            if semitones != 0.0 {
+                output.pitch[index] = (semitones / 12.0).exp2();
+            }
+            output.level[index] = self.level.next_value();
+        }
+        output
+    }
+}
+
 pub(crate) struct Synth {
     sample_rate: f32,
     settings: SynthSettings,
     /// Fréquence de coupure lissée, en logarithme.
     cutoff: f32,
+    wheels: Wheels,
     voices: [Voice; VOICES],
     started: u64,
     /// Position attendue si la lecture continue sans saut.
@@ -261,6 +358,7 @@ impl Synth {
             sample_rate,
             settings,
             cutoff: settings.cutoff_hz.ln(),
+            wheels: Wheels::new(sample_rate),
             voices: [Voice::default(); VOICES],
             started: 0,
             expected: None,
@@ -280,6 +378,11 @@ impl Synth {
     pub fn silence(&mut self) {
         self.voices = [Voice::default(); VOICES];
         self.expected = None;
+    }
+
+    /// Remet les molettes au repos.
+    pub fn rest(&mut self) {
+        self.wheels = Wheels::new(self.sample_rate);
     }
 
     pub fn is_active(&self) -> bool {
@@ -387,10 +490,23 @@ impl Synth {
     }
 
     /// Remplit `output` (au plus `INTERNAL_BLOCK`). `timeline` : notes, position et
-    /// fondu du transport ; `None` si la lecture est muette. Renvoie faux si rien
-    /// ne sonne, sans toucher `output`.
-    pub fn render(&mut self, timeline: Option<(&[Note], u64, &[f32])>, output: &mut [f32]) -> bool {
+    /// fondu du transport ; `None` si la lecture est muette. `controls` : molettes
+    /// bougées dans ce bloc. Renvoie faux si rien ne sonne, sans toucher `output`.
+    pub fn render(
+        &mut self,
+        timeline: Option<(&[Note], u64, &[f32])>,
+        controls: &[ControlEvent],
+        output: &mut [f32],
+    ) -> bool {
         let frames = output.len();
+        // Avant de lancer des notes : dans le silence, une molette n'a pas à glisser.
+        let resting = !self.is_active();
+        if resting {
+            for event in controls.iter().take_while(|event| event.time == 0) {
+                self.wheels.receive(event.controller, event.value);
+            }
+            self.wheels.snap();
+        }
         if let Some((notes, position, _)) = timeline {
             self.schedule(notes, position, frames);
         } else {
@@ -401,8 +517,13 @@ impl Synth {
             }
         }
         if !self.is_active() {
+            for event in controls {
+                self.wheels.receive(event.controller, event.value);
+            }
+            self.wheels.snap();
             return false;
         }
+        let expression = self.wheels.advance(controls, frames);
 
         let settings = self.coefficients(frames);
         let (mut placed, mut live) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
@@ -410,7 +531,12 @@ impl Synth {
             // Une voix qui change de camp dans ce bloc compte pour le nouveau.
             let is_live = voice.pending.map_or(voice.live, |start| start.live);
             let target = if is_live { &mut live } else { &mut placed };
-            voice.render(&settings, self.sample_rate, &mut target[..frames]);
+            voice.render(
+                &settings,
+                &expression,
+                self.sample_rate,
+                &mut target[..frames],
+            );
         }
         output.copy_from_slice(&live[..frames]);
         if let Some((_, _, fades)) = timeline {
@@ -443,7 +569,7 @@ mod tests {
         let mut output = vec![0.0; (to - from) as usize];
         let mut position = from;
         for block in output.chunks_mut(block) {
-            synth.render(Some((notes, position, &OPEN[..block.len()])), block);
+            synth.render(Some((notes, position, &OPEN[..block.len()])), &[], block);
             position += block.len() as u64;
         }
         output
@@ -463,6 +589,68 @@ mod tests {
             resonance: 0.0,
             ..Default::default()
         }
+    }
+
+    /// Passages par zéro vers le haut : la fréquence moyenne.
+    fn cycles(samples: &[f32]) -> usize {
+        let pairs = samples.windows(2);
+        pairs.filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count()
+    }
+
+    #[test]
+    fn wheels_change_pitch_and_level_without_clicks() {
+        let notes = [note(0, 96_000, 69)];
+        let mut synth = synth(sine());
+        let mut second = |controller, value, from: u64| {
+            let mut output = vec![0.0; 24_000];
+            for (index, block) in output.chunks_mut(100).enumerate() {
+                let event = ControlEvent {
+                    time: 50,
+                    controller,
+                    value,
+                };
+                let events = if index == 0 { &[event][..] } else { &[] };
+                let position = from + 100 * index as u64;
+                synth.render(Some((&notes, position, &OPEN[..100])), events, block);
+            }
+            output
+        };
+        let still = second(Controller::PAN, 1.0, 0);
+        let up = second(Controller::PITCH_BEND, 1.0, 24_000);
+        let quiet = second(Controller::EXPRESSION, 0.5, 48_000);
+        // Une demi-seconde à 440 Hz, puis un ton plus haut.
+        assert!(cycles(&still).abs_diff(220) <= 1);
+        assert!(cycles(&up).abs_diff(247) <= 1);
+        assert!(largest_step(&up) < 1.2 * largest_step(&still));
+        assert!((peak(&quiet[1_000..]) / peak(&up[1_000..]) - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn modulation_sways_around_the_note() {
+        let mut synth = synth(sine());
+        let event = ControlEvent {
+            time: 0,
+            controller: Controller::MODULATION,
+            value: 1.0,
+        };
+        let mut output = vec![0.0; 48_000];
+        for (index, block) in output.chunks_mut(100).enumerate() {
+            let events = if index == 0 { &[event][..] } else { &[] };
+            let position = 100 * index as u64;
+            synth.render(
+                Some((&[note(0, 48_000, 105)], position, &OPEN[..100])),
+                events,
+                block,
+            );
+        }
+        // Un quart de tour de vibrato autour de chaque crête.
+        let period = RATE / VIBRATO_HZ;
+        let at = |turn: f32| {
+            let middle = (period * turn) as usize;
+            cycles(&output[middle - 1_100..middle + 1_100])
+        };
+        assert!(at(1.25) > at(1.75), "{} {}", at(1.25), at(1.75));
+        assert!(cycles(&output).abs_diff(3_520) <= 20);
     }
 
     fn peak(samples: &[f32]) -> f32 {
@@ -554,18 +742,18 @@ mod tests {
         synth.play(69, 1.0);
         let mut output = vec![0.0; 128];
         for _ in 0..100 {
-            assert!(synth.render(None, &mut output));
+            assert!(synth.render(None, &[], &mut output));
         }
         assert!(peak(&output) > 0.2);
         // Un fondu fermé ne l'atteint pas, contrairement aux notes de la timeline.
         let closed = [0.0; 128];
-        synth.render(Some((&[note(0, 9_000, 40)], 0, &closed)), &mut output);
+        synth.render(Some((&[note(0, 9_000, 40)], 0, &closed)), &[], &mut output);
         assert!(peak(&output) > 0.2 && peak(&output) < 0.26);
         synth.stop(69);
         for _ in 0..100 {
-            synth.render(None, &mut output);
+            synth.render(None, &[], &mut output);
         }
-        assert!(!synth.render(None, &mut output));
+        assert!(!synth.render(None, &[], &mut output));
     }
 
     #[test]

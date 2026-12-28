@@ -6,7 +6,7 @@ use daw_core::{
     Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, MusicalPosition, Strip,
 };
 use daw_io::{
-    AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, RecordedNote,
+    AudioChoice, AudioInput, AudioOutput, DeviceRef, MidiInputs, NoteTake, Performance,
     RecordedTake, StreamError, Take, export_wav, load_midi, measure_latency,
 };
 use eframe::egui::{
@@ -21,7 +21,7 @@ use crate::mixer;
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Note, Track, fader_gain};
+use crate::project::{Clip, Clipboard, MIN_CLIP_SECONDS, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
 use crate::settings::{Settings, recovery_folder};
 use crate::strip::volume;
@@ -38,6 +38,8 @@ const PROJECT_EXTENSION: &str = "rustudio";
 const INPUT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Dossier des prises, à côté du projet.
 const TAKES_FOLDER: &str = "Enregistrements";
+/// Une mesure.
+const COUNT_IN_BEATS: u32 = 4;
 const AUDIO_EXTENSIONS: [&str; 3] = ["wav", "mp3", "flac"];
 const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
@@ -57,7 +59,7 @@ struct Session {
 
 enum Capture {
     Audio(Take),
-    Notes(NoteTake),
+    Notes(Box<NoteTake>),
 }
 
 /// Prise en cours, ou en train d'être finalisée.
@@ -113,6 +115,7 @@ enum Action {
     ToggleLoop,
     LoopSelection,
     ToggleMetronome,
+    Quantize,
     Record,
     Duplicate,
     Delete,
@@ -123,7 +126,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 16] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 17] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -143,6 +146,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 16] = [
     (Modifiers::COMMAND, Key::L, Action::LoopSelection),
     (Modifiers::NONE, Key::L, Action::ToggleLoop),
     (Modifiers::NONE, Key::M, Action::ToggleMetronome),
+    (Modifiers::NONE, Key::Q, Action::Quantize),
     (Modifiers::NONE, Key::R, Action::Record),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::NONE, Key::S, Action::Split),
@@ -161,6 +165,8 @@ struct Status {
     playing: bool,
     has_content: bool,
     playhead: f64,
+    /// Temps restants avant le départ ; 0 hors d'un décompte.
+    counting: u32,
 }
 
 pub struct App {
@@ -186,6 +192,8 @@ pub struct App {
     clipboard: Clipboard,
     /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
     metronome: bool,
+    /// Une mesure battue avant chaque prise. Réglage d'écoute aussi.
+    count_in: bool,
     fit_when_loaded: bool,
     track_meters: Vec<PeakMeter>,
     bus_meters: Vec<PeakMeter>,
@@ -229,6 +237,7 @@ impl App {
             piano: PianoRoll::new(),
             clipboard: Clipboard::default(),
             metronome: false,
+            count_in: false,
             fit_when_loaded: false,
             track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
             bus_meters: (0..MAX_BUSES).map(|_| PeakMeter::new(now)).collect(),
@@ -484,6 +493,7 @@ impl App {
                 fade_out: 0.0,
                 source: path.clone(),
                 notes: None,
+                curves: Vec::new(),
             };
             project.tracks.push(Track {
                 name: file_name(&path),
@@ -786,7 +796,7 @@ impl App {
         }
         let take = session.keyboards.start_take(&session.output)?;
         self.recording = Some(Recording {
-            capture: Capture::Notes(take),
+            capture: Capture::Notes(Box::new(take)),
             track,
             from,
             requested: Instant::now(),
@@ -794,8 +804,18 @@ impl App {
             stopping: false,
         });
         self.notice = None;
-        self.send([Command::SetRecording(true), Command::Play]);
+        self.roll();
         Ok(())
+    }
+
+    /// Lance la lecture d'une prise.
+    fn roll(&mut self) {
+        let beats = if self.count_in { COUNT_IN_BEATS } else { 0 };
+        self.send([
+            Command::SetRecording(true),
+            Command::CountIn(beats),
+            Command::Play,
+        ]);
     }
 
     fn stop_recording(&mut self) {
@@ -855,7 +875,7 @@ impl App {
         {
             if take.is_receiving() {
                 recording.rolling = true;
-                self.send([Command::SetRecording(true), Command::Play]);
+                self.roll();
             } else if recording.requested.elapsed() > INPUT_TIMEOUT {
                 self.stop_recording();
             }
@@ -967,21 +987,19 @@ impl App {
         });
     }
 
-    /// Écrit les notes jouées dans la piste, en une seule étape d'annulation.
-    fn place_notes(&mut self, notes: &[RecordedNote], track: usize) {
-        let notes = notes.iter().map(|note| Note {
-            start: note.start,
-            length: note.length,
-            pitch: note.pitch,
-            velocity: note.velocity,
-        });
-        let count = notes.len();
-        if count == 0 {
+    /// Écrit ce qui a été joué dans la piste, en une seule étape d'annulation.
+    fn place_notes(&mut self, played: &Performance, track: usize) {
+        let (notes, moves) = (played.notes.len(), played.controls.len());
+        if notes + moves == 0 {
             self.notice = Some(Notice::Info("Aucune note jouée.".to_owned()));
             return;
         }
-        self.timeline.selected = self.document.project.record_notes(track, notes);
-        self.notice = Some(Notice::Info(format!("Prise ajoutée : {count} note(s)")));
+        self.timeline.selected = self.document.project.record(track, played);
+        let mut text = format!("Prise ajoutée : {notes} note(s)");
+        if moves > 0 {
+            text.push_str(&format!(", {moves} mouvement(s) de molette"));
+        }
+        self.notice = Some(Notice::Info(text));
     }
 
     fn can_export(&self) -> bool {
@@ -1079,6 +1097,7 @@ impl App {
                 Action::Delete => return self.piano.delete(project),
                 Action::Duplicate => return self.piano.duplicate(project),
                 Action::SelectAll => return self.piano.select_all(project),
+                Action::Quantize => return self.piano.quantize(project),
                 Action::Paste => return self.piano.paste(project, playhead),
                 Action::Cut | Action::Copy => {
                     if self.piano.copy(project) {
@@ -1131,6 +1150,14 @@ impl App {
             Action::ToggleLoop => project.toggle_loop(selected),
             Action::LoopSelection => project.loop_selection(selected),
             Action::ToggleMetronome => self.metronome = !self.metronome,
+            Action::Quantize => {
+                let step = self.piano.step(project.tempo);
+                for id in selected.iter() {
+                    if let Some(clip) = project.clip_mut(*id) {
+                        clip.quantize(step, |_| true);
+                    }
+                }
+            }
             Action::Record => self.toggle_recording(ctx, playhead),
             Action::SelectAll => *selected = project.clips().map(|clip| clip.id).collect(),
             Action::Duplicate => {
@@ -1229,6 +1256,13 @@ impl App {
             item(ui, has_selection, "Supprimer", "Suppr", Action::Delete);
             item(
                 ui,
+                has_selection,
+                "Quantifier les notes",
+                "Q",
+                Action::Quantize,
+            );
+            item(
+                ui,
                 has_clips,
                 "Tout sélectionner",
                 "Ctrl+A",
@@ -1316,12 +1350,12 @@ impl App {
 
             let mut tempo = self.document.project.tempo;
             let musical = MusicalPosition::from_seconds(status.playhead, tempo);
-            ui.monospace(format!(
-                "{}  {:>4}.{}",
-                format_time(status.playhead),
-                musical.bar,
-                musical.beat
-            ));
+            // Temps avant le départ, à la place de la position.
+            let musical = match status.counting {
+                0 => format!("{:>4}.{}", musical.bar, musical.beat),
+                left => format!("{:>6}", format!("-{left}")),
+            };
+            ui.monospace(format!("{}  {musical}", format_time(status.playhead)));
             let tempo_control = ui.add_enabled(
                 !recording,
                 DragValue::new(&mut tempo)
@@ -1347,6 +1381,13 @@ impl App {
                 .clicked()
             {
                 action = Some(Action::ToggleMetronome);
+            }
+            if ui
+                .add_enabled(!recording, Button::selectable(self.count_in, "Décompte"))
+                .on_hover_text("Bat une mesure avant chaque prise, même métronome coupé")
+                .clicked()
+            {
+                self.count_in = !self.count_in;
             }
 
             ui.separator();
@@ -1579,6 +1620,10 @@ impl App {
             playing: transport.playing,
             has_content: transport.end > 0,
             playhead: transport.playhead as f64 / f64::from(session.engine.sample_rate()),
+            counting: (transport.counting as f64 / f64::from(session.engine.sample_rate())
+                * f64::from(transport.tempo)
+                / 60.0)
+                .ceil() as u32,
         };
         if let Some(error) = disk_error {
             self.fail(format!("Lecture d'un fichier interrompue : {error}."));
@@ -1900,6 +1945,7 @@ fn take_clip(take: &RecordedTake, from: f64, id: u64) -> Option<Clip> {
         id,
         source: take.path.clone(),
         notes: None,
+        curves: Vec::new(),
         start: start + trimmed,
         offset: trimmed,
         length,

@@ -3,29 +3,43 @@
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::control::{ControlValues, Controller, controls_at_rest};
 use crate::synth::MAX_PITCH;
 
 const PITCHES: usize = MAX_PITCH as usize + 1;
 const CAPACITY: usize = 1024;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LiveNote {
-    pub pitch: u8,
-    /// `None` : fin de la note.
-    pub velocity: Option<f32>,
+pub(crate) enum LiveEvent {
+    Note {
+        pitch: u8,
+        /// `None` : fin de la note.
+        velocity: Option<f32>,
+    },
+    Control {
+        controller: Controller,
+        value: f32,
+    },
 }
 
 /// Bout à donner au clavier. Ses méthodes ne bloquent pas.
 pub struct LiveInput {
-    notes: Producer<LiveNote>,
+    events: Producer<LiveEvent>,
 }
 
 impl LiveInput {
     pub fn play(&mut self, pitch: u8, velocity: f32) {
         // Garde de quoi relâcher toutes les touches : une note perdue vaut mieux
         // qu'une note qui ne s'arrête plus.
-        if self.notes.slots() > PITCHES {
+        if self.events.slots() > PITCHES {
             self.push(pitch, Some(velocity));
+        }
+    }
+
+    /// Molette ou contrôleur bougé.
+    pub fn control(&mut self, controller: Controller, value: f32) {
+        if self.events.slots() > PITCHES {
+            let _ = self.events.push(LiveEvent::Control { controller, value });
         }
     }
 
@@ -35,7 +49,7 @@ impl LiveInput {
 
     fn push(&mut self, pitch: u8, velocity: Option<f32>) {
         // File pleine : le flux audio est mort, donc muet.
-        let _ = self.notes.push(LiveNote {
+        let _ = self.events.push(LiveEvent::Note {
             pitch: pitch.min(MAX_PITCH),
             velocity,
         });
@@ -44,35 +58,37 @@ impl LiveInput {
 
 /// Bout du thread audio.
 pub(crate) struct LiveOutput {
-    notes: Consumer<LiveNote>,
+    events: Consumer<LiveEvent>,
     /// Piste qui joue ces notes.
     pub track: Option<usize>,
     pub held: [bool; PITCHES],
+    pub controls: ControlValues,
 }
 
 impl LiveOutput {
-    /// Prochaine note arrivée, laissée dans la file. Temps réel.
-    pub fn peek(&self) -> Option<LiveNote> {
-        self.notes.peek().ok().copied()
+    /// Prochain événement arrivé, laissé dans la file. Temps réel.
+    pub fn peek(&self) -> Option<LiveEvent> {
+        self.events.peek().ok().copied()
     }
 
-    /// Retire la prochaine note. Temps réel.
-    pub fn pop(&mut self) -> Option<LiveNote> {
-        self.notes.pop().ok()
+    /// Retire le prochain événement. Temps réel.
+    pub fn pop(&mut self) -> Option<LiveEvent> {
+        self.events.pop().ok()
     }
 
-    /// Nombre de notes déjà arrivées, pour borner le travail d'un bloc.
+    /// Nombre d'événements déjà arrivés, pour borner le travail d'un bloc.
     pub fn waiting(&self) -> usize {
-        self.notes.slots()
+        self.events.slots()
     }
 }
 
 pub(crate) fn live() -> (LiveInput, LiveOutput) {
     let (producer, consumer) = RingBuffer::new(CAPACITY);
     let output = LiveOutput {
-        notes: consumer,
+        events: consumer,
         track: None,
         held: [false; PITCHES],
+        controls: controls_at_rest(),
     };
-    (LiveInput { notes: producer }, output)
+    (LiveInput { events: producer }, output)
 }

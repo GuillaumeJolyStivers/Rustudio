@@ -18,8 +18,8 @@ pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, l
 pub use export::{ExportError, export_wav};
 pub use input::AudioInput;
 pub use loader::{LoadError, Observer, load_clip};
-pub use midi::{MidiInputs, NoteTake, RecordedNote};
+pub use midi::{MidiInputs, NoteTake, Performance, RecordedControl, RecordedNote};
 pub use output::AudioOutput;
-pub use smf::{MidiFile, MidiFileError, MidiNote, MidiTrack, load_midi};
+pub use smf::{MidiControl, MidiFile, MidiFileError, MidiNote, MidiTrack, load_midi};
 pub use stream::{StreamError, StreamFault, StreamInfo};
 pub use take::{RecordedTake, Take};

@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use crate::control::ControlEvent;
 use crate::engine::INTERNAL_BLOCK;
 use crate::synth::{MAX_PITCH, Note};
 
@@ -42,21 +43,23 @@ pub struct NoteEvent {
     pub velocity: Option<f32>,
 }
 
+/// Ce qu'un plugin reçoit pour un bloc. Chaque liste est triée par temps ; à temps
+/// égal, un contrôleur s'applique avant une note.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Events<'a> {
+    pub notes: &'a [NoteEvent],
+    pub controls: &'a [ControlEvent],
+}
+
 /// Plugin prêt à jouer. Il change de thread avec le moteur ; le détruire, toujours
 /// hors du thread audio, le rend à l'hôte.
 pub trait Plugin: Send {
     /// Retard de la sortie sur l'entrée. Ne change pas tant que l'objet vit.
     fn latency(&self) -> usize;
 
-    /// Traite sur place au plus [`MAX_BLOCK`] échantillons. `notes` est trié par
-    /// temps. Temps réel. La sortie ne contient que des nombres finis.
-    fn process(
-        &mut self,
-        state: &PlayState,
-        notes: &[NoteEvent],
-        left: &mut [f32],
-        right: &mut [f32],
-    );
+    /// Traite sur place au plus [`MAX_BLOCK`] échantillons. Temps réel. La sortie ne
+    /// contient que des nombres finis.
+    fn process(&mut self, state: &PlayState, events: Events, left: &mut [f32], right: &mut [f32]);
 }
 
 impl fmt::Debug for dyn Plugin {

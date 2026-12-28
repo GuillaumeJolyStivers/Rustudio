@@ -4,6 +4,8 @@ pub const DEFAULT_TEMPO: f32 = 120.0;
 pub const MIN_TEMPO: f32 = 20.0;
 pub const MAX_TEMPO: f32 = 400.0;
 
+/// Plus long décompte, en temps.
+const MAX_COUNT_IN: u32 = 64;
 pub(crate) const BEATS_PER_BAR: u64 = 4;
 
 /// Position musicale en 4/4, numérotée à partir de 1.
@@ -58,6 +60,13 @@ pub(crate) fn upcoming(
     [(first, 0), (second, delay)]
 }
 
+/// Décompte avant le départ : la tête de lecture attend, seul le métronome sonne.
+#[derive(Default)]
+struct CountIn {
+    length: u64,
+    remaining: u64,
+}
+
 /// État du transport, possédé par le thread audio.
 ///
 /// Un fondu court accompagne chaque départ, arrêt et saut pour éviter les clics.
@@ -73,6 +82,7 @@ pub(crate) struct Transport {
     loop_range: Option<Range<u64>>,
     /// Enregistrement : ni boucle, ni arrêt à la fin du contenu.
     recording: bool,
+    count_in: CountIn,
     fade_position: usize,
     fade_length: usize,
 }
@@ -87,6 +97,7 @@ impl Transport {
             tempo: DEFAULT_TEMPO,
             loop_range: None,
             recording: false,
+            count_in: CountIn::default(),
             fade_position: 0,
             fade_length: fade_length.max(1),
         }
@@ -116,6 +127,7 @@ impl Transport {
 
     pub fn pause(&mut self) {
         self.playing = false;
+        self.count_in = CountIn::default();
     }
 
     pub fn seek(&mut self, frame: u64) {
@@ -124,6 +136,35 @@ impl Transport {
 
     pub fn set_loop(&mut self, range: Option<Range<u64>>) {
         self.loop_range = range;
+    }
+
+    /// Fera attendre le prochain départ pendant `beats` temps.
+    pub fn count_in(&mut self, beats: u32, sample_rate: u32) {
+        let seconds = 60.0 * f64::from(beats.min(MAX_COUNT_IN)) / f64::from(self.tempo);
+        let length = (seconds * f64::from(sample_rate)).round() as u64;
+        self.count_in = CountIn {
+            length,
+            remaining: length,
+        };
+    }
+
+    /// Échantillons restant à compter ; 0 hors d'un décompte.
+    pub fn counting(&self) -> u64 {
+        if self.playing {
+            self.count_in.remaining
+        } else {
+            0
+        }
+    }
+
+    /// Avance le décompte d'au plus `frames`. Renvoie le nombre d'échantillons
+    /// comptés et leur place pour le métronome : la mesure qui suit la tête de
+    /// lecture, dont les temps tombent comme ceux d'avant.
+    pub fn count(&mut self, frames: usize) -> (usize, u64) {
+        let counted = self.counting().min(frames as u64);
+        let position = self.playhead + self.count_in.length - self.count_in.remaining;
+        self.count_in.remaining -= counted;
+        (counted as usize, position)
     }
 
     pub fn set_recording(&mut self, recording: bool) {
@@ -200,7 +241,7 @@ impl Transport {
     }
 
     fn is_fading_in(&self) -> bool {
-        self.playing && !self.ducked && !self.starved
+        self.playing && !self.ducked && !self.starved && self.counting() == 0
     }
 
     /// Nombre d'échantillons audibles dans un bloc de `frames` : le bloc entier

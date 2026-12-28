@@ -20,12 +20,14 @@
 | 14. Entrées MIDI | Claviers branchés à chaud, joués en direct sur la piste armée ou ouverte dans l'éditeur, notes enregistrées à l'instant entendu, pédale de maintien, import de fichiers `.mid` (formats 0 et 1). Reste à valider : un vrai clavier |
 | 15. Fiabilité | Copie de secours du projet modifié toutes les 5 s, proposée après un arrêt brutal ; enregistrement à l'abri d'une coupure de courant ; Clippy et tests sous Windows, Linux et macOS |
 | 16. Périphériques audio | Choix de la sortie, de l'entrée, de ses canaux et du tampon, sans redémarrer ; latence retenue par couple de périphériques ; écoute du micro à travers la piste armée |
+| 17. MIDI expressif | Molette de hauteur, modulation et autres contrôleurs : joués en direct, enregistrés, importés des `.mid`, dessinés sous les notes, transmis aux plugins CLAP ; quantification ; décompte d'une mesure avant une prise |
 
 ## À valider avec du vrai matériel
 
 À faire dès que possible, sans attendre une étape :
 
-- une phrase jouée et enregistrée avec un vrai clavier MIDI (étape 14) ;
+- une phrase jouée et enregistrée avec un vrai clavier MIDI, molettes comprises (étapes 14
+  et 17) ;
 - quelques plugins CLAP du commerce, instruments et effets (étape 13) ;
 - une prise micro d'une heure (étape 9).
 
@@ -36,7 +38,6 @@ matériel, ensuite les outils musicaux, enfin la distribution.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| 17. MIDI expressif | Molette de hauteur, modulation et contrôleurs, enregistrés et modifiables ; quantification ; décompte avant la prise | Un geste de molette est rejoué à l'identique, y compris par un plugin CLAP |
 | 18. Automation | Courbes de volume, panoramique, départs, effets et réglages de plugins, dessinées sur la timeline | Une courbe donne le même son en lecture et à l'export, sans marche audible |
 | 19. Effets d'espace et limiteur | Réverbération et écho calés sur le tempo, limiteur sur le mixage général | L'export d'un mixage trop fort ne sature plus ; les queues d'effet sont entières |
 | 20. Mesures et tempo | Autres mesures que 4/4, changements de mesure et de tempo, repris des fichiers `.mid` | Un fichier `.mid` à plusieurs tempos reste calé sur la grille et le métronome |

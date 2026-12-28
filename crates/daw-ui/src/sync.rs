@@ -165,10 +165,15 @@ fn playlist_command(index: usize, track: &Track, media: &Media, sample_rate: u32
     let notes: Vec<_> = clips
         .flat_map(|clip| clip.placed_notes(sample_rate))
         .collect();
-    let has_content = !regions.is_empty() || !notes.is_empty();
+    let controls = track.placed_controls(sample_rate);
+    // Sans notes, les courbes règlent encore l'instrument joué en direct.
+    let has_content = !(regions.is_empty() && notes.is_empty() && controls.is_empty());
     Command::SetPlaylist {
         track: index,
-        playlist: has_content.then(|| Arc::new(Playlist::new(regions).with_notes(notes))),
+        playlist: has_content.then(|| {
+            let playlist = Playlist::new(regions).with_notes(notes);
+            Arc::new(playlist.with_controls(controls))
+        }),
     }
 }
 

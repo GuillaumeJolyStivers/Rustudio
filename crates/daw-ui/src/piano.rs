@@ -2,13 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use daw_core::Command;
 use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wave};
+use daw_core::{Command, Controller};
 use eframe::egui::{
-    Align2, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Grid, Painter,
+    Align2, Button, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Grid, Painter,
     PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
+use crate::curve::{Point, controller_name};
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project};
 
@@ -16,6 +17,18 @@ const CONTROLS_WIDTH: f32 = 230.0;
 const KEYS_WIDTH: f32 = 44.0;
 const RULER_HEIGHT: f32 = 16.0;
 const ROW_HEIGHT: f32 = 12.0;
+const CURVE_HEIGHT: f32 = 70.0;
+/// Marge au-dessus et au-dessous d'une courbe.
+const CURVE_MARGIN: f32 = 5.0;
+/// Contrôleurs proposés, en plus de ceux du clip.
+const CONTROLLERS: [Controller; 6] = [
+    Controller::PITCH_BEND,
+    Controller::MODULATION,
+    Controller::EXPRESSION,
+    Controller::VOLUME,
+    Controller::PAN,
+    Controller::BRIGHTNESS,
+];
 /// Zone d'étirement au bout d'une note.
 const EDGE_WIDTH: f32 = 6.0;
 const BEATS_PER_BAR: f64 = 4.0;
@@ -31,7 +44,8 @@ const GRIDS: [(f64, &str); 5] = [
     (1.0 / 3.0, "1/8 triolet"),
 ];
 const HELP: &str = "Clic : poser ou déplacer une note. Bord droit : durée. \
-                    Clic droit : effacer. Maj + glisser : choisir. Alt : sans grille.";
+                    Clic droit : effacer. Maj + glisser : choisir. Alt : sans grille. \
+                    Courbe : glisser pour tracer, clic droit pour remettre au repos.";
 const NOTE_COLOR: Color32 = Color32::from_rgb(70, 130, 180);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
 
@@ -101,6 +115,10 @@ pub struct PianoRoll {
     /// Note écoutée : piste et hauteur.
     sounding: Option<(usize, u8)>,
     clipboard: Vec<Note>,
+    /// Contrôleur affiché sous les notes.
+    curve: Option<Controller>,
+    /// Dernier point du tracé en cours, et vrai s'il remet au repos.
+    stroke: Option<(Point, bool)>,
 }
 
 impl PianoRoll {
@@ -121,6 +139,8 @@ impl PianoRoll {
             marquee: None,
             sounding: None,
             clipboard: Vec::new(),
+            curve: None,
+            stroke: None,
         }
     }
 
@@ -139,6 +159,7 @@ impl PianoRoll {
         self.active = false;
         self.drag = None;
         self.marquee = None;
+        self.stroke = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -180,6 +201,21 @@ impl PianoRoll {
         self.selected.clear();
     }
 
+    /// Pas de la grille, en secondes.
+    pub fn step(&self, tempo: f32) -> f64 {
+        self.grid * 60.0 / f64::from(tempo)
+    }
+
+    /// Cale sur la grille les notes choisies, ou toutes.
+    pub fn quantize(&mut self, project: &mut Project) {
+        let step = self.step(project.tempo);
+        if let Some(clip) = self.clip_mut(project) {
+            clip.quantize(step, |index| {
+                self.selected.is_empty() || self.selected.contains(&index)
+            });
+        }
+    }
+
     /// Notes choisies, dans l'ordre de leur rang.
     fn chosen(&self, project: &mut Project) -> Vec<Note> {
         let Some(notes) = self.notes_mut(project) else {
@@ -205,7 +241,7 @@ impl PianoRoll {
 
     /// Colle à `time`, un instant du projet, ramené dans le clip.
     pub fn paste(&mut self, project: &mut Project, time: f64) {
-        let grid = self.grid * 60.0 / f64::from(project.tempo);
+        let grid = self.step(project.tempo);
         let Some(clip) = self.clip_mut(project) else {
             return;
         };
@@ -223,7 +259,7 @@ impl PianoRoll {
     pub fn duplicate(&mut self, project: &mut Project) {
         let mut notes = self.chosen(project);
         let end = notes.iter().map(Note::end).fold(0.0, f64::max);
-        let grid = self.grid * 60.0 / f64::from(project.tempo);
+        let grid = self.step(project.tempo);
         // Un nombre entier de pas, pour garder le rythme.
         let shift = ((end - first_start(&notes)) / grid - 1.0e-6).ceil() * grid;
         for note in &mut notes {
@@ -332,8 +368,16 @@ impl PianoRoll {
                         ui.selectable_value(&mut self.grid, grid, name);
                     }
                 });
+            if ui
+                .small_button("Quantifier")
+                .on_hover_text("Q - cale les notes choisies, ou toutes, sur la grille")
+                .clicked()
+            {
+                self.quantize(project);
+            }
         });
         self.velocity_control(ui, project, track, clip);
+        self.curve_control(ui, &mut project.tracks[track].clips[clip]);
         ui.separator();
         let next_id = project.next_plugin_id();
         let track = &mut project.tracks[track];
@@ -372,6 +416,38 @@ impl PianoRoll {
         });
     }
 
+    /// Choix du contrôleur affiché.
+    fn curve_control(&mut self, ui: &mut Ui, clip: &mut Clip) {
+        ui.horizontal(|ui| {
+            ui.label("Courbe");
+            let name = self.curve.map_or("Aucune".to_owned(), controller_name);
+            ComboBox::from_id_salt("curve")
+                .selected_text(name)
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.curve, None, "Aucune");
+                    let others = clip.curves.iter().map(|curve| curve.controller);
+                    let others = others.filter(|other| !CONTROLLERS.contains(other));
+                    for controller in CONTROLLERS.into_iter().chain(others) {
+                        let mut name = controller_name(controller);
+                        if clip.curve(controller).is_some() {
+                            name.push_str(" *");
+                        }
+                        ui.selectable_value(&mut self.curve, Some(controller), name);
+                    }
+                });
+            let drawn = self.curve.is_some_and(|shown| clip.curve(shown).is_some());
+            if ui
+                .add_enabled(drawn, Button::new("×").small())
+                .on_hover_text("Efface toute cette courbe")
+                .clicked()
+            {
+                clip.curves
+                    .retain(|curve| Some(curve.controller) != self.curve);
+            }
+        });
+    }
+
     fn roll(
         &mut self,
         ui: &mut Ui,
@@ -383,10 +459,17 @@ impl PianoRoll {
     ) {
         let (keys, right) = area.split_left_right_at_x(area.left() + KEYS_WIDTH);
         let (ruler, grid) = right.split_top_bottom_at_y(right.top() + RULER_HEIGHT);
-        let keys = keys.with_min_y(grid.top());
         if std::mem::take(&mut self.fit) {
-            self.fit_clip(grid, &project.tracks[track].clips[clip]);
+            let clip = &project.tracks[track].clips[clip];
+            if self.curve.is_none_or(|shown| clip.curve(shown).is_none()) {
+                // Une courbe cachée surprendrait à l'écoute.
+                self.curve = clip.curves.first().map(|curve| curve.controller);
+            }
+            let height = self.curve_height(grid);
+            self.fit_clip(grid.with_max_y(grid.bottom() - height), clip);
         }
+        let (grid, lane) = grid.split_top_bottom_at_y(grid.bottom() - self.curve_height(grid));
+        let keys = keys.with_min_y(grid.top()).with_max_y(grid.bottom());
         let tempo = project.tempo;
         if self.tempo != tempo && self.tempo > 0.0 {
             // Les notes gardent leur place en mesures : la vue aussi.
@@ -454,6 +537,9 @@ impl PianoRoll {
         self.paint_notes(ui, grid, content);
         self.marquee(ui, grid, content, &input);
         self.keyboard(ui, keys, track, request);
+        if let Some(controller) = self.curve {
+            self.curve_lane(ui, lane, content, controller, &input);
+        }
         let ruler_response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click());
         if ruler_response.clicked()
             && let Some(pointer) = ruler_response.interact_pointer_pos()
@@ -464,6 +550,94 @@ impl PianoRoll {
             self.x(grid, playhead),
             right.y_range(),
             Stroke::new(1.5, PLAYHEAD),
+        );
+    }
+
+    /// Place prise par la courbe sous les notes.
+    fn curve_height(&self, area: Rect) -> f32 {
+        if self.curve.is_some() {
+            CURVE_HEIGHT.min(area.height() * 0.4)
+        } else {
+            0.0
+        }
+    }
+
+    /// Dessine une courbe et la modifie à la souris.
+    fn curve_lane(
+        &mut self,
+        ui: &Ui,
+        lane: Rect,
+        clip: &mut Clip,
+        controller: Controller,
+        input: &Pointer,
+    ) {
+        let inner = lane.shrink2(vec2(0.0, CURVE_MARGIN));
+        let (low, high) = controller.range().into_inner();
+        let shift = clip.start - clip.offset;
+        let response = ui.interact(lane, ui.scope_id().with("curve"), Sense::click_and_drag());
+        let hovered = response.contains_pointer();
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        let held = input.primary_down || input.erasing;
+        let starting = self.stroke.is_none() && hovered && (input.primary || input.erasing);
+        if let Some(at) = input
+            .at
+            .filter(|_| held && (starting || self.stroke.is_some()))
+        {
+            let resting = self.stroke.map_or(!input.primary, |(_, resting)| resting);
+            let height = ((inner.bottom() - at.y) / inner.height()).clamp(0.0, 1.0);
+            let mut value = low + (high - low) * height;
+            // La molette retrouve facilement son centre.
+            if resting || (controller == Controller::PITCH_BEND && value.abs() < 0.05) {
+                value = controller.rest();
+            }
+            let time =
+                (self.time(lane, at.x) - shift).clamp(clip.offset, clip.offset + clip.length);
+            let point = Point { time, value };
+            let from = self.stroke.map_or(point, |(last, _)| last);
+            if starting || from != point {
+                clip.curve_mut(controller).draw(from, point);
+                // Une courbe toute au repos ne dit rien.
+                clip.curves.retain(|curve| !curve.points.is_empty());
+            }
+            self.stroke = Some((point, resting));
+        }
+        if !held {
+            self.stroke = None;
+        }
+
+        let painter = ui.painter_at(lane);
+        let visuals = ui.visuals();
+        let line = visuals.widgets.noninteractive.bg_stroke.color;
+        painter.rect_filled(lane, CornerRadius::ZERO, visuals.faint_bg_color);
+        painter.hline(lane.x_range(), lane.top(), (1.0, line));
+        let y = |value: f32| inner.bottom() - (value - low) / (high - low) * inner.height();
+        painter.hline(lane.x_range(), y(controller.rest()), (1.0, line));
+        if let Some(curve) = clip.curve(controller) {
+            let left = (self.time(lane, lane.left()) - shift).max(clip.offset);
+            let right = (self.time(lane, lane.right()) - shift).min(clip.offset + clip.length);
+            let mut value = curve.value_at(left);
+            let mut steps = vec![pos2(self.x(lane, left + shift), y(value))];
+            let first = curve.points.partition_point(|point| point.time <= left);
+            let shown = curve.points[first..].iter();
+            for point in shown.take_while(|point| point.time < right) {
+                let x = self.x(lane, point.time + shift);
+                steps.push(pos2(x, y(value)));
+                value = point.value;
+                steps.push(pos2(x, y(value)));
+            }
+            steps.push(pos2(self.x(lane, right + shift), y(value)));
+            if left < right {
+                painter.line(steps, Stroke::new(1.5, NOTE_COLOR));
+            }
+        }
+        painter.text(
+            lane.left_top() + vec2(4.0, 2.0),
+            Align2::LEFT_TOP,
+            controller_name(controller),
+            FontId::proportional(11.0),
+            visuals.weak_text_color(),
         );
     }
 
@@ -1033,6 +1207,10 @@ mod tests {
                 pos2(self.roll.x(GRID, time), y)
             };
             let (from, to) = (at(from), at(to));
+            self.stroke(button, from, to, modifiers);
+        }
+
+        fn stroke(&mut self, button: PointerButton, from: Pos2, to: Pos2, modifiers: Modifiers) {
             let press = |pos, pressed| Event::PointerButton {
                 pos,
                 button,
@@ -1064,6 +1242,67 @@ mod tests {
                 .map(|note| (round(note.start), round(note.length), note.pitch))
                 .collect()
         }
+    }
+
+    #[test]
+    fn a_curve_is_drawn_and_rested_without_touching_the_notes() {
+        let mut harness = Harness::new();
+        harness.click((1.6, 60), Modifiers::NONE);
+        let notes = harness.notes();
+        harness.roll.curve = Some(Controller::MODULATION);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let lane = GRID.with_min_y(GRID.bottom() - CURVE_HEIGHT);
+        let stroke = |harness: &mut Harness, button, from: (f64, f32), to: (f64, f32)| {
+            let at = |(time, height): (f64, f32)| {
+                let inner = lane.shrink2(vec2(0.0, CURVE_MARGIN));
+                pos2(
+                    harness.roll.x(GRID, time),
+                    inner.bottom() - height * inner.height(),
+                )
+            };
+            let (from, to) = (at(from), at(to));
+            harness.stroke(button, from, to, Modifiers::NONE);
+        };
+        // Montée d'une seconde, à une demi-seconde du début du clip.
+        stroke(&mut harness, PointerButton::Primary, (1.5, 0.0), (2.5, 1.0));
+        let curve = |harness: &Harness| {
+            let clip = &harness.project.tracks[0].clips[0];
+            clip.curve(Controller::MODULATION).cloned()
+        };
+        let drawn = curve(&harness).unwrap();
+        assert!((drawn.value_at(1.0) - 0.5).abs() < 0.03, "{drawn:?}");
+        assert_eq!((drawn.value_at(0.4), drawn.value_at(1.6)), (0.0, 0.0));
+        stroke(
+            &mut harness,
+            PointerButton::Secondary,
+            (1.9, 0.5),
+            (2.1, 0.5),
+        );
+        let rested = curve(&harness).unwrap();
+        assert_eq!(rested.value_at(1.0), 0.0);
+        assert!(rested.value_at(1.3) > 0.7);
+        stroke(
+            &mut harness,
+            PointerButton::Secondary,
+            (1.0, 0.5),
+            (3.0, 0.5),
+        );
+        assert_eq!(curve(&harness), None);
+        assert_eq!(harness.notes(), notes);
+    }
+
+    #[test]
+    fn quantizing_spares_the_notes_left_out() {
+        let mut harness = Harness::new();
+        for (time, pitch) in [(1.52, 60), (1.77, 62)] {
+            harness.click((time, pitch), Modifiers::ALT);
+        }
+        // La dernière posée est choisie.
+        harness.roll.quantize(&mut harness.project);
+        assert_eq!(harness.notes(), [(0.52, 0.25, 60), (0.75, 0.25, 62)]);
+        harness.roll.selected.clear();
+        harness.roll.quantize(&mut harness.project);
+        assert_eq!(harness.notes(), [(0.5, 0.25, 60), (0.75, 0.25, 62)]);
     }
 
     #[test]

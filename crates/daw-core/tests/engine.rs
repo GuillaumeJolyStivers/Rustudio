@@ -469,6 +469,45 @@ fn the_metronome_follows_a_loop_even_without_tracks() {
 }
 
 #[test]
+fn a_count_in_beats_four_times_then_starts_in_place() {
+    let (mut handle, mut processor) = engine();
+    set_clip(&mut handle, 0, constant(0.5, 200_000));
+    render(&mut processor, 64);
+    // Au deuxième temps d'une mesure, métronome coupé.
+    handle.send(Command::Seek(24_000)).unwrap();
+    handle.send(Command::SetRecording(true)).unwrap();
+    handle.send(Command::CountIn(4)).unwrap();
+    handle.send(Command::Play).unwrap();
+    let (left, _) = render(&mut processor, 95_000);
+    let expected: Vec<usize> = (0..4).map(|beat| beat * 24_000 + 1).collect();
+    assert_eq!(onsets(&left), expected);
+    // Le premier temps de la mesure est le quatrième battu, plus aigu.
+    assert!(left[72_001] > left[1] * 1.4);
+    assert_eq!(processor.playing_position(), None);
+    let transport = handle.transport();
+    assert_eq!((transport.playhead, transport.counting), (24_000, 1_000));
+    assert!(transport.playing);
+
+    let (left, _) = render(&mut processor, 25_000);
+    assert!(left[..1_000].iter().all(|sample| *sample == 0.0));
+    assert!((left[2_000] - 0.5).abs() < 1.0e-3);
+    assert_eq!(processor.playing_position(), Some(48_000));
+    assert_eq!(handle.transport().counting, 0);
+
+    // Arrêter en plein décompte l'annule.
+    handle.send(Command::Pause).unwrap();
+    render(&mut processor, SETTLE);
+    handle.send(Command::CountIn(4)).unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 1_000);
+    handle.send(Command::Pause).unwrap();
+    assert_eq!(render(&mut processor, 1_000).0, [0.0; 1_000]);
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 1_000);
+    assert!(processor.playing_position().is_some());
+}
+
+#[test]
 fn recording_rolls_past_the_loop_and_the_content() {
     let (mut handle, mut processor) = engine();
     // Même sans aucun contenu.
