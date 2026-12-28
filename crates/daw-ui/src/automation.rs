@@ -136,6 +136,9 @@ impl PluginAutomation {
 
 pub fn effect_name(param: EffectParam) -> &'static str {
     match param {
+        EffectParam::GateRange => "Atténuation",
+        EffectParam::GateHold => "Maintien",
+        EffectParam::Drive => "Intensité",
         EffectParam::LowCut => "Coupe-bas",
         EffectParam::LowFrequency => "Grave",
         EffectParam::LowGain => "Gain grave",
@@ -144,15 +147,15 @@ pub fn effect_name(param: EffectParam) -> &'static str {
         EffectParam::MidQ => "Finesse (Q)",
         EffectParam::HighFrequency => "Aigu",
         EffectParam::HighGain => "Gain aigu",
-        EffectParam::Threshold => "Seuil",
+        EffectParam::GateThreshold | EffectParam::Threshold => "Seuil",
         EffectParam::Ratio => "Rapport",
         EffectParam::Attack => "Attaque",
-        EffectParam::Release => "Relâchement",
-        EffectParam::Makeup => "Gain de sortie",
+        EffectParam::GateRelease | EffectParam::Release => "Relâchement",
+        EffectParam::Makeup | EffectParam::SaturationOutput => "Gain de sortie",
         EffectParam::EchoFeedback => "Répétitions",
         EffectParam::ReverbDecay => "Durée",
         EffectParam::EchoTone | EffectParam::ReverbTone => "Coupe-haut",
-        EffectParam::EchoMix | EffectParam::ReverbMix => "Dosage",
+        EffectParam::SaturationMix | EffectParam::EchoMix | EffectParam::ReverbMix => "Dosage",
     }
 }
 
@@ -339,13 +342,19 @@ pub fn format(shown: &Shown, value: f32) -> String {
             | EffectParam::HighFrequency
             | EffectParam::EchoTone
             | EffectParam::ReverbTone => format!("{value:.0} Hz"),
-            EffectParam::EchoFeedback | EffectParam::EchoMix | EffectParam::ReverbMix => {
+            EffectParam::SaturationMix
+            | EffectParam::EchoFeedback
+            | EffectParam::EchoMix
+            | EffectParam::ReverbMix => {
                 format!("{:.0} %", value * 100.0)
             }
             EffectParam::ReverbDecay => format!("{value:.1} s"),
             EffectParam::MidQ => format!("{value:.2}"),
             EffectParam::Ratio => format!("{value:.1}:1"),
-            EffectParam::Attack | EffectParam::Release => format!("{value:.1} ms"),
+            EffectParam::Attack
+            | EffectParam::Release
+            | EffectParam::GateHold
+            | EffectParam::GateRelease => format!("{value:.1} ms"),
             _ => format!("{value:+.1} dB"),
         },
         Key::Plugin(..) if shown.scale.stepped => format!("{value:.0}"),
@@ -404,8 +413,11 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
             ui.close();
         }
     };
-    own(ui, Target::Volume, "Volume", "Volume".to_owned());
-    own(ui, Target::Pan, "Panoramique", "Panoramique".to_owned());
+    // Le volume général reste un réglage d'écoute et d'export, sans courbe.
+    if strip != Strip::Master {
+        own(ui, Target::Volume, "Volume", "Volume".to_owned());
+        own(ui, Target::Pan, "Panoramique", "Panoramique".to_owned());
+    }
     if matches!(strip, Strip::Track(_)) {
         for (bus, content) in project.buses.iter().enumerate() {
             let name = format!("Départ {}", content.name);
@@ -414,11 +426,17 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
     }
     let effects: EffectSettings = project.effects(strip);
     for (title, enabled, kind) in [
+        ("Porte de bruit", effects.gate.enabled, EffectKind::Gate),
         ("Égaliseur", effects.eq.enabled, EffectKind::Equalizer),
         (
             "Compresseur",
             effects.compressor.enabled,
             EffectKind::Compressor,
+        ),
+        (
+            "Saturation",
+            effects.saturation.enabled,
+            EffectKind::Saturation,
         ),
         ("Écho", effects.echo.enabled, EffectKind::Echo),
         ("Réverbération", effects.reverb.enabled, EffectKind::Reverb),

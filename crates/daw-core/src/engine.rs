@@ -13,17 +13,19 @@ use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
 use crate::limiter::{Limiter, LimiterSettings};
 use crate::live::{LiveEvent, LiveInput, LiveOutput, live};
+use crate::loudness::Weighting;
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
 use crate::monitor::MonitorSource;
 use crate::playlist::Playlist;
-use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin};
+use crate::plugin::{MAX_PLUGIN_LATENCY, PlayState, Plugin, is_audible};
 use crate::sampler::Bank;
+use crate::sidechain::{MASTER, Sidechains};
 use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
 use crate::tempo::{DEFAULT_TEMPO, TempoMap};
-use crate::track::{Mix, Source, Track};
+use crate::track::{Mix, Outputs, Source, Track};
 use crate::transport::Transport;
 
 /// Nombre de pistes du moteur, toutes pré-allouées.
@@ -43,6 +45,8 @@ const COMMANDS_PER_BLOCK: usize = 128;
 const GARBAGE_CAPACITY: usize = 256;
 const METER_CAPACITY: usize = 64;
 const METER_RATE_HZ: usize = 120;
+/// Plus d'une minute de mesures de niveau, si l'interface ne les relève plus.
+const LOUDNESS_CAPACITY: usize = 1_024;
 const FADE_SECONDS: f32 = 0.005;
 /// Avance exigée du disque avant un départ, en fraction de seconde : sans elle, la
 /// lecture pourrait démarrer puis s'interrompre aussitôt.
@@ -53,6 +57,8 @@ const HEAD_START_DIVISOR: usize = 4;
 pub enum Strip {
     Track(usize),
     Bus(usize),
+    /// Mixage général, avant son volume et le limiteur.
+    Master,
 }
 
 /// Ordres discrets, transmis dans l'ordre par la file SPSC.
@@ -257,6 +263,7 @@ pub(crate) fn build(
     let (command_tx, command_rx) = RingBuffer::new(COMMAND_CAPACITY);
     let (garbage_tx, garbage_rx) = RingBuffer::new(GARBAGE_CAPACITY);
     let (meter_tx, meter_rx) = RingBuffer::new(METER_CAPACITY);
+    let (loudness_tx, loudness_rx) = RingBuffer::new(LOUDNESS_CAPACITY);
     let shared = Arc::new(Shared {
         master_gain: AtomicU32::new(1.0_f32.to_bits()),
         metronome: AtomicBool::new(false),
@@ -268,6 +275,7 @@ pub(crate) fn build(
         disk_waits: AtomicU32::new(0),
     });
     let rate = sample_rate as f32;
+    let stage = lookahead_frames(rate) + MAX_PLUGIN_LATENCY;
     let (live_input, live_output) = live();
 
     let handle = EngineHandle {
@@ -275,6 +283,7 @@ pub(crate) fn build(
         commands: command_tx,
         garbage: garbage_rx,
         meters: meter_rx,
+        loudness: loudness_rx,
         shared: Arc::clone(&shared),
         streamer: Streamer::new(),
         live: Some(live_input),
@@ -293,8 +302,10 @@ pub(crate) fn build(
         tracks: (0..MAX_TRACKS).map(|_| Track::new(rate)).collect(),
         buses: (0..MAX_BUSES).map(|_| Channel::new(rate)).collect(),
         lookahead: lookahead_frames(rate),
-        direct_delay: Delay::new(lookahead_frames(rate) + MAX_PLUGIN_LATENCY),
-        click_delay: Delay::new(2 * (lookahead_frames(rate) + MAX_PLUGIN_LATENCY)),
+        master: Box::new(Channel::new(rate)),
+        sidechains: Sidechains::new(stage),
+        direct_delay: Delay::new(stage),
+        click_delay: Delay::new(3 * stage),
         // Rien n'a encore joué.
         quiet_frames: usize::MAX,
         content_end: 0,
@@ -308,6 +319,8 @@ pub(crate) fn build(
         master_gain: Smoother::new(1.0, GAIN_SMOOTHING_SECONDS, rate),
         metronome: Metronome::new(sample_rate),
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
+        weighting: Weighting::new(sample_rate),
+        loudness: loudness_tx,
     };
     (handle, processor)
 }
@@ -318,6 +331,7 @@ pub struct EngineHandle {
     commands: Producer<Command>,
     garbage: Consumer<Retired>,
     meters: Consumer<MeterFrame>,
+    loudness: Consumer<f64>,
     shared: Arc<Shared>,
     streamer: Streamer,
     live: Option<LiveInput>,
@@ -386,6 +400,12 @@ impl EngineHandle {
         merged
     }
 
+    /// Énergie de chaque dixième de seconde sorti depuis le dernier appel, à ranger
+    /// dans un [`crate::LoudnessHistory`].
+    pub fn drain_loudness(&mut self) -> impl Iterator<Item = f64> {
+        (0..self.loudness.slots()).map_while(|_| self.loudness.pop().ok())
+    }
+
     /// Détruit ici, hors temps réel, les contenus que le thread audio a rendus.
     pub fn collect_garbage(&mut self) {
         while let Ok(retired) = self.garbage.pop() {
@@ -434,11 +454,13 @@ pub struct AudioProcessor {
     /// plusieurs fois sur la pile, d'un mégaoctet seulement sous Windows.
     tracks: Box<[Track]>,
     buses: Box<[Channel]>,
+    master: Box<Channel>,
+    sidechains: Sidechains,
     /// Retard d'un compresseur en mode anticipation.
     lookahead: usize,
     /// Aligne sur les bus ce qui va directement au mixage général.
     direct_delay: Delay,
-    /// Aligne le métronome sur le mixage. Sa longueur est le retard des deux étages.
+    /// Aligne le métronome sur le mixage. Sa longueur est le retard des trois étages.
     click_delay: Delay,
     /// Échantillons écoulés depuis que la timeline s'est tue.
     quiet_frames: usize,
@@ -458,6 +480,8 @@ pub struct AudioProcessor {
     master_gain: Smoother,
     metronome: Metronome,
     meter: MeterTap,
+    weighting: Weighting,
+    loudness: Producer<f64>,
 }
 
 impl AudioProcessor {
@@ -478,7 +502,8 @@ impl AudioProcessor {
 
     fn channels(&self) -> impl Iterator<Item = &Channel> {
         let tracks = self.tracks.iter().map(|track| &track.channel);
-        tracks.chain(&self.buses)
+        let buses = self.buses.iter();
+        tracks.chain(buses).chain(std::iter::once(&*self.master))
     }
 
     /// Vrai si un écho ou une réverbération s'entend encore.
@@ -577,6 +602,7 @@ impl AudioProcessor {
             }
             self.tracks.iter_mut().for_each(Track::settle);
             self.buses.iter_mut().for_each(Channel::settle);
+            self.master.settle();
             if !self.is_ringing() {
                 self.master_gain.snap();
             }
@@ -633,6 +659,11 @@ impl AudioProcessor {
         }
 
         self.meter.observe_master(left, right);
+        let loudness = &mut self.loudness;
+        self.weighting.push(left, right, |energy| {
+            // File pleine : plus personne ne lit ces mesures.
+            let _ = loudness.push(energy);
+        });
     }
 
     /// Relit les courbes si c'est le moment, et raccourcit le morceau pour qu'il ne
@@ -661,6 +692,7 @@ impl AudioProcessor {
         for bus in &mut self.buses {
             bus.follow(&self.clock);
         }
+        self.master.follow(&self.clock);
     }
 
     /// Lit l'entrée écoutée. Renvoie faux si elle est muette.
@@ -685,6 +717,7 @@ impl AudioProcessor {
         self.quiet_frames < self.latency()
             || self.tracks.iter().any(Track::is_ringing)
             || self.buses.iter().any(Channel::is_ringing)
+            || self.master.is_ringing()
     }
 
     /// Rend un morceau d'un seul tenant. Sans `source`, la timeline est muette et
@@ -720,18 +753,27 @@ impl AudioProcessor {
             bar_start,
             bar,
         };
-        let mut master = Mix::SILENCE;
-        let mut buses = [Mix::SILENCE; MAX_BUSES];
-        for (index, track) in self.tracks.iter_mut().enumerate() {
+        let mut outputs = Outputs {
+            master: Mix::SILENCE,
+            buses: [Mix::SILENCE; MAX_BUSES],
+        };
+        for rank in 0..self.tracks.len() {
+            // Un pilote passe avant ce qu'il pilote.
+            let index = self.sidechains.at(rank);
             let input = input.filter(|_| index == self.monitor_track);
-            let activity = track.mix_into(&state, source, input, frames, &mut master, &mut buses);
+            let links = self.sidechains.track(index, frames);
+            let track = &mut self.tracks[index];
+            let activity = track.mix_into(&state, source, input, frames, links, &mut outputs);
             self.meter.observe(Strip::Track(index), activity);
         }
+        let Outputs { master, buses } = &mut outputs;
         let (mix_left, mix_right) = (&mut master.left[..frames], &mut master.right[..frames]);
         self.direct_delay.process(mix_left, mix_right);
-        for (index, (channel, bus)) in self.buses.iter_mut().zip(&mut buses).enumerate() {
+        for (index, (channel, bus)) in self.buses.iter_mut().zip(buses).enumerate() {
             let (bus_left, bus_right) = (&mut bus.left[..frames], &mut bus.right[..frames]);
-            let Some(activity) = channel.process(&state, bus.fed, bus_left, bus_right) else {
+            let links = self.sidechains.late(index, frames);
+            let Some(activity) = channel.process(&state, bus.fed, links, bus_left, bus_right)
+            else {
                 continue;
             };
             self.meter.observe(Strip::Bus(index), activity);
@@ -742,6 +784,13 @@ impl AudioProcessor {
                 *left += bus_left;
                 *right += bus_right;
             }
+        }
+
+        // L'attente des pistes directes a pu déplacer le son : lui seul compte ici.
+        let fed = is_audible(mix_left, mix_right);
+        let links = self.sidechains.late(MASTER, frames);
+        if let Some(activity) = self.master.process(&state, fed, links, mix_left, mix_right) {
+            self.meter.observe(Strip::Master, activity);
         }
 
         let (mut click_left, mut click_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
@@ -778,8 +827,9 @@ impl AudioProcessor {
         self.meter.observe_limiter(reduction);
     }
 
-    /// Retards des deux étages, pistes puis bus, si `change` s'appliquait.
-    fn stage_latencies(&self, change: Option<(Strip, &EffectSettings)>) -> [StageLatency; 2] {
+    /// Retards des trois étages, pistes, bus puis mixage général, si `change`
+    /// s'appliquait.
+    fn stage_latencies(&self, change: Option<(Strip, &EffectSettings)>) -> [StageLatency; 3] {
         let ahead = |strip: Strip, channel: &Channel| match change {
             Some((changed, effects)) if changed == strip => effects.uses_lookahead(),
             _ => channel.effects().uses_lookahead(),
@@ -798,6 +848,10 @@ impl AudioProcessor {
             stage(
                 buses.any(|(index, channel)| ahead(Strip::Bus(index), channel)),
                 self.buses.iter().map(Channel::plugin_latency).max(),
+            ),
+            stage(
+                ahead(Strip::Master, &self.master),
+                Some(self.master.plugin_latency()),
             ),
         ]
     }
@@ -1089,11 +1143,12 @@ impl AudioProcessor {
                         Some(bus) => bus.replace_automation(automation),
                         None => automation,
                     },
+                    Strip::Master => self.master.replace_automation(automation),
                 };
                 self.retire(old.map(Retired::Automation));
                 self.curves_changed = true;
-                self.automated = self.tracks.iter().any(|track| track.channel.is_automated())
-                    || self.buses.iter().any(Channel::is_automated);
+                let automated = self.channels().any(Channel::is_automated);
+                self.automated = automated;
             }
         }
     }
@@ -1107,6 +1162,11 @@ impl AudioProcessor {
         if let Some(channel) = self.channel_mut(strip) {
             channel.set_effects(effects);
         }
+        let (tracks, buses, master) = (&self.tracks, &self.buses, &self.master);
+        self.sidechains.connect(
+            |track| tracks[track].channel.effects().driver(),
+            |rank| buses.get(rank).unwrap_or(master).effects().driver(),
+        );
         self.update_latencies(before);
     }
 
@@ -1114,14 +1174,15 @@ impl AudioProcessor {
         match strip {
             Strip::Track(index) => self.tracks.get_mut(index).map(|track| &mut track.channel),
             Strip::Bus(index) => self.buses.get_mut(index),
+            Strip::Master => Some(&mut self.master),
         }
     }
 
     /// Réaligne tout. Chaque tranche d'un étage attend la plus lente ; un plugin
     /// changé de place peut modifier les attentes sans changer l'étage.
-    fn update_latencies(&mut self, before: [StageLatency; 2]) {
+    fn update_latencies(&mut self, before: [StageLatency; 3]) {
         let after = self.stage_latencies(None);
-        let [tracks, buses] = after;
+        let [tracks, buses, master] = after;
         for track in &mut self.tracks {
             let wait = tracks.plugins.saturating_sub(track.plugin_latency());
             let timing = Timing {
@@ -1140,9 +1201,17 @@ impl AudioProcessor {
             };
             channel.set_latency(buses.lookahead, wait, timing);
         }
+        let entry = tracks.total() + buses.total();
+        let timing = Timing {
+            entry,
+            effects: entry + master.plugins,
+            output: entry + master.total(),
+        };
+        self.master.set_latency(master.lookahead, 0, timing);
         if before != after {
             self.direct_delay.set_length(buses.total());
-            self.click_delay.set_length(tracks.total() + buses.total());
+            self.sidechains.set_latency(buses.total(), master.total());
+            self.click_delay.set_length(entry + master.total());
         }
     }
 

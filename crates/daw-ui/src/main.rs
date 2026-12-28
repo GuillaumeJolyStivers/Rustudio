@@ -10,6 +10,7 @@ mod detail;
 mod document;
 mod export;
 mod kit;
+mod loudness_meter;
 mod media;
 mod mixer;
 mod peak_meter;

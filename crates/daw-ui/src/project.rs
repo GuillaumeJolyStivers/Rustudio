@@ -2,6 +2,7 @@
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
@@ -47,8 +48,9 @@ const MAX_START_SECONDS: f64 = 86_400.0;
 /// 8 : écho, réverbération et limiteur. 9 : mesures et changements de tempo.
 /// 10 : échantillonneur. 11 : pistes gelées, jusqu'à 128 pistes et 16 bus.
 /// 12 : gain des clips et repères. 13 : prises, région d'enregistrement, entrée par piste.
-/// 14 : durée et hauteur des clips.
-const FILE_VERSION: u32 = 14;
+/// 14 : durée et hauteur des clips. 15 : effets du mixage général, pilotes, porte de bruit
+/// et saturation.
+const FILE_VERSION: u32 = 15;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -412,10 +414,28 @@ pub struct Track {
 }
 
 /// Réglages qui agissent après le rendu d'une piste gelée.
+fn without_key(mut effects: EffectSettings) -> EffectSettings {
+    effects.compressor.key = None;
+    effects
+}
+
 fn is_after_freeze(curve: &Automation) -> bool {
     match curve.target {
         Target::Volume | Target::Pan | Target::Send(_) => true,
         Target::Effect(_) => false,
+    }
+}
+
+/// Rang d'une piste après qu'une autre est passée de `from` à `to`.
+pub fn moved_rank(track: usize, from: usize, to: usize) -> usize {
+    if track == from {
+        to
+    } else if from < track && track <= to {
+        track - 1
+    } else if to <= track && track < from {
+        track + 1
+    } else {
+        track
     }
 }
 
@@ -475,7 +495,7 @@ impl Track {
         track
     }
 
-    /// Vrai si un même rendu vaut pour les deux pistes, à tempo égal.
+    /// Vrai si un même rendu vaut pour les deux pistes, à tempo égal et à pilotes égaux.
     fn renders_like(&self, other: &Self) -> bool {
         fn same_slot(a: &PluginSlot, b: &PluginSlot) -> bool {
             // Le fichier d'un plugin peut changer de place.
@@ -493,7 +513,7 @@ impl Track {
         };
         instruments
             && self.clips == other.clips
-            && self.effects == other.effects
+            && without_key(self.effects) == without_key(other.effects)
             && self.plugins.len() == other.plugins.len()
             && (self.plugins.iter().zip(&other.plugins)).all(|(a, b)| same_slot(a, b))
             && effects(self).eq(effects(other))
@@ -590,6 +610,24 @@ pub struct Bus {
     pub automation: Vec<Automation>,
 }
 
+/// Traitement du mixage général, avant son volume et le limiteur.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MasterStrip {
+    pub effects: EffectSettings,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginSlot>,
+    /// Seulement des réglages d'effets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Automation>,
+}
+
+impl MasterStrip {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Région répétée, ou seule enregistrée. Garde sa place quand elle est désactivée.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct LoopRange {
@@ -642,6 +680,8 @@ pub struct Project {
     /// Un fichier d'avant l'étape 19 n'en a pas : son mixage reste tel quel.
     #[serde(default)]
     pub limiter: LimiterSettings,
+    #[serde(default, skip_serializing_if = "MasterStrip::is_empty")]
+    pub master: MasterStrip,
     pub tracks: Vec<Track>,
     #[serde(default)]
     pub buses: Vec<Bus>,
@@ -660,6 +700,7 @@ impl Default for Project {
                 enabled: true,
                 ..Default::default()
             },
+            master: MasterStrip::default(),
             tracks: Vec::new(),
             buses: Vec::new(),
         }
@@ -851,21 +892,108 @@ impl Project {
         if from < self.tracks.len() && to < self.tracks.len() {
             let track = self.tracks.remove(from);
             self.tracks.insert(to, track);
+            self.renumber_drivers(|track| Some(moved_rank(track, from, to)));
         }
     }
 
-    /// Projet réduit à une piste, à rendre pour la geler.
+    /// Supprime une piste. Ce qu'elle pilotait suit de nouveau son propre son.
+    pub fn remove_track(&mut self, index: usize) {
+        self.tracks.remove(index);
+        self.renumber_drivers(|track| match track.cmp(&index) {
+            Ordering::Less => Some(track),
+            Ordering::Equal => None,
+            Ordering::Greater => Some(track - 1),
+        });
+    }
+
+    fn renumber_drivers(&mut self, new: impl Fn(usize) -> Option<usize>) {
+        let tracks = self.tracks.iter_mut().map(|track| &mut track.effects);
+        let buses = self.buses.iter_mut().map(|bus| &mut bus.effects);
+        let all = tracks.chain(buses).chain([&mut self.master.effects]);
+        for effects in all {
+            effects.compressor.key = effects.compressor.key.and_then(&new);
+        }
+    }
+
+    /// Vrai si `track` suit `other`, directement ou de proche en proche, ou est elle.
+    fn follows(&self, track: usize, other: usize) -> bool {
+        let mut at = Some(track);
+        // Un cercle ne fait pas tourner sans fin.
+        for _ in 0..=self.tracks.len() {
+            match at {
+                Some(track) if track == other => return true,
+                Some(track) => {
+                    let track = self.tracks.get(track);
+                    at = track.and_then(|track| track.effects.compressor.key);
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Pistes qui peuvent piloter le compresseur de cette tranche. Celles qui la
+    /// suivent déjà en sont exclues : chacune attendrait l'autre.
+    pub fn possible_drivers(&self, strip: Strip) -> Vec<(usize, String)> {
+        let tracks = self.tracks.iter().enumerate();
+        let allowed = tracks.filter(|(index, _)| match strip {
+            Strip::Track(track) => !self.follows(*index, track),
+            Strip::Bus(_) | Strip::Master => true,
+        });
+        allowed
+            .map(|(index, track)| (index, track.name.clone()))
+            .collect()
+    }
+
+    /// Ne garde que ces pistes, dans cet ordre. Celles qui les pilotent, ou qui
+    /// pilotent un bus ou le mixage général, viennent ensuite, muettes.
+    pub fn keep_tracks(&mut self, kept: &[usize]) {
+        let mut chosen = kept.to_vec();
+        let buses = self.buses.iter().map(|bus| &bus.effects);
+        let mut drivers: Vec<_> = buses
+            .chain([&self.master.effects])
+            .filter_map(EffectSettings::driver)
+            .collect();
+        let mut seen = 0;
+        loop {
+            for driver in drivers.drain(..) {
+                if !chosen.contains(&driver) && driver < self.tracks.len() {
+                    chosen.push(driver);
+                }
+            }
+            let Some(track) = chosen.get(seen) else {
+                break;
+            };
+            let track = &self.tracks[*track];
+            // Le rendu d'une piste gelée contient déjà l'effet de son pilote.
+            drivers.extend(track.effects.driver().filter(|_| track.frozen.is_none()));
+            seen += 1;
+        }
+        let tracks = chosen.iter().enumerate().map(|(rank, index)| {
+            let mut track = self.tracks[*index].clone();
+            if rank >= kept.len() {
+                (track.muted, track.soloed) = (true, false);
+            }
+            track
+        });
+        self.tracks = tracks.collect();
+        self.renumber_drivers(|track| chosen.iter().position(|chosen| *chosen == track));
+    }
+
+    /// Projet réduit à une piste et à ce qui la pilote, à rendre pour la geler.
     pub fn to_freeze(&self, track: usize) -> Option<Self> {
-        let track = self.tracks.get(track)?.before_freeze();
+        let mut source = self.clone();
+        *source.tracks.get_mut(track)? = self.tracks[track].before_freeze();
+        source.buses.clear();
+        source.master = MasterStrip::default();
+        source.keep_tracks(&[track]);
         Some(Self {
-            tracks: vec![track],
-            buses: Vec::new(),
             master_db: 0.0,
             limiter: LimiterSettings {
                 enabled: false,
                 ..self.limiter
             },
-            ..self.clone()
+            ..source
         })
     }
 
@@ -873,14 +1001,38 @@ impl Project {
     /// piste a changé depuis.
     pub fn freeze(&mut self, source: &Self, path: PathBuf) -> bool {
         let same_tempo = self.same_tempo(source);
-        let rendered = source.tracks.first();
-        let track = self.tracks.iter_mut().find(|track| {
-            let alike =
-                |rendered: &Track| track.name == rendered.name && track.renders_like(rendered);
-            track.frozen.is_none() && rendered.is_some_and(alike)
+        let Some(rendered) = source.tracks.first().filter(|_| same_tempo) else {
+            return false;
+        };
+        let alike = (0..self.tracks.len()).find(|index| {
+            let track = &self.tracks[*index];
+            track.frozen.is_none()
+                && track.name == rendered.name
+                && self.renders_same(*index, source, 0)
         });
-        let track = track.filter(|_| same_tempo);
-        track.map(|track| track.frozen = Some(path)).is_some()
+        if let Some(index) = alike {
+            self.tracks[index].frozen = Some(path);
+        }
+        alike.is_some()
+    }
+
+    /// Vrai si ces deux pistes et celles qui les pilotent donnent le même rendu.
+    fn renders_same(&self, track: usize, other: &Self, other_track: usize) -> bool {
+        let mut pair = (track, other_track);
+        for _ in 0..=self.tracks.len() {
+            let (Some(a), Some(b)) = (self.tracks.get(pair.0), other.tracks.get(pair.1)) else {
+                return false;
+            };
+            if !a.renders_like(b) {
+                return false;
+            }
+            pair = match (a.effects.driver(), b.effects.driver()) {
+                (Some(a), Some(b)) => (a, b),
+                (None, None) => return true,
+                _ => return false,
+            };
+        }
+        false
     }
 
     fn same_tempo(&self, other: &Self) -> bool {
@@ -892,19 +1044,19 @@ impl Project {
     /// Renvoie leurs noms.
     pub fn thaw_changed(&mut self, before: &Self) -> Vec<String> {
         let same_tempo = self.same_tempo(before);
-        let mut thawed = Vec::new();
-        for track in self
-            .tracks
-            .iter_mut()
-            .filter(|track| track.frozen.is_some())
-        {
-            let old = before.tracks.iter().find(|old| old.frozen == track.frozen);
-            if old.is_some_and(|old| !same_tempo || !track.renders_like(old)) {
-                track.frozen = None;
-                thawed.push(track.name.clone());
-            }
-        }
-        thawed
+        let stale = |index: &usize| {
+            let frozen = &self.tracks[*index].frozen;
+            let mut olds = before.tracks.iter();
+            let old = olds.position(|old| frozen.is_some() && old.frozen == *frozen);
+            old.is_some_and(|old| !same_tempo || !self.renders_same(*index, before, old))
+        };
+        let stale: Vec<_> = (0..self.tracks.len()).filter(stale).collect();
+        let thaw = |index: usize| {
+            let track = &mut self.tracks[index];
+            track.frozen = None;
+            track.name.clone()
+        };
+        stale.into_iter().map(thaw).collect()
     }
 
     pub fn end(&self) -> f64 {
@@ -963,6 +1115,7 @@ impl Project {
         tracks
             .flat_map(|track| track.instrument_plugin.iter().chain(&track.plugins))
             .chain(buses)
+            .chain(&self.master.plugins)
     }
 
     pub fn plugins_mut(&mut self) -> impl Iterator<Item = &mut PluginSlot> {
@@ -971,12 +1124,22 @@ impl Project {
         tracks
             .flat_map(|track| track.instrument_plugin.iter_mut().chain(&mut track.plugins))
             .chain(buses)
+            .chain(&mut self.master.plugins)
     }
 
     pub fn has_strip(&self, strip: Strip) -> bool {
         match strip {
             Strip::Track(index) => index < self.tracks.len(),
             Strip::Bus(index) => index < self.buses.len(),
+            Strip::Master => true,
+        }
+    }
+
+    pub fn strip_name(&self, strip: Strip) -> Option<&str> {
+        match strip {
+            Strip::Track(index) => self.tracks.get(index).map(|track| track.name.as_str()),
+            Strip::Bus(index) => self.buses.get(index).map(|bus| bus.name.as_str()),
+            Strip::Master => Some("Mixage général"),
         }
     }
 
@@ -990,6 +1153,7 @@ impl Project {
                 let bus = self.buses.get(index);
                 (None, bus.map_or(&[][..], |bus| &bus.plugins))
             }
+            Strip::Master => (None, &self.master.plugins[..]),
         };
         instrument.into_iter().chain(plugins)
     }
@@ -999,6 +1163,7 @@ impl Project {
         match strip {
             Strip::Track(index) => self.tracks.get(index).map(|track| &track.automation),
             Strip::Bus(index) => self.buses.get(index).map(|bus| &bus.automation),
+            Strip::Master => Some(&self.master.automation),
         }
         .map_or(&[], Vec::as_slice)
     }
@@ -1010,6 +1175,7 @@ impl Project {
                 .get_mut(index)
                 .map(|track| &mut track.automation),
             Strip::Bus(index) => self.buses.get_mut(index).map(|bus| &mut bus.automation),
+            Strip::Master => Some(&mut self.master.automation),
         }
     }
 
@@ -1025,6 +1191,7 @@ impl Project {
         match strip {
             Strip::Track(index) => self.tracks.get(index).map(|track| track.effects),
             Strip::Bus(index) => self.buses.get(index).map(|bus| bus.effects),
+            Strip::Master => Some(self.master.effects),
         }
         .unwrap_or_default()
     }
@@ -1040,6 +1207,7 @@ impl Project {
                 .buses
                 .get(index)
                 .map_or((0.0, 0.0), |bus| (bus.gain_db, bus.pan)),
+            Strip::Master => (self.master_db, 0.0),
         };
         match target {
             Target::Volume => gain_db,
@@ -1049,7 +1217,7 @@ impl Project {
                     .tracks
                     .get(index)
                     .map_or(GAIN_FLOOR_DB, |track| track.send_db(bus)),
-                Strip::Bus(_) => GAIN_FLOOR_DB,
+                Strip::Bus(_) | Strip::Master => GAIN_FLOOR_DB,
             },
             Target::Effect(param) => param.get(&self.effects(strip)),
         }
@@ -1078,6 +1246,7 @@ impl Project {
         let buses = buses.flat_map(|(index, bus)| chain(Strip::Bus(index), &bus.plugins));
         tracks
             .chain(buses)
+            .chain(chain(Strip::Master, &self.master.plugins))
             .map(|(place, slot)| Wanted {
                 id: slot.id,
                 key: &slot.key,
@@ -1613,6 +1782,20 @@ impl Project {
             bus.effects = bus.effects.sanitized();
             bus.plugins.truncate(MAX_PLUGINS);
             automation::sanitize(&mut bus.automation, 0, MAX_START_SECONDS);
+        }
+        let master = &mut self.master;
+        master.effects = master.effects.sanitized();
+        master.plugins.truncate(MAX_PLUGINS);
+        automation::sanitize(&mut master.automation, 0, MAX_START_SECONDS);
+        let on_effect = |curve: &Automation| matches!(curve.target, Target::Effect(_));
+        master.automation.retain(on_effect);
+        let track_count = self.tracks.len();
+        self.renumber_drivers(|track| (track < track_count).then_some(track));
+        for index in 0..track_count {
+            let driver = self.tracks[index].effects.compressor.key;
+            if driver.is_some_and(|driver| self.follows(driver, index)) {
+                self.tracks[index].effects.compressor.key = None;
+            }
         }
         let bus_count = self.buses.len();
         let range = &mut self.loop_range;
@@ -2483,6 +2666,120 @@ pub mod tests {
         assert_eq!(project.thaw_changed(&before), ["Basse"]);
         // Un rendu arrivé trop tard est refusé.
         assert!(!project.freeze(&source, "gel.wav".into()));
+    }
+
+    /// La piste 0 suit la 2, qui suit la 1.
+    fn driven() -> Project {
+        let clips = |id| vec![clip(id, 0.0, 1.0)];
+        let mut project = project(vec![clips(1), clips(2), clips(3), clips(4)]);
+        for (index, name) in ["Basse", "Caisse", "Nappe", "Voix"].into_iter().enumerate() {
+            project.tracks[index].name = name.to_owned();
+        }
+        project.add_bus();
+        for (index, driver) in [(0, 2), (2, 1)] {
+            let compressor = &mut project.tracks[index].effects.compressor;
+            (compressor.enabled, compressor.key) = (true, Some(driver));
+        }
+        let bus = &mut project.buses[0].effects.compressor;
+        (bus.enabled, bus.key) = (true, Some(1));
+        project
+    }
+
+    fn driver(project: &Project, name: &str) -> Option<String> {
+        let track = project.tracks.iter().find(|track| track.name == name)?;
+        let driver = track.effects.compressor.key?;
+        Some(project.tracks[driver].name.clone())
+    }
+
+    #[test]
+    fn drivers_follow_their_track_and_never_form_a_circle() {
+        let mut project = driven();
+        project.master.effects.compressor.key = Some(3);
+        let names = |project: &Project, strip| {
+            let drivers = project.possible_drivers(strip).into_iter();
+            drivers.map(|(_, name)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&project, Strip::Track(1)), ["Voix"]);
+        assert_eq!(names(&project, Strip::Track(2)), ["Caisse", "Voix"]);
+        assert_eq!(names(&project, Strip::Track(0)).len(), 3);
+        assert_eq!(names(&project, Strip::Master).len(), 4);
+
+        for (from, to) in [(0, 3), (3, 1), (2, 0)] {
+            project.move_track(from, to);
+            assert_eq!(driver(&project, "Basse").unwrap(), "Nappe");
+            assert_eq!(driver(&project, "Nappe").unwrap(), "Caisse");
+            let bus = project.buses[0].effects.compressor.key.unwrap();
+            assert_eq!(project.tracks[bus].name, "Caisse");
+        }
+        let gone = project
+            .tracks
+            .iter()
+            .position(|track| track.name == "Nappe");
+        project.remove_track(gone.unwrap());
+        assert_eq!(driver(&project, "Basse"), None);
+        let master = project.master.effects.compressor.key.unwrap();
+        assert_eq!(project.tracks[master].name, "Voix");
+    }
+
+    #[test]
+    fn the_master_strip_is_saved_and_bad_drivers_are_dropped() {
+        let mut saved = driven();
+        saved.master.effects.saturation.enabled = true;
+        saved.master.effects.compressor.key = Some(1);
+        saved.master.automation = vec![Automation {
+            target: Target::Effect(daw_core::effects::EffectParam::Drive),
+            points: vec![Point {
+                time: 1.0,
+                value: 12.0,
+            }],
+        }];
+        let reopened = Project::from_json(saved.to_json().unwrap()).unwrap();
+        assert_eq!(reopened.master, saved.master);
+        assert_eq!(reopened.buses, saved.buses);
+        assert_eq!(driver(&reopened, "Basse").unwrap(), "Nappe");
+        let plain = project(vec![]).to_json().unwrap().to_string();
+        assert!(!plain.contains("\"master\"") && !plain.contains("\"key\""));
+
+        saved.tracks[1].effects.compressor.key = Some(0);
+        saved.tracks[3].effects.compressor.key = Some(3);
+        saved.buses[0].effects.compressor.key = Some(99);
+        saved.master.automation[0].target = Target::Volume;
+        let safe = Project::from_json(saved.to_json().unwrap()).unwrap();
+        for track in 0..4 {
+            let key = safe.tracks[track].effects.compressor.key;
+            assert!(key.is_none_or(|key| !safe.follows(key, track)));
+        }
+        // Le cercle n'est ouvert qu'à un endroit.
+        let keys = safe.tracks.iter().map(|t| t.effects.compressor.key);
+        assert_eq!(keys.flatten().count(), 2);
+        assert_eq!(safe.buses[0].effects.compressor.key, None);
+        assert!(safe.master.automation.is_empty());
+    }
+
+    #[test]
+    fn a_frozen_track_thaws_when_its_driver_changes() {
+        let mut project = driven();
+        let source = project.to_freeze(0).unwrap();
+        let names: Vec<_> = source.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Basse", "Nappe", "Caisse"]);
+        let muted: Vec<_> = source.tracks.iter().map(|track| track.muted).collect();
+        assert_eq!(muted, [false, true, true]);
+        assert_eq!(driver(&source, "Basse").unwrap(), "Nappe");
+        project.move_track(1, 3);
+        assert!(project.freeze(&source, "gel.wav".into()));
+
+        let before = project.clone();
+        let caisse = 3;
+        project.move_track(0, 1);
+        project.tracks[caisse].gain_db = -20.0;
+        project.tracks[caisse].muted = true;
+        assert!(project.thaw_changed(&before).is_empty());
+        // Même de loin, le son du pilote compte.
+        project.tracks[caisse].clips[0].start = 0.5;
+        assert_eq!(project.thaw_changed(&before), ["Basse"]);
+        let mut project = before.clone();
+        project.remove_track(caisse);
+        assert_eq!(project.thaw_changed(&before), ["Basse"]);
     }
 
     #[test]

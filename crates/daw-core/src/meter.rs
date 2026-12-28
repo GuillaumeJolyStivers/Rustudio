@@ -1,6 +1,7 @@
 use rtrb::Producer;
 
 use crate::channel::Activity;
+use crate::effects::Reduction;
 use crate::engine::{MAX_BUSES, MAX_TRACKS, Strip};
 
 /// Crêtes gauche/droite.
@@ -22,9 +23,10 @@ pub struct MeterFrame {
     pub tracks: [StereoPeak; MAX_TRACKS],
     /// De même pour les bus.
     pub buses: [StereoPeak; MAX_BUSES],
-    /// Réduction maximale des compresseurs, en dB.
-    pub track_reductions: [f32; MAX_TRACKS],
-    pub bus_reductions: [f32; MAX_BUSES],
+    /// Réductions maximales des effets, en dB.
+    pub track_reductions: [Reduction; MAX_TRACKS],
+    pub bus_reductions: [Reduction; MAX_BUSES],
+    pub master_reduction: Reduction,
     /// De même pour le limiteur.
     pub limiter: f32,
 }
@@ -35,8 +37,9 @@ impl Default for MeterFrame {
             master: [0.0; 2],
             tracks: [[0.0; 2]; MAX_TRACKS],
             buses: [[0.0; 2]; MAX_BUSES],
-            track_reductions: [0.0; MAX_TRACKS],
-            bus_reductions: [0.0; MAX_BUSES],
+            track_reductions: [Reduction::default(); MAX_TRACKS],
+            bus_reductions: [Reduction::default(); MAX_BUSES],
+            master_reduction: Reduction::default(),
             limiter: 0.0,
         }
     }
@@ -59,8 +62,9 @@ impl MeterFrame {
             .into_iter()
             .chain(other.bus_reductions);
         for (reduction, other) in reductions.zip(others) {
-            *reduction = reduction.max(other);
+            reduction.merge(other);
         }
+        self.master_reduction.merge(other.master_reduction);
     }
 }
 
@@ -94,10 +98,14 @@ impl MeterTap {
                 pending.buses.get_mut(index),
                 pending.bus_reductions.get_mut(index),
             ),
+            // Sa crête est mesurée à la sortie.
+            Strip::Master => (None, Some(&mut pending.master_reduction)),
         };
-        if let (Some(peak), Some(reduction)) = (peak, reduction) {
+        if let Some(peak) = peak {
             merge_peak(peak, activity.peak);
-            *reduction = reduction.max(activity.reduction);
+        }
+        if let Some(reduction) = reduction {
+            reduction.merge(activity.reduction);
         }
     }
 

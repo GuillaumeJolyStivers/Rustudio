@@ -19,7 +19,7 @@ use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{
     CLIP_GAIN_DB, Clip, LevelEdit, LoopRange, MIN_CLIP_SECONDS, MIN_LOOP_SECONDS, Project,
-    Selection,
+    Selection, moved_rank,
 };
 use crate::stretch::{self, StretchEdit};
 use crate::strip::{self, Panel, TrackAction};
@@ -559,8 +559,9 @@ impl Timeline {
                 }
                 moved = self.drag_track(ui, project.tracks.len());
                 for index in 0..project.buses.len() {
-                    self.bus_row(ui, project, index, &beats);
+                    self.mix_row(ui, project, Strip::Bus(index), &beats);
                 }
+                self.mix_row(ui, project, Strip::Master, &beats);
                 // Le vide sous la dernière piste réagit comme un couloir.
                 let below = lanes.with_min_y(ui.cursor().top());
                 if below.is_positive() {
@@ -612,7 +613,7 @@ impl Timeline {
         }
         match chosen {
             Some((index, TrackAction::Remove)) => {
-                project.tracks.remove(index);
+                project.remove_track(index);
                 self.renumber(editing, |track| match track.cmp(&index) {
                     Ordering::Less => Some(track),
                     Ordering::Equal => None,
@@ -631,17 +632,7 @@ impl Timeline {
         }
         if let Some((from, to)) = moved {
             project.move_track(from, to);
-            self.renumber(editing, |track| {
-                Some(if track == from {
-                    to
-                } else if from < track && track <= to {
-                    track - 1
-                } else if to <= track && track < from {
-                    track + 1
-                } else {
-                    track
-                })
-            });
+            self.renumber(editing, |track| Some(moved_rank(track, from, to)));
         }
 
         // Au-dessus de tout le reste.
@@ -665,7 +656,7 @@ impl Timeline {
     fn renumber(&mut self, editing: &mut Option<Strip>, new: impl Fn(usize) -> Option<usize>) {
         let strip = |strip| match strip {
             Strip::Track(track) => new(track).map(Strip::Track),
-            bus @ Strip::Bus(_) => Some(bus),
+            other @ (Strip::Bus(_) | Strip::Master) => Some(other),
         };
         let curves = std::mem::take(&mut self.curves);
         let curves = curves.into_iter();
@@ -1035,9 +1026,9 @@ impl Timeline {
         painter
     }
 
-    /// Couloir d'un bus, présent seulement quand on montre une de ses courbes.
-    fn bus_row(&mut self, ui: &mut Ui, project: &mut Project, index: usize, beats: &[GridLine]) {
-        let strip = Strip::Bus(index);
+    /// Couloir d'un bus ou du mixage général, présent seulement quand on montre une de
+    /// ses courbes.
+    fn mix_row(&mut self, ui: &mut Ui, project: &mut Project, strip: Strip, beats: &[GridLine]) {
         let Some(shown) = self.curves.get(&strip) else {
             return;
         };
@@ -1046,11 +1037,11 @@ impl Timeline {
         let (row, _) = ui.allocate_exact_size(size, Sense::hover());
         let split = row.left() + STRIP_WIDTH;
         let builder = UiBuilder::new()
-            .id_salt(("bus strip", index))
+            .id_salt(("mix strip", strip))
             .max_rect(row.with_max_x(split).shrink2(vec2(6.0, 5.0)));
         let header = &mut ui.new_child(builder);
         header.horizontal(|ui| {
-            ui.strong(&project.buses[index].name);
+            ui.strong(project.strip_name(strip).unwrap_or_default());
             if ui
                 .small_button("×")
                 .on_hover_text("Masquer la courbe")

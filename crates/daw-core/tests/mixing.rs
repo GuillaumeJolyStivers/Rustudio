@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
-use daw_core::effects::EffectSettings;
+use daw_core::effects::{EffectSettings, Reduction};
 use daw_core::synth::{Note, SynthSettings, Wave};
 use daw_core::{
     AudioClip, AudioProcessor, Command, MeterFrame, Playlist, Space, Strip, create_engine,
@@ -258,8 +258,11 @@ fn meters_show_buses_and_gain_reduction() {
     assert!((frame.tracks[0][0] - 0.5).abs() < 1.0e-3);
     assert!(frame.buses[1][0] > 0.1 && frame.buses[0] == [0.0; 2]);
     // -6 dB, seuil -18, rapport 3 : 8 dB de réduction.
-    assert!((frame.bus_reductions[1] - 8.0).abs() < 0.1);
-    assert_eq!(frame.track_reductions, [0.0; daw_core::MAX_TRACKS]);
+    assert!((frame.bus_reductions[1].compressor - 8.0).abs() < 0.1);
+    assert_eq!(
+        frame.track_reductions,
+        [Reduction::default(); daw_core::MAX_TRACKS]
+    );
 }
 
 /// Le pire cas doit tenir largement dans le temps réel.

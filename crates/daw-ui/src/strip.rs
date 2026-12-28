@@ -220,10 +220,7 @@ pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
 }
 
 pub fn has_effects(effects: &EffectSettings, plugins: &[PluginSlot]) -> bool {
-    effects.eq.enabled
-        || effects.compressor.enabled
-        || effects.uses_space()
-        || plugins.iter().any(|slot| slot.enabled)
+    effects.is_active() || plugins.iter().any(|slot| slot.enabled)
 }
 
 /// Ouvre ou ferme les réglages d'une tranche. Coloré si un effet est actif.
@@ -235,7 +232,7 @@ pub fn effects_button(ui: &mut Ui, active: bool, strip: Strip, editing: &mut Opt
     }
     if ui
         .add(button)
-        .on_hover_text("Plugins, égaliseur, compresseur, sortie et départs")
+        .on_hover_text("Plugins et effets ; pour une piste, sortie et départs")
         .clicked()
     {
         *editing = (*editing != Some(strip)).then_some(strip);

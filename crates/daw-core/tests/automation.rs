@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
 use daw_core::dsp::{db_to_gain, pan_gains};
 use daw_core::effects::{
-    CompressorSettings, EchoSettings, EffectParam, EffectSettings, EqSettings, ReverbSettings,
+    CompressorSettings, EchoSettings, EffectParam, EffectSettings, EqSettings, GateSettings,
+    ReverbSettings, SaturationSettings,
 };
 use daw_core::{
     AudioClip, AudioProcessor, Automation, AutomationLane, Command, EngineHandle, Events,
@@ -92,6 +93,10 @@ const TRACK: Strip = Strip::Track(0);
 /// arrive en retard au volume.
 fn full_mix() -> Vec<Command> {
     let effects = EffectSettings {
+        gate: GateSettings {
+            enabled: true,
+            ..Default::default()
+        },
         eq: EqSettings {
             enabled: true,
             ..Default::default()
@@ -99,6 +104,10 @@ fn full_mix() -> Vec<Command> {
         compressor: CompressorSettings {
             enabled: true,
             lookahead: true,
+            ..Default::default()
+        },
+        saturation: SaturationSettings {
+            enabled: true,
             ..Default::default()
         },
         echo: EchoSettings {
@@ -109,6 +118,14 @@ fn full_mix() -> Vec<Command> {
             enabled: true,
             ..Default::default()
         },
+    };
+    let driven = EffectSettings {
+        compressor: CompressorSettings {
+            enabled: true,
+            key: Some(0),
+            ..Default::default()
+        },
+        ..Default::default()
     };
     vec![
         content(0, tone()),
@@ -150,11 +167,30 @@ fn full_mix() -> Vec<Command> {
                     Param::Effect(EffectParam::Threshold),
                     &[(0, 0.0), (50_000, -40.0)],
                 ),
+                (
+                    Param::Effect(EffectParam::GateThreshold),
+                    &[(0, -60.0), (90_000, -10.0)],
+                ),
+                (
+                    Param::Effect(EffectParam::Drive),
+                    &[(0, 0.0), (50_000, 20.0)],
+                ),
             ],
         ),
         curves(
             Strip::Bus(1),
             &[(Param::Gain, &[(0, 0.0), (95_000, -20.0)])],
+        ),
+        Command::SetEffects {
+            strip: Strip::Master,
+            effects: driven,
+        },
+        curves(
+            Strip::Master,
+            &[(
+                Param::Effect(EffectParam::Ratio),
+                &[(0, 1.0), (60_000, 10.0)],
+            )],
         ),
     ]
 }

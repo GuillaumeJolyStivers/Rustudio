@@ -31,6 +31,7 @@
 | 25. Export complet | Tout, la boucle ou les clips choisis ; un fichier par piste, ou par piste directe et par bus ; WAV 16, 24 et 32 bits flottants, FLAC 16 et 24 bits ; niveau visé en LUFS, crêtes sous -1 dB ; notes en `.mid`. Les fichiers de pistes directes et de bus, additionnés, redonnent le mixage sans limiteur |
 | 26. Prises | Chaque passage d'une boucle devient une prise calée, au micro comme au clavier ; montage en glissant sur les prises, joints fondus sur 10 ms ; région à enregistrer (« Punch ») ; plusieurs pistes à la fois, chacune avec son entrée. Reste à valider : une interface à plus de deux entrées, et un vrai clavier en boucle |
 | 27. Étirement et hauteur | Durée de 25 à 400 % sans changer la hauteur, hauteur de ±12 demi-tons sans changer la durée, par le menu du clip ou avec Ctrl en tirant sa fin ; clips audio qui suivent le tempo, d'après celui du fichier. Une boucle amenée de 90 à 120 BPM garde ses coups à moins d'une milliseconde de la grille |
+| 28. Mixage avancé | Effets, plugins et courbes sur le mixage général ; compresseur d'une piste, d'un bus ou du mixage piloté par une autre piste, même muette ; saturation et porte de bruit ; niveau de la sortie en LUFS pendant la lecture. Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
 
 ## À valider avec du vrai matériel
 
@@ -56,7 +57,6 @@ donné la version 0.2.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.3 : façonner le son** | | |
-| 28. Mixage avancé | Effets et plugins sur le mixage général, compresseur piloté par une autre piste, saturation, porte de bruit, mesure LUFS | Une basse s'efface sous la grosse caisse, avec le même son en lecture et à l'export |
 | 29. Écriture MIDI | Plusieurs clips dans l'éditeur, gammes et accords, humanisation, transposition, notes entrées pas à pas au clavier | Un accompagnement complet s'écrit sans quitter l'éditeur de notes |
 | **Version 0.4 : partout** | | |
 | 30. Plugins partout | Fenêtres des plugins sous Linux et macOS, préréglages CLAP, plugins à plusieurs sorties, recherche par nom et favoris | Le même plugin s'ouvre avec sa fenêtre sur les trois systèmes |
@@ -64,8 +64,6 @@ donné la version 0.2.
 
 Points délicats connus :
 
-- **28** : toutes les pistes sont calculées avant les bus et ont le même retard. Une piste
-  qui en pilote une autre impose un ordre entre elles, et interdit les cercles.
 - **30** : il faut intégrer la fenêtre X11 ou Cocoa du plugin, et tester sur un vrai Mac.
 
 Écartés pour l'instant : le format VST3, dont l'hôte demande beaucoup de travail ; la vidéo ; le travail à plusieurs en ligne.
@@ -139,7 +137,8 @@ Points délicats connus :
   garde les échos et les notes tenues.
 - Un fichier par piste emporte sa part des effets de bus. Un compresseur de bus réagit
   pourtant à la somme : seule la répartition par piste directe et par bus redonne alors
-  exactement le mixage. Les fichiers séparés ignorent toujours le limiteur général.
+  exactement le mixage. Les fichiers séparés ignorent toujours
+  le limiteur et les effets du mixage général.
 - Le niveau visé passe par un rendu intermédiaire en virgule flottante, à côté du fichier
   demandé. La crête est celle des échantillons, pas la crête vraie entre deux échantillons.
 - Une prise écrit un seul fichier par piste, tous passages bout à bout, et tous les fichiers
@@ -165,3 +164,16 @@ Points délicats connus :
   tempo, il faut le scinder à cet endroit.
 - Une attaque est recopiée sans étirement autour de son premier échantillon : c'est ce qui
   garde les batteries nettes. Toutes les voies d'un fichier tournent de la même phase.
+- Le mixeur a trois étages : pistes, bus, mixage général. Les tranches d'un étage ont le même
+  retard ; `AudioProcessor::latency` les additionne.
+- Un compresseur piloté (`sidechain.rs`) désigne sa piste par son rang : tout ce qui déplace,
+  supprime ou extrait des pistes passe par `Project::move_track`, `remove_track` ou
+  `keep_tracks`, qui renumérotent. `possible_drivers` et l'ouverture d'un projet écartent les
+  cercles ; le moteur en coupe un qui passerait quand même.
+- Un pilote est écouté après ses effets et avant son volume. Une piste muette doit donc rester
+  calculée. Vers un bus ou le mixage général, son signal attend autant que le leur.
+- Un compresseur piloté n'anticipe pas : le son du pilote n'est connu qu'à la fin de l'étage.
+- Geler une piste ou l'exporter seule emporte ses pilotes, muets. Modifier un pilote dégèle ce
+  qui le suit. Un export limité à des clips choisis n'entend que ceux-là, pilotes compris.
+- Le moteur ne publie que l'énergie de chaque dixième de seconde (`Weighting`). L'historique et
+  le calcul des LUFS (`LoudnessHistory`) restent côté interface.

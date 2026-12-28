@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::automation::Target;
 use crate::media::{Media, file_name};
 use crate::plugins::Plugins;
-use crate::project::{Bus, GAIN_FLOOR_DB, Project, Selection, Track, fader_gain};
+use crate::project::{Bus, GAIN_FLOOR_DB, MasterStrip, Project, Selection, Track, fader_gain};
 use crate::sync::full_setup;
 
 const TARGET_LUFS: std::ops::RangeInclusive<f32> = -36.0..=-6.0;
@@ -100,7 +100,7 @@ pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) ->
             for (index, track) in tracks().filter(|(_, track)| audible(track)) {
                 parts.push(Part {
                     name: format!("{:02} {}", index + 1, track.name),
-                    project: alone(&project, vec![track.clone()], |bus| feeds(track, bus)),
+                    project: alone(&project, &[index], |bus| feeds(track, bus)),
                 });
             }
         }
@@ -109,17 +109,16 @@ pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) ->
             for (index, track) in tracks().filter(|(_, track)| direct(track)) {
                 parts.push(Part {
                     name: format!("{:02} {}", index + 1, track.name),
-                    project: alone(&project, vec![track.clone()], |_| false),
+                    project: alone(&project, &[index], |_| false),
                 });
             }
             for (index, bus) in project.buses.iter().enumerate() {
-                let sources = project.tracks.iter();
-                let sources = sources.filter(|track| audible(track) && feeds(track, index));
-                let sources: Vec<_> = sources.cloned().collect();
+                let sources = tracks().filter(|(_, track)| audible(track) && feeds(track, index));
+                let sources: Vec<_> = sources.map(|(source, _)| source).collect();
                 if bus.muted || sources.is_empty() {
                     continue;
                 }
-                let mut project = alone(&project, sources, |other| other == index);
+                let mut project = alone(&project, &sources, |other| other == index);
                 // Le son direct se perd dans un bus coupé.
                 let sink = usize::from(index == 0);
                 if project.buses.len() <= sink {
@@ -155,12 +154,10 @@ fn silent_bus() -> Bus {
     }
 }
 
-/// Projet réduit à ces pistes et aux bus gardés. Sans limiteur : il réagirait à
-/// chaque fichier séparément.
-fn alone(project: &Project, mut tracks: Vec<Track>, kept: impl Fn(usize) -> bool) -> Project {
-    for track in &mut tracks {
-        track.soloed = false;
-    }
+/// Projet réduit à ces pistes, à celles qui les pilotent et aux bus gardés. Sans
+/// limiteur ni effets sur le mixage général : ils réagiraient à chaque fichier
+/// séparément.
+fn alone(project: &Project, tracks: &[usize], kept: impl Fn(usize) -> bool) -> Project {
     let buses = project.buses.iter().enumerate();
     let buses = buses.map(|(index, bus)| {
         if kept(index) {
@@ -171,12 +168,17 @@ fn alone(project: &Project, mut tracks: Vec<Track>, kept: impl Fn(usize) -> bool
     });
     let mut limiter = project.limiter;
     limiter.enabled = false;
-    Project {
+    let mut alone = Project {
         buses: buses.collect(),
-        tracks,
+        master: MasterStrip::default(),
         limiter,
         ..project.clone()
+    };
+    alone.keep_tracks(tracks);
+    for track in &mut alone.tracks {
+        track.soloed = false;
     }
+    alone
 }
 
 fn only_selected(project: &Project, selection: &Selection) -> Project {
@@ -242,7 +244,7 @@ pub fn show_window(
                     ui.radio_value(&mut choice.division, Division::Tracks, "Un par piste, effets de bus compris")
                         .on_hover_text("Chaque piste emporte sa part de l'écho et de la réverbération des bus.");
                     ui.radio_value(&mut choice.division, Division::Buses, "Un par piste directe et un par bus")
-                        .on_hover_text("Les pistes envoyées dans un bus sont réunies dans son fichier. Additionnés, ces fichiers redonnent le mixage sans limiteur.");
+                        .on_hover_text("Les pistes envoyées dans un bus sont réunies dans son fichier. Additionnés, ces fichiers redonnent le mixage, sans les effets du mixage général ni le limiteur.");
                 });
                 ui.end_row();
                 ui.label("Format");
@@ -490,6 +492,7 @@ mod tests {
     use crate::curve::Point;
     use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
+    use daw_core::effects::EffectSettings;
     use daw_core::{AudioClip, render_offline};
 
     const RATE: u32 = 48_000;
@@ -609,6 +612,42 @@ mod tests {
         let solo = parts(&project, &choice(Division::Tracks), &none);
         assert_eq!(solo.len(), 1);
         assert_same(&sum(&solo, &media, mix.len()), &render(&project, &media));
+    }
+
+    #[test]
+    fn a_driven_track_keeps_its_driver_in_its_own_file() {
+        let media = media();
+        let mut project = routed();
+        // La piste 1 et le premier bus suivent la piste 3, muette ; la 0 suit la 2.
+        let drive = |effects: &mut EffectSettings, key| {
+            let compressor = &mut effects.compressor;
+            (compressor.enabled, compressor.threshold_db) = (true, -40.0);
+            compressor.key = Some(key);
+        };
+        drive(&mut project.tracks[1].effects, 3);
+        drive(&mut project.tracks[0].effects, 2);
+        let without_bus = project.clone();
+        drive(&mut project.buses[0].effects, 3);
+        let choice = |division| ExportChoice {
+            division,
+            ..Default::default()
+        };
+        let none = Selection::new();
+        let mix = render(&project, &media);
+        // Un pilote extérieur au bus rend même la somme des pistes exacte.
+        for division in [Division::Tracks, Division::Buses] {
+            let files = parts(&project, &choice(division), &none);
+            assert_same(&sum(&files, &media, mix.len()), &mix);
+        }
+        let free = render(&without_bus, &media);
+        assert!(free.iter().zip(&mix).any(|(a, b)| (a - b).abs() > 0.02));
+
+        // Les effets du mixage général ne valent que pour lui.
+        project.master.effects.saturation.enabled = true;
+        let files = parts(&project, &choice(Division::Tracks), &none);
+        assert_same(&sum(&files, &media, mix.len()), &mix);
+        let whole = parts(&project, &choice(Division::Mix), &none);
+        assert!(whole[0].project.master.effects.saturation.enabled);
     }
 
     #[test]

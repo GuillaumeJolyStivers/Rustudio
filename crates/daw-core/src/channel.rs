@@ -1,8 +1,9 @@
 use crate::automation::{Automation, Clock, Param, ParamEvent};
 use crate::dsp::{Smoother, fader_gain, pan_gains};
-use crate::effects::{Delay, EffectSettings, Effects};
+use crate::effects::{Delay, EffectSettings, Effects, Reduction};
 use crate::meter::StereoPeak;
 use crate::plugin::{Events, MAX_PLUGIN_LATENCY, MAX_PLUGINS, PlayState, Plugin, is_audible};
+use crate::sidechain::Links;
 use crate::space::Space;
 
 /// Constante de temps du lissage des gains.
@@ -18,8 +19,7 @@ const PARAMS_PER_BLOCK: usize = 64;
 pub(crate) struct Activity {
     /// Crêtes après réglages.
     pub peak: StereoPeak,
-    /// Réduction du compresseur, en dB.
-    pub reduction: f32,
+    pub reduction: Reduction,
 }
 
 /// Retard du son, depuis la timeline, à différents endroits d'une tranche.
@@ -33,8 +33,8 @@ pub(crate) struct Timing {
     pub output: usize,
 }
 
-/// Tranche de mixage : plugins, effets intégrés, puis gain, panoramique et mute. Commune aux pistes
-/// et aux bus.
+/// Tranche de mixage : plugins, effets intégrés, puis gain, panoramique et mute. Commune aux pistes,
+/// aux bus et au mixage général.
 pub(crate) struct Channel {
     plugins: [Option<Box<dyn Plugin>>; MAX_PLUGINS],
     /// Aligne la tranche sur celle dont les plugins sont les plus lents.
@@ -271,10 +271,12 @@ impl Channel {
 
     /// Traite un bloc sur place. `fed` : un son y entre. Renvoie `None` s'il n'y a
     /// plus rien à entendre ; le contenu des tampons n'est alors pas modifié.
+    /// `links` : ce qui pilote la tranche, et ce qu'elle pilote.
     pub fn process(
         &mut self,
         state: &PlayState,
         mut fed: bool,
+        links: Links,
         left: &mut [f32],
         right: &mut [f32],
     ) -> Option<Activity> {
@@ -299,11 +301,17 @@ impl Channel {
             fed = is_audible(left, right);
             self.sounding = fed;
         }
+        // Un compresseur piloté suit son pilote même quand la tranche se tait : au
+        // retour du son, la réduction est déjà la bonne.
+        fed |= links.key.is_some_and(|key| key.sounding);
         let transparent = self.effects.is_transparent() && self.align.length() == 0;
         if fed {
             self.tail = if transparent { 0 } else { self.tail_frames };
         } else if self.tail == 0 && !self.effects.is_ringing() {
             self.settle();
+            if let Some(tap) = links.tap {
+                tap.record(None);
+            }
             return None;
         } else {
             self.tail = self.tail.saturating_sub(left.len());
@@ -312,7 +320,10 @@ impl Channel {
         let mut activity = Activity::default();
         if !transparent {
             self.align.process(left, right);
-            activity.reduction = self.effects.process(state.tempo, left, right);
+            activity.reduction = self.effects.process(state.tempo, links.key, left, right);
+        }
+        if let Some(tap) = links.tap {
+            tap.record(Some((left, right)));
         }
         for (left, right) in left.iter_mut().zip(right) {
             *left *= self.left_gain.next_value();

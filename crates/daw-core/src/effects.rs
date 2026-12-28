@@ -1,5 +1,5 @@
-//! Effets intégrés d'une tranche : égaliseur, compresseur, puis écho et réverbération
-//! ([`Space`]). Tout le traitement est temps réel : la mémoire est allouée à la
+//! Effets intégrés d'une tranche : porte de bruit, égaliseur, compresseur, saturation,
+//! puis écho et réverbération ([`Space`]). Tout le traitement est temps réel : la mémoire est allouée à la
 //! création.
 
 use std::ops::RangeInclusive;
@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::dsp::{Smoother, db_to_gain, gain_to_db, sanitize};
 use crate::engine::INTERNAL_BLOCK;
+use crate::gate::Gate;
+use crate::saturation::Saturation;
+use crate::sidechain::Key;
 use crate::space::Space;
 
 /// Avance du détecteur d'un compresseur en mode anticipation.
@@ -29,12 +32,43 @@ pub const RATIO_RANGE: RangeInclusive<f32> = 1.0..=20.0;
 pub const ATTACK_RANGE: RangeInclusive<f32> = 0.1..=100.0;
 pub const RELEASE_RANGE: RangeInclusive<f32> = 10.0..=1_000.0;
 pub const MAKEUP_RANGE: RangeInclusive<f32> = 0.0..=24.0;
+pub const GATE_THRESHOLD_RANGE: RangeInclusive<f32> = -80.0..=0.0;
+/// En bas de la plage, la porte fermée ne laisse rien passer.
+pub const GATE_RANGE_RANGE: RangeInclusive<f32> = -80.0..=0.0;
+pub const HOLD_RANGE: RangeInclusive<f32> = 1.0..=500.0;
+pub const DRIVE_RANGE: RangeInclusive<f32> = 0.0..=36.0;
+pub const OUTPUT_RANGE: RangeInclusive<f32> = -24.0..=0.0;
 /// Sous 1 : un écho finit toujours par s'éteindre.
 pub const FEEDBACK_RANGE: RangeInclusive<f32> = 0.0..=0.9;
 /// En haut de la plage, rien n'est coupé.
 pub const TONE_RANGE: RangeInclusive<f32> = 500.0..=20_000.0;
 pub const MIX_RANGE: RangeInclusive<f32> = 0.0..=1.0;
 pub const DECAY_RANGE: RangeInclusive<f32> = 0.2..=10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GateSettings {
+    pub enabled: bool,
+    /// Niveau qui ouvre la porte.
+    pub threshold_db: f32,
+    /// Ce qui passe encore quand elle est fermée.
+    pub range_db: f32,
+    /// Reste ouverte ce temps-là après le dernier son assez fort.
+    pub hold_ms: f32,
+    pub release_ms: f32,
+}
+
+impl Default for GateSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -45.0,
+            range_db: *GATE_RANGE_RANGE.start(),
+            hold_ms: 40.0,
+            release_ms: 100.0,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -78,6 +112,10 @@ pub struct CompressorSettings {
     pub makeup_db: f32,
     /// Réagit 5 ms avant les attaques, au prix d'un retard que le moteur compense.
     pub lookahead: bool,
+    /// Piste dont le son règle la réduction, à la place de celui de la tranche.
+    /// `lookahead` est alors ignoré.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<usize>,
 }
 
 impl Default for CompressorSettings {
@@ -90,6 +128,28 @@ impl Default for CompressorSettings {
             release_ms: 120.0,
             makeup_db: 0.0,
             lookahead: false,
+            key: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaturationSettings {
+    pub enabled: bool,
+    /// Gain à l'entrée de la courbe.
+    pub drive_db: f32,
+    pub output_db: f32,
+    pub mix: f32,
+}
+
+impl Default for SaturationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drive_db: 6.0,
+            output_db: 0.0,
+            mix: 1.0,
         }
     }
 }
@@ -219,16 +279,20 @@ impl Default for ReverbSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectSettings {
+    pub gate: GateSettings,
     pub eq: EqSettings,
     pub compressor: CompressorSettings,
+    pub saturation: SaturationSettings,
     pub echo: EchoSettings,
     pub reverb: ReverbSettings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffectKind {
+    Gate,
     Equalizer,
     Compressor,
+    Saturation,
     Echo,
     Reverb,
 }
@@ -236,6 +300,10 @@ pub enum EffectKind {
 /// Réglage continu des effets intégrés.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectParam {
+    GateThreshold,
+    GateRange,
+    GateHold,
+    GateRelease,
     LowCut,
     LowFrequency,
     LowGain,
@@ -249,6 +317,9 @@ pub enum EffectParam {
     Attack,
     Release,
     Makeup,
+    Drive,
+    SaturationOutput,
+    SaturationMix,
     EchoFeedback,
     EchoTone,
     EchoMix,
@@ -259,7 +330,11 @@ pub enum EffectParam {
 
 impl EffectParam {
     /// Par effet, dans l'ordre où le son les traverse.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 26] = [
+        Self::GateThreshold,
+        Self::GateRange,
+        Self::GateHold,
+        Self::GateRelease,
         Self::LowCut,
         Self::LowFrequency,
         Self::LowGain,
@@ -273,6 +348,9 @@ impl EffectParam {
         Self::Attack,
         Self::Release,
         Self::Makeup,
+        Self::Drive,
+        Self::SaturationOutput,
+        Self::SaturationMix,
         Self::EchoFeedback,
         Self::EchoTone,
         Self::EchoMix,
@@ -283,6 +361,9 @@ impl EffectParam {
 
     pub fn range(self) -> RangeInclusive<f32> {
         match self {
+            Self::GateThreshold => GATE_THRESHOLD_RANGE,
+            Self::GateRange => GATE_RANGE_RANGE,
+            Self::GateHold => HOLD_RANGE,
             Self::LowCut | Self::LowFrequency | Self::MidFrequency | Self::HighFrequency => {
                 FREQUENCY_RANGE
             }
@@ -291,11 +372,13 @@ impl EffectParam {
             Self::Threshold => THRESHOLD_RANGE,
             Self::Ratio => RATIO_RANGE,
             Self::Attack => ATTACK_RANGE,
-            Self::Release => RELEASE_RANGE,
+            Self::Release | Self::GateRelease => RELEASE_RANGE,
             Self::Makeup => MAKEUP_RANGE,
+            Self::Drive => DRIVE_RANGE,
+            Self::SaturationOutput => OUTPUT_RANGE,
             Self::EchoFeedback => FEEDBACK_RANGE,
             Self::EchoTone | Self::ReverbTone => TONE_RANGE,
-            Self::EchoMix | Self::ReverbMix => MIX_RANGE,
+            Self::SaturationMix | Self::EchoMix | Self::ReverbMix => MIX_RANGE,
             Self::ReverbDecay => DECAY_RANGE,
         }
     }
@@ -304,11 +387,16 @@ impl EffectParam {
     pub fn is_logarithmic(self) -> bool {
         !matches!(
             self,
-            Self::LowGain
+            Self::GateThreshold
+                | Self::GateRange
+                | Self::LowGain
                 | Self::MidGain
                 | Self::HighGain
                 | Self::Threshold
                 | Self::Makeup
+                | Self::Drive
+                | Self::SaturationOutput
+                | Self::SaturationMix
                 | Self::EchoFeedback
                 | Self::EchoMix
                 | Self::ReverbMix
@@ -317,6 +405,10 @@ impl EffectParam {
 
     pub fn kind(self) -> EffectKind {
         match self {
+            Self::GateThreshold | Self::GateRange | Self::GateHold | Self::GateRelease => {
+                EffectKind::Gate
+            }
+            Self::Drive | Self::SaturationOutput | Self::SaturationMix => EffectKind::Saturation,
             Self::Threshold | Self::Ratio | Self::Attack | Self::Release | Self::Makeup => {
                 EffectKind::Compressor
             }
@@ -336,12 +428,18 @@ impl EffectParam {
 
     fn place(self, settings: &mut EffectSettings) -> &mut f32 {
         let EffectSettings {
+            gate,
             eq,
             compressor,
+            saturation,
             echo,
             reverb,
         } = settings;
         match self {
+            Self::GateThreshold => &mut gate.threshold_db,
+            Self::GateRange => &mut gate.range_db,
+            Self::GateHold => &mut gate.hold_ms,
+            Self::GateRelease => &mut gate.release_ms,
             Self::LowCut => &mut eq.low_cut_hz,
             Self::LowFrequency => &mut eq.low_hz,
             Self::LowGain => &mut eq.low_db,
@@ -355,6 +453,9 @@ impl EffectParam {
             Self::Attack => &mut compressor.attack_ms,
             Self::Release => &mut compressor.release_ms,
             Self::Makeup => &mut compressor.makeup_db,
+            Self::Drive => &mut saturation.drive_db,
+            Self::SaturationOutput => &mut saturation.output_db,
+            Self::SaturationMix => &mut saturation.mix,
             Self::EchoFeedback => &mut echo.feedback,
             Self::EchoTone => &mut echo.tone_hz,
             Self::EchoMix => &mut echo.mix,
@@ -383,8 +484,22 @@ impl EffectSettings {
         self.echo.enabled || self.reverb.enabled
     }
 
+    /// Piste qui pilote le compresseur, s'il est en service.
+    pub fn driver(&self) -> Option<usize> {
+        self.compressor.key.filter(|_| self.compressor.enabled)
+    }
+
+    /// Vrai si un effet est en service.
+    pub fn is_active(&self) -> bool {
+        self.gate.enabled
+            || self.eq.enabled
+            || self.compressor.enabled
+            || self.saturation.enabled
+            || self.uses_space()
+    }
+
     pub(crate) fn uses_lookahead(&self) -> bool {
-        self.compressor.enabled && self.compressor.lookahead
+        self.compressor.enabled && self.compressor.lookahead && self.compressor.key.is_none()
     }
 }
 
@@ -694,6 +809,20 @@ impl Compressor {
     }
 }
 
+/// Plus fortes réductions d'un bloc, en dB.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reduction {
+    pub gate: f32,
+    pub compressor: f32,
+}
+
+impl Reduction {
+    pub fn merge(&mut self, other: Self) {
+        self.gate = self.gate.max(other.gate);
+        self.compressor = self.compressor.max(other.compressor);
+    }
+}
+
 /// Retard fixe, en stéréo.
 pub(crate) struct Delay {
     buffer: Box<[[f32; 2]]>,
@@ -744,15 +873,18 @@ pub(crate) fn lookahead_frames(sample_rate: f32) -> usize {
     (LOOKAHEAD_SECONDS * sample_rate) as usize
 }
 
-/// Effets d'une tranche, dans l'ordre : égaliseur, compresseur, écho, réverbération.
+/// Effets d'une tranche, dans l'ordre : porte de bruit, égaliseur, compresseur,
+/// saturation, écho, réverbération.
 ///
 /// Toutes les tranches d'un même étage (pistes ou bus) ont le même retard, celui de
 /// la plus lente. Il sert d'anticipation à celles qui la demandent, et aligne les
 /// autres.
 pub(crate) struct Effects {
     settings: EffectSettings,
+    gate: Gate,
     equalizer: Equalizer,
     compressor: Compressor,
+    saturation: Saturation,
     delay: Delay,
     /// Sans elle, l'écho et la réverbération sont ignorés.
     space: Option<Box<Space>>,
@@ -762,8 +894,10 @@ impl Effects {
     pub fn new(sample_rate: f32) -> Self {
         Self {
             settings: EffectSettings::default(),
+            gate: Gate::new(sample_rate),
             equalizer: Equalizer::new(sample_rate),
             compressor: Compressor::new(sample_rate),
+            saturation: Saturation::new(sample_rate),
             delay: Delay::new(lookahead_frames(sample_rate)),
             space: None,
         }
@@ -775,8 +909,10 @@ impl Effects {
 
     pub fn configure(&mut self, settings: EffectSettings) {
         self.settings = settings.sanitized();
+        self.gate.configure(&self.settings.gate);
         self.equalizer.configure(&self.settings.eq);
         self.compressor.configure(&self.settings.compressor);
+        self.saturation.configure(&self.settings.saturation);
         if let Some(space) = &mut self.space {
             space.configure(&self.settings);
         }
@@ -802,42 +938,58 @@ impl Effects {
 
     /// Vrai si le signal passe intact et sans retard.
     pub fn is_transparent(&self) -> bool {
-        self.equalizer.is_idle()
+        self.gate.is_idle()
+            && self.equalizer.is_idle()
             && self.compressor.is_idle()
+            && self.saturation.is_idle()
             && self.delay.length() == 0
             && self.space.as_ref().is_none_or(|space| space.is_idle())
     }
 
     pub fn reset(&mut self) {
+        self.gate.reset();
         self.equalizer.reset();
         self.compressor.reset();
+        self.saturation.reset();
         self.delay.clear();
         if let Some(space) = &mut self.space {
             space.reset();
         }
     }
 
-    /// Au plus `INTERNAL_BLOCK` échantillons. Renvoie la réduction du compresseur,
-    /// en dB.
-    pub fn process(&mut self, tempo: f32, left: &mut [f32], right: &mut [f32]) -> f32 {
+    /// Au plus `INTERNAL_BLOCK` échantillons. `key` : son qui pilote le compresseur, au
+    /// même retard que la sortie ; sans lui, c'est celui de la tranche.
+    pub fn process(
+        &mut self,
+        tempo: f32,
+        key: Option<Key>,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Reduction {
         for sample in left.iter_mut().chain(right.iter_mut()) {
             // Une seule valeur invalide resterait dans les filtres pour toujours.
             *sample = sanitize(*sample);
         }
+        let gate = self.gate.process(left, right);
         self.equalizer.process(left, right);
-        let reduction = self.compress(left, right);
+        let compressor = self.compress(key, left, right);
+        self.saturation.process(left, right);
         if let Some(space) = &mut self.space
             && !space.is_idle()
         {
             space.process(tempo, left, right);
         }
-        reduction
+        Reduction { gate, compressor }
     }
 
-    fn compress(&mut self, left: &mut [f32], right: &mut [f32]) -> f32 {
+    fn compress(&mut self, key: Option<Key>, left: &mut [f32], right: &mut [f32]) -> f32 {
         if self.compressor.is_idle() {
             self.delay.process(left, right);
             return 0.0;
+        }
+        if let Some(key) = key {
+            self.delay.process(left, right);
+            return self.compressor.process((key.left, key.right), left, right);
         }
         let frames = left.len();
         let (mut key_left, mut key_right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
@@ -870,7 +1022,7 @@ mod tests {
             let count = sizes.next().unwrap().min(rest.len());
             let (block, next) = rest.split_at_mut(count);
             let mut right = block.to_vec();
-            effects.process(120.0, block, &mut right);
+            effects.process(120.0, None, block, &mut right);
             assert_eq!(block, right);
             rest = next;
         }
@@ -969,7 +1121,7 @@ mod tests {
                 attack_ms: 1.0,
                 release_ms: 1_000.0,
                 makeup_db,
-                lookahead: false,
+                ..Default::default()
             },
             ..Default::default()
         };

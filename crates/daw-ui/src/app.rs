@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
+use daw_core::effects::Reduction;
 use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TRACKS, Strip};
 use daw_io::{
     AudioChoice, AudioInput, AudioOutput, DeviceRef, InputChannels, MidiInputs, NoteTake,
@@ -20,6 +21,7 @@ use crate::collect;
 use crate::cursor;
 use crate::document::Document;
 use crate::export::{self, Division, Exporting, Span};
+use crate::loudness_meter::LoudnessMeter;
 use crate::media::{Media, file_name};
 use crate::mixer;
 use crate::peak_meter::PeakMeter;
@@ -238,15 +240,17 @@ pub struct App {
     fit_when_loaded: bool,
     track_meters: Vec<PeakMeter>,
     bus_meters: Vec<PeakMeter>,
-    /// Réduction des compresseurs, pistes puis bus, en dB.
-    track_reductions: [f32; MAX_TRACKS],
-    bus_reductions: [f32; MAX_BUSES],
+    /// Ce que les effets retirent, pistes puis bus.
+    track_reductions: [Reduction; MAX_TRACKS],
+    bus_reductions: [Reduction; MAX_BUSES],
+    master_reduction: Reduction,
     limiter_reduction: f32,
     /// Changements de tempo et de mesure que la barre est en train de régler.
     tempo_held: Option<[f64; 2]>,
     /// Tranche dont les effets sont affichés.
     editing: Option<Strip>,
     master_meter: PeakMeter,
+    loudness: LoudnessMeter,
     export: Option<Exporting>,
     export_open: bool,
     freezing: Option<Freezing>,
@@ -289,12 +293,14 @@ impl App {
             fit_when_loaded: false,
             track_meters: (0..MAX_TRACKS).map(|_| PeakMeter::new(now)).collect(),
             bus_meters: (0..MAX_BUSES).map(|_| PeakMeter::new(now)).collect(),
-            track_reductions: [0.0; MAX_TRACKS],
-            bus_reductions: [0.0; MAX_BUSES],
+            track_reductions: [Reduction::default(); MAX_TRACKS],
+            bus_reductions: [Reduction::default(); MAX_BUSES],
+            master_reduction: Reduction::default(),
             limiter_reduction: 0.0,
             tempo_held: None,
             editing: None,
             master_meter: PeakMeter::new(now),
+            loudness: LoudnessMeter::default(),
             export: None,
             export_open: false,
             freezing: None,
@@ -1474,7 +1480,7 @@ impl App {
         let Some(source) = self.document.project.to_freeze(index) else {
             return Ok(());
         };
-        if source.end() <= 0.0 {
+        if source.tracks[0].clips.is_empty() {
             return Err("Cette piste est vide.".to_owned());
         }
         if let Some(path) = source.files().find(|path| self.media.has_failed(path)) {
@@ -2003,20 +2009,23 @@ impl App {
         let project = &mut self.document.project;
         // Comme les pistes : rien ne doit changer pendant une prise.
         let editable = self.recording.is_none();
+        let mut panel = strip::Panel {
+            plugins: &self.plugins,
+            curves: &mut self.timeline.curves,
+            editing: &mut self.editing,
+            playhead,
+            inputs: 0,
+            takes: None,
+        };
         ui.add_enabled_ui(editable, |ui| {
-            let mut panel = strip::Panel {
-                plugins: &self.plugins,
-                curves: &mut self.timeline.curves,
-                editing: &mut self.editing,
-                playhead,
-                inputs: 0,
-                takes: None,
-            };
             mixer::show_buses(ui, project, &self.bus_meters, &mut panel);
         });
         ui.horizontal(|ui| {
             ui.add_enabled_ui(editable, |ui| mixer::add_bus_button(ui, project));
             ui.label("Volume général");
+            ui.add_enabled_ui(editable, |ui| {
+                mixer::master_buttons(ui, project, &mut panel)
+            });
             // La place du limiteur, à droite.
             ui.spacing_mut().slider_width = (ui.available_width() - 320.0).clamp(80.0, 400.0);
             volume(ui, &mut project.master_db, None);
@@ -2025,6 +2034,7 @@ impl App {
             });
         });
         self.master_meter.show(ui);
+        self.loudness.show(ui);
     }
 
     fn status(&mut self, ui: &mut Ui) {
@@ -2206,13 +2216,16 @@ impl App {
         let shown = self
             .track_reductions
             .iter_mut()
-            .chain(&mut self.bus_reductions);
+            .chain(&mut self.bus_reductions)
+            .chain([&mut self.master_reduction]);
         let measured = peaks
             .track_reductions
             .into_iter()
-            .chain(peaks.bus_reductions);
+            .chain(peaks.bus_reductions)
+            .chain([peaks.master_reduction]);
         for (shown, measured) in shown.zip(measured) {
-            *shown = measured.max(*shown * 0.9);
+            shown.gate = measured.gate.max(shown.gate * 0.9);
+            shown.compressor = measured.compressor.max(shown.compressor * 0.9);
         }
         self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
         // Une piste armée montre ce que capte son entrée.
@@ -2232,6 +2245,8 @@ impl App {
             }
         }
         let transport = session.engine.transport();
+        self.loudness
+            .update(session.engine.drain_loudness(), transport.playing);
         let rate = f64::from(session.engine.sample_rate());
         let disk_error = session.engine.take_disk_error();
         let status = Status {
@@ -2504,6 +2519,7 @@ impl eframe::App for App {
             self.run(&ctx, action, status.playhead);
         }
         let (tracks, buses) = (self.track_reductions, self.bus_reductions);
+        let master = self.master_reduction;
         let sample_rate = self
             .session
             .as_ref()
@@ -2516,6 +2532,7 @@ impl eframe::App for App {
             |strip| match strip {
                 Strip::Track(index) => tracks[index],
                 Strip::Bus(index) => buses[index],
+                Strip::Master => master,
             },
             sample_rate,
             self.recording.is_none(),

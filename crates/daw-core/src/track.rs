@@ -8,6 +8,7 @@ use crate::engine::{INTERNAL_BLOCK, MAX_BUSES};
 use crate::playlist::Playlist;
 use crate::plugin::{Events, PlayState, Plugin, Sequencer, is_audible};
 use crate::sampler::{Bank, Sampler};
+use crate::sidechain::Links;
 use crate::synth::{Synth, SynthSettings};
 use crate::transport::LoopSeam;
 
@@ -49,6 +50,12 @@ impl Mix {
             *out_right += right * level;
         }
     }
+}
+
+/// Ce que les pistes remplissent.
+pub(crate) struct Outputs {
+    pub master: Mix,
+    pub buses: [Mix; MAX_BUSES],
 }
 
 /// Piste audio : un contenu, une tranche, une sortie et des départs.
@@ -327,8 +334,8 @@ impl Track {
         source: Option<Source>,
         input: Option<[&[f32]; 2]>,
         frames: usize,
-        master: &mut Mix,
-        buses: &mut [Mix; MAX_BUSES],
+        links: Links,
+        outputs: &mut Outputs,
     ) -> Activity {
         let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
         let (left, right) = (&mut left[..frames], &mut right[..frames]);
@@ -383,12 +390,12 @@ impl Track {
                 *right += *in_right;
             }
         }
-        let Some(activity) = self.channel.process(state, fed, left, right) else {
+        let Some(activity) = self.channel.process(state, fed, links, left, right) else {
             self.settle();
             return Activity::default();
         };
-        master.add(left, right, &mut self.to_master);
-        for (bus, level) in buses.iter_mut().zip(&mut self.to_buses) {
+        outputs.master.add(left, right, &mut self.to_master);
+        for (bus, level) in outputs.buses.iter_mut().zip(&mut self.to_buses) {
             bus.add(left, right, level);
         }
         activity

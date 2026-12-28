@@ -86,12 +86,12 @@ impl PeakMeter {
         }
         ui.horizontal(|ui| {
             if self.clipped {
-                ui.colored_label(RED, "Saturation : baissez le volume.");
+                ui.colored_label(RED, "Écrêtage : baissez le volume.");
                 if ui.small_button("Effacer").clicked() {
                     self.clipped = false;
                 }
             } else {
-                ui.weak("Aucune saturation");
+                ui.weak("Aucun écrêtage");
             }
         });
     }

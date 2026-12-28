@@ -13,7 +13,7 @@ use daw_core::{
 use crate::automation;
 use crate::kit::Pad;
 use crate::media::Media;
-use crate::project::{Bus, Clip, Project, Track, fader_gain};
+use crate::project::{Bus, Clip, MasterStrip, Project, Track, fader_gain};
 
 /// Dernier état connu du moteur pour une piste.
 #[derive(Default)]
@@ -40,6 +40,9 @@ pub struct EngineSync {
     bus_curves: Vec<Vec<AutomationLane>>,
     bus_spaces: [bool; MAX_BUSES],
     limiter: LimiterSettings,
+    master_effects: EffectSettings,
+    master_curves: Vec<AutomationLane>,
+    master_space: bool,
 }
 
 impl EngineSync {
@@ -54,6 +57,9 @@ impl EngineSync {
             bus_curves: vec![Vec::new(); MAX_BUSES],
             bus_spaces: Default::default(),
             limiter: LimiterSettings::default(),
+            master_effects: EffectSettings::default(),
+            master_curves: Vec::new(),
+            master_space: false,
         }
     }
 
@@ -199,6 +205,20 @@ impl EngineSync {
                 self.bus_curves[index] = curves;
             }
         }
+        let master = &project.master;
+        if master.effects.uses_space() && !self.master_space {
+            send(space_command(Strip::Master, self.sample_rate))?;
+            self.master_space = true;
+        }
+        if master.effects != self.master_effects {
+            send(effects_command(Strip::Master, master.effects))?;
+            self.master_effects = master.effects;
+        }
+        let curves = master_curves(master, self.sample_rate);
+        if curves != self.master_curves {
+            send(automation_command(Strip::Master, &curves))?;
+            self.master_curves = curves;
+        }
         Ok(())
     }
 }
@@ -220,7 +240,8 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
     let tracks = tracks.map(|(index, effects)| (Strip::Track(index), effects));
     let buses = project.buses.iter().map(|bus| &bus.effects).enumerate();
     let buses = buses.map(|(index, effects)| (Strip::Bus(index), effects));
-    for (strip, effects) in tracks.chain(buses) {
+    let master = [(Strip::Master, &project.master.effects)];
+    for (strip, effects) in tracks.chain(buses).chain(master) {
         if effects.uses_space() {
             commands.push(space_command(strip, sample_rate));
         }
@@ -247,7 +268,15 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
             automation_command(Strip::Bus(index), &bus_curves(bus, sample_rate)),
         ]);
     }
+    commands.extend([
+        effects_command(Strip::Master, project.master.effects),
+        automation_command(Strip::Master, &master_curves(&project.master, sample_rate)),
+    ]);
     commands
+}
+
+fn master_curves(master: &MasterStrip, sample_rate: u32) -> Vec<AutomationLane> {
+    automation::lanes(&master.automation, None, &master.plugins, sample_rate)
 }
 
 fn track_curves(track: &Track, sample_rate: u32) -> Vec<AutomationLane> {
@@ -612,6 +641,18 @@ mod tests {
         (track.gain_db, track.pan) = (-6.0, 0.4);
         track.effects.compressor.enabled = true;
         track.effects.echo.enabled = true;
+        // Un pilote muet, dont le rendu gelé doit garder l'effet.
+        track.effects.compressor.threshold_db = -40.0;
+        track.effects.compressor.key = Some(1);
+        project.add_midi_track();
+        let driver = project.add_midi_clip(1, 0.35, 1.0).unwrap();
+        project.clip_mut(driver).unwrap().notes = Some(vec![Note {
+            start: 0.0,
+            length: 0.1,
+            pitch: 40,
+            velocity: 1.0,
+        }]);
+        project.tracks[1].muted = true;
         let original = render(&project, &media);
 
         let source = project.to_freeze(0).unwrap();
@@ -629,6 +670,45 @@ mod tests {
                 .fold(0.0, f32::max);
             assert!(worst < 1.0e-3, "{worst}");
         }
+    }
+
+    #[test]
+    fn the_master_strip_sends_only_what_changed() {
+        let media = Media::default();
+        let mut project = project(vec![]);
+        let mut sync = EngineSync::new(48_000);
+        changes(&mut sync, &project, &media, true);
+        project.master.effects.reverb.enabled = true;
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [
+                Command::SetSpace {
+                    strip: Strip::Master,
+                    ..
+                },
+                Command::SetEffects {
+                    strip: Strip::Master,
+                    ..
+                }
+            ]
+        ));
+        project.master.automation = vec![automation::Automation {
+            target: Target::Effect(daw_core::effects::EffectParam::ReverbMix),
+            points: vec![Point {
+                time: 0.0,
+                value: 0.5,
+            }],
+        }];
+        assert!(matches!(
+            changes(&mut sync, &project, &media, true)[..],
+            [Command::SetAutomation {
+                strip: Strip::Master,
+                automation: Some(_)
+            }]
+        ));
+        project.master = MasterStrip::default();
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
     }
 
     #[test]

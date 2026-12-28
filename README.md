@@ -33,10 +33,14 @@ mixage, effets, plugins CLAP et enregistrement.
   un clic droit sur la règle.
 - **Échantillonneur** : un son par touche ou transposé, par glisser-déposer ; batterie
   intégrée.
-- **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Égaliseur,
-  compresseur, écho et réverbération par tranche ; limiteur sur le mixage général.
+- **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Porte de
+  bruit, égaliseur, compresseur, saturation, écho et réverbération par tranche, mixage
+  général compris ; limiteur et niveau en LUFS à la sortie.
+- **Compresseur piloté** : dans les effets d'une piste (bouton FX), « Piloté par » fait
+  reculer une basse à chaque coup de grosse caisse. La piste pilote agit même muette.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
-  courbe dessinée sur la timeline, avec le bouton A de la piste ou du bus.
+  courbe dessinée sur la timeline, avec le bouton A de la piste, du bus ou du
+  mixage général.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. La fenêtre du
   plugin ne s'ouvre que sous Windows ; ailleurs, Rustudio affiche une liste de réglages.
 - **Export** : tout le projet, la boucle ou les clips choisis, en WAV ou en FLAC, avec un

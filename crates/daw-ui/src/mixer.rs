@@ -1,14 +1,16 @@
 //! Bus et réglages d'une tranche : effets, sortie et départs.
 
 use daw_core::effects::{
-    ATTACK_RANGE, CompressorSettings, DECAY_RANGE, EQ_GAIN_RANGE, EchoSettings, EchoTime,
-    EffectParam, EqSettings, FEEDBACK_RANGE, FREQUENCY_RANGE, MAKEUP_RANGE, MIX_RANGE, PreDelay,
-    Q_RANGE, RATIO_RANGE, RELEASE_RANGE, ReverbSettings, THRESHOLD_RANGE, TONE_RANGE,
+    ATTACK_RANGE, CompressorSettings, DECAY_RANGE, DRIVE_RANGE, EQ_GAIN_RANGE, EchoSettings,
+    EchoTime, EffectParam, EqSettings, FEEDBACK_RANGE, FREQUENCY_RANGE, GATE_RANGE_RANGE,
+    GATE_THRESHOLD_RANGE, GateSettings, HOLD_RANGE, MAKEUP_RANGE, MIX_RANGE, OUTPUT_RANGE,
+    PreDelay, Q_RANGE, RATIO_RANGE, RELEASE_RANGE, Reduction, ReverbSettings, SaturationSettings,
+    THRESHOLD_RANGE, TONE_RANGE,
 };
 use daw_core::{CEILING_RANGE, LimiterSettings, MAX_BUSES, Strip};
 use eframe::egui::{
-    Button, Color32, ComboBox, Context, DragValue, Grid, Id, Rect, Response, Sense, Shape, Slider,
-    Stroke, Ui, Window, pos2, vec2,
+    Button, Checkbox, Color32, ComboBox, Context, DragValue, Grid, Id, Rect, Response, Sense,
+    Shape, Slider, Stroke, Ui, Window, pos2, vec2,
 };
 
 use crate::automation::{self, Automation, Target, effect_name};
@@ -101,18 +103,14 @@ pub fn show_window(
     project: &mut Project,
     plugins: &mut Plugins,
     editing: &mut Option<Strip>,
-    reductions: impl Fn(Strip) -> f32,
+    reductions: impl Fn(Strip) -> Reduction,
     sample_rate: u32,
     enabled: bool,
 ) {
     let Some(strip) = *editing else {
         return;
     };
-    let name = match strip {
-        Strip::Track(index) => project.tracks.get(index).map(|track| track.name.clone()),
-        Strip::Bus(index) => project.buses.get(index).map(|bus| bus.name.clone()),
-    };
-    let Some(name) = name else {
+    let Some(name) = project.strip_name(strip).map(str::to_owned) else {
         // Annuler a pu faire disparaître la tranche.
         *editing = None;
         return;
@@ -134,6 +132,8 @@ pub fn show_window(
             ui.set_width(380.0);
             ui.spacing_mut().slider_width = 200.0;
             let next_id = project.next_plugin_id();
+            let drivers = project.possible_drivers(strip);
+            let reduction = reductions(strip);
             let (effects, chain, curves) = match strip {
                 Strip::Track(index) => {
                     let track = &mut project.tracks[index];
@@ -143,12 +143,21 @@ pub fn show_window(
                     let bus = &mut project.buses[index];
                     (&mut bus.effects, &mut bus.plugins, &bus.automation)
                 }
+                Strip::Master => {
+                    let master = &mut project.master;
+                    (&mut master.effects, &mut master.plugins, &master.automation)
+                }
             };
             plugins.chain(ui, chain, next_id);
             ui.separator();
+            gate(ui, &mut effects.gate, curves, reduction.gate);
+            ui.separator();
             equalizer(ui, &mut effects.eq, curves, sample_rate);
             ui.separator();
-            compressor(ui, &mut effects.compressor, curves, reductions(strip));
+            let settings = &mut effects.compressor;
+            compressor(ui, settings, curves, reduction.compressor, &drivers);
+            ui.separator();
+            saturation(ui, &mut effects.saturation, curves);
             ui.separator();
             echo(ui, &mut effects.echo, curves);
             ui.separator();
@@ -175,6 +184,100 @@ fn effect_slider(
     let driven = curves.iter().any(|curve| curve.target == target);
     ui.add_enabled(!driven, slider)
         .on_disabled_hover_text(DRIVEN)
+}
+
+fn milliseconds(value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Slider<'_> {
+    Slider::new(value, range)
+        .logarithmic(true)
+        .max_decimals(1)
+        .suffix(" ms")
+}
+
+fn level(value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Slider<'_> {
+    Slider::new(value, range).fixed_decimals(1).suffix(" dB")
+}
+
+fn gate(ui: &mut Ui, settings: &mut GateSettings, curves: &[Automation], reduction: f32) {
+    ui.checkbox(&mut settings.enabled, "Porte de bruit")
+        .on_hover_text("Coupe le souffle et les bruits entre les notes");
+    if !settings.enabled {
+        return;
+    }
+    let closed = f64::from(*GATE_RANGE_RANGE.start());
+    // L'unité est dans le texte : « silence » n'en a pas.
+    let range = Slider::new(&mut settings.range_db, GATE_RANGE_RANGE);
+    let range = range.custom_formatter(move |db, _| {
+        if db <= closed {
+            "silence".to_owned()
+        } else {
+            format!("{db:.1} dB")
+        }
+    });
+    Grid::new("gate").num_columns(2).show(ui, |ui| {
+        for (param, slider) in [
+            (
+                EffectParam::GateThreshold,
+                level(&mut settings.threshold_db, GATE_THRESHOLD_RANGE),
+            ),
+            (EffectParam::GateRange, range),
+            (
+                EffectParam::GateHold,
+                milliseconds(&mut settings.hold_ms, HOLD_RANGE),
+            ),
+            (
+                EffectParam::GateRelease,
+                milliseconds(&mut settings.release_ms, RELEASE_RANGE),
+            ),
+        ] {
+            effect_slider(ui, curves, param, slider);
+            ui.end_row();
+        }
+        reduction_row(ui, reduction);
+    });
+}
+
+fn saturation(ui: &mut Ui, settings: &mut SaturationSettings, curves: &[Automation]) {
+    ui.checkbox(&mut settings.enabled, "Saturation")
+        .on_hover_text("Arrondit les crêtes et ajoute des harmoniques");
+    if !settings.enabled {
+        return;
+    }
+    Grid::new("saturation").num_columns(2).show(ui, |ui| {
+        for (param, slider) in [
+            (
+                EffectParam::Drive,
+                level(&mut settings.drive_db, DRIVE_RANGE),
+            ),
+            (
+                EffectParam::SaturationOutput,
+                level(&mut settings.output_db, OUTPUT_RANGE),
+            ),
+            (
+                EffectParam::SaturationMix,
+                percent(&mut settings.mix, MIX_RANGE),
+            ),
+        ] {
+            effect_slider(ui, curves, param, slider);
+            ui.end_row();
+        }
+    });
+}
+
+/// Ce qu'un effet retire en ce moment.
+fn reduction_row(ui: &mut Ui, reduction: f32) {
+    ui.label("Réduction");
+    ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(vec2(200.0, 8.0), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(bar, 2, ui.visuals().extreme_bg_color);
+        let filled = bar.width() * (reduction / REDUCTION_DB).clamp(0.0, 1.0);
+        let filled = Rect::from_min_size(bar.min, vec2(filled, bar.height()));
+        painter.rect_filled(filled, 2, REDUCTION_COLOR);
+        // Une porte fermée retire tout.
+        let shown = reduction.min(99.9);
+        ui.monospace(format!("{shown:4.1} dB"));
+    });
+    ui.end_row();
 }
 
 fn equalizer(ui: &mut Ui, eq: &mut EqSettings, curves: &[Automation], sample_rate: u32) {
@@ -302,12 +405,37 @@ fn compressor(
     settings: &mut CompressorSettings,
     curves: &[Automation],
     reduction: f32,
+    drivers: &[(usize, String)],
 ) {
     ui.checkbox(&mut settings.enabled, "Compresseur");
     if !settings.enabled {
         return;
     }
     Grid::new("compressor").num_columns(2).show(ui, |ui| {
+        ui.label("Piloté par");
+        let own = "Son propre son";
+        let chosen = drivers
+            .iter()
+            .find(|(index, _)| settings.key == Some(*index));
+        ComboBox::from_id_salt("driver")
+            .selected_text(chosen.map_or(own, |(_, name)| name))
+            .width(200.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut settings.key, None, own);
+                for (index, name) in drivers {
+                    // Deux pistes peuvent porter le même nom.
+                    ui.push_id(index, |ui| {
+                        ui.selectable_value(&mut settings.key, Some(*index), name);
+                    });
+                }
+            })
+            .response
+            .on_hover_text(
+                "Une basse qui suit la grosse caisse recule à chaque coup. Le pilote compte \
+                 après ses effets et avant son volume : même muet, il agit.",
+            );
+        ui.end_row();
         effect_slider(
             ui,
             curves,
@@ -335,15 +463,7 @@ fn compressor(
                 RELEASE_RANGE,
             ),
         ] {
-            effect_slider(
-                ui,
-                curves,
-                param,
-                Slider::new(value, range)
-                    .logarithmic(true)
-                    .max_decimals(1)
-                    .suffix(" ms"),
-            );
+            effect_slider(ui, curves, param, milliseconds(value, range));
             ui.end_row();
         }
         effect_slider(
@@ -355,19 +475,11 @@ fn compressor(
                 .suffix(" dB"),
         );
         ui.end_row();
-        ui.label("Réduction");
-        ui.horizontal(|ui| {
-            let (bar, _) = ui.allocate_exact_size(vec2(200.0, 8.0), Sense::hover());
-            let painter = ui.painter();
-            painter.rect_filled(bar, 2, ui.visuals().extreme_bg_color);
-            let filled = bar.width() * (reduction / REDUCTION_DB).clamp(0.0, 1.0);
-            let filled = Rect::from_min_size(bar.min, vec2(filled, bar.height()));
-            painter.rect_filled(filled, 2, REDUCTION_COLOR);
-            ui.monospace(format!("{reduction:4.1} dB"));
-        });
-        ui.end_row();
+        reduction_row(ui, reduction);
     });
-    ui.checkbox(&mut settings.lookahead, "Anticiper les attaques")
+    let ahead = Checkbox::new(&mut settings.lookahead, "Anticiper les attaques");
+    ui.add_enabled(settings.key.is_none(), ahead)
+        .on_disabled_hover_text("Sans effet quand une autre piste pilote le compresseur")
         .on_hover_text(
             "Réagit 5 ms à l'avance. Toutes les pistes restent alignées : seule la \
              lecture part un peu plus tard.",
@@ -482,6 +594,14 @@ fn reverb(ui: &mut Ui, settings: &mut ReverbSettings, curves: &[Automation]) {
     });
 }
 
+/// Effets et courbes du mixage général.
+pub fn master_buttons(ui: &mut Ui, project: &mut Project, panel: &mut Panel) {
+    let master = &project.master;
+    let active = strip::has_effects(&master.effects, &master.plugins);
+    strip::effects_button(ui, active, Strip::Master, panel.editing);
+    automation::button(ui, project, Strip::Master, panel.plugins, panel.curves);
+}
+
 /// Limiteur du mixage général. `reduction` : ce qu'il retire en ce moment, en dB.
 pub fn limiter(ui: &mut Ui, settings: &mut LimiterSettings, reduction: f32) {
     ui.checkbox(&mut settings.enabled, "Limiteur")
@@ -573,6 +693,10 @@ mod tests {
         effects.compressor.enabled = true;
         effects.echo.enabled = true;
         effects.reverb.enabled = true;
+        effects.gate.enabled = true;
+        effects.saturation.enabled = true;
+        project.master.effects = project.tracks[0].effects;
+        project.master.effects.compressor.key = Some(0);
         let before = project.clone();
         let ctx = Context::default();
         let mut plugins = Plugins::new(&ctx);
@@ -587,14 +711,17 @@ mod tests {
                     project,
                     &mut plugins,
                     editing,
-                    |_| 3.0,
+                    |_| Reduction {
+                        gate: 200.0,
+                        compressor: 3.0,
+                    },
                     48_000,
                     true,
                 );
             })
             .drop_without_applying_deltas();
         };
-        for strip in [Strip::Track(0), Strip::Bus(0)] {
+        for strip in [Strip::Track(0), Strip::Bus(0), Strip::Master] {
             let mut editing = Some(strip);
             for _ in 0..3 {
                 frame(&mut project, &mut editing);
