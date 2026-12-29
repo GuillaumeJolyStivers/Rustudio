@@ -259,6 +259,16 @@ impl EngineSync {
                 send(bus_command(index, bus))?;
                 (sent.gain_db, sent.pan, sent.muted) = (bus.gain_db, bus.pan, bus.muted);
             }
+            if bus.output != sent.output {
+                send(bus_output_command(index, bus))?;
+                sent.output = bus.output;
+            }
+            for to in 0..MAX_BUSES {
+                if bus.send_db(to) != sent.send_db(to) {
+                    send(bus_send_command(index, bus, to))?;
+                    sent.set_send(to, bus.send_db(to));
+                }
+            }
             let curves = bus_curves(bus, self.sample_rate);
             if curves != self.bus_curves[index] {
                 send(automation_command(Strip::Bus(index), &curves))?;
@@ -342,9 +352,11 @@ pub fn full_setup(project: &Project, media: &Media, sample_rate: u32) -> Vec<Com
     for (index, bus) in project.buses.iter().enumerate() {
         commands.extend([
             bus_command(index, bus),
+            bus_output_command(index, bus),
             effects_command(Strip::Bus(index), bus.effects),
             automation_command(Strip::Bus(index), &bus_curves(bus, sample_rate)),
         ]);
+        commands.extend((0..project.buses.len()).map(|to| bus_send_command(index, bus, to)));
     }
     commands.extend([
         effects_command(Strip::Master, project.master.effects),
@@ -487,6 +499,21 @@ fn bus_command(bus: usize, settings: &Bus) -> Command {
         gain: fader_gain(settings.gain_db),
         pan: settings.pan,
         muted: settings.muted,
+    }
+}
+
+fn bus_output_command(bus: usize, settings: &Bus) -> Command {
+    Command::SetBusOutput {
+        bus,
+        output: settings.output,
+    }
+}
+
+fn bus_send_command(bus: usize, settings: &Bus, to: usize) -> Command {
+    Command::SetBusSend {
+        bus,
+        to,
+        gain: fader_gain(settings.send_db(to)),
     }
 }
 
@@ -691,9 +718,16 @@ mod tests {
         .unwrap();
         assert_eq!(peak, 0.0, "le bus est coupé");
 
+        // Un second bus reçoit le premier.
+        project.add_bus();
+        project.buses[0].output = Some(1);
+        project.buses[0].set_send(1, -6.0);
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 2);
+        assert!(changes(&mut sync, &project, &media, true).is_empty());
+
         project.remove_bus(0);
-        // Sortie, départ et volume du bus reviennent à l'état neutre.
-        assert_eq!(changes(&mut sync, &project, &media, true).len(), 3);
+        // Sorties, départs et volume du bus reviennent à l'état neutre.
+        assert_eq!(changes(&mut sync, &project, &media, true).len(), 5);
     }
 
     #[test]

@@ -17,6 +17,10 @@ midir.workspace = true
 realfft.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
+mp3lame-encoder.workspace = true
+vorbis_rs.workspace = true
+opus-pure.workspace = true
+rusty_aac.workspace = true
 serde.workspace = true
 symphonia.workspace = true
 

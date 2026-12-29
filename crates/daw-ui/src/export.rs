@@ -8,8 +8,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use daw_core::MAX_BUSES;
 use daw_core::dsp::gain_to_db;
-use daw_io::{Encoding, ExportError, ExportJob, ExportProgress, Exported, export};
-use eframe::egui::{Align2, ComboBox, Context, DragValue, Grid, Window, vec2};
+use daw_io::{Encoding, ExportError, ExportJob, ExportProgress, Exported, KBPS, export};
+use eframe::egui::{Align2, Checkbox, ComboBox, Context, DragValue, Grid, Window, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::automation::Target;
@@ -19,6 +19,8 @@ use crate::project::{Bus, GAIN_FLOOR_DB, MasterStrip, Project, Selection, Track,
 use crate::sync::full_setup;
 
 const TARGET_LUFS: std::ops::RangeInclusive<f32> = -36.0..=-6.0;
+/// Crête vraie que l'export garantit.
+const CEILING_DB: f32 = -1.0;
 /// Écart de niveau qui mérite d'être signalé.
 const FAR_LU: f64 = 0.3;
 
@@ -47,6 +49,10 @@ pub struct ExportChoice {
     pub span: Span,
     pub division: Division,
     pub encoding: Encoding,
+    /// Débit d'un format avec perte.
+    pub kbps: u32,
+    /// Garde la crête vraie sous -1 dB.
+    pub capped: bool,
     pub leveled: bool,
     pub target_lufs: f32,
 }
@@ -57,6 +63,8 @@ impl Default for ExportChoice {
             span: Span::default(),
             division: Division::default(),
             encoding: Encoding::default(),
+            kbps: 256,
+            capped: true,
             leveled: false,
             target_lufs: -14.0,
         }
@@ -99,9 +107,10 @@ pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) ->
         }),
         Division::Tracks => {
             for (index, track) in tracks().filter(|(_, track)| audible(track)) {
+                let reached = project.buses_after(|bus| feeds(track, bus));
                 parts.push(Part {
                     name: format!("{:02} {}", index + 1, track.name),
-                    project: alone(&project, &[index], |bus| feeds(track, bus)),
+                    project: alone(&project, &[index], |bus| reached[bus]),
                 });
             }
         }
@@ -114,20 +123,32 @@ pub fn parts(project: &Project, choice: &ExportChoice, selection: &Selection) ->
                 });
             }
             for (index, bus) in project.buses.iter().enumerate() {
-                let sources = tracks().filter(|(_, track)| audible(track) && feeds(track, index));
+                // Ce bus, et ceux qui l'alimentent.
+                let before = project.buses_before(index);
+                let feeds = |track: &Track| (0..before.len()).any(|b| before[b] && feeds(track, b));
+                let sources = tracks().filter(|(_, track)| audible(track) && feeds(track));
                 let sources: Vec<_> = sources.map(|(source, _)| source).collect();
-                if bus.muted || sources.is_empty() {
+                // Un bus qui va dans un autre s'entend dans le fichier de cet autre.
+                if bus.muted || bus.output.is_some() || sources.is_empty() {
                     continue;
                 }
-                let mut project = alone(&project, &sources, |other| other == index);
+                let mut project = alone(&project, &sources, |other| before[other]);
                 // Le son direct se perd dans un bus coupé.
-                let sink = usize::from(index == 0);
-                if project.buses.len() <= sink {
+                let sink = before.iter().position(|kept| !kept);
+                let sink = sink.unwrap_or(project.buses.len());
+                if sink == project.buses.len() && sink < MAX_BUSES {
                     project.buses.push(silent_bus());
                 }
-                debug_assert!(project.buses.len() <= MAX_BUSES);
-                for track in &mut project.tracks {
-                    track.output.get_or_insert(sink);
+                // Si les seize bus se suivent tous, il n'y a pas de place pour lui.
+                if sink < MAX_BUSES {
+                    for track in &mut project.tracks {
+                        track.output.get_or_insert(sink);
+                    }
+                    for (other, bus) in project.buses.iter_mut().enumerate() {
+                        if other != index && other != sink {
+                            bus.output.get_or_insert(sink);
+                        }
+                    }
                 }
                 parts.push(Part {
                     name: format!("B{:02} {}", index + 1, bus.name),
@@ -253,17 +274,43 @@ pub fn show_window(
                 ui.label("Format");
                 ComboBox::from_id_salt("encoding")
                     .selected_text(choice.encoding.name())
+                    .height(300.0)
                     .show_ui(ui, |ui| {
                         for encoding in Encoding::ALL {
                             ui.selectable_value(&mut choice.encoding, encoding, encoding.name());
                         }
                     });
                 ui.end_row();
+                if choice.encoding.is_lossy() {
+                    ui.label("Débit");
+                    ComboBox::from_id_salt("kbps")
+                        .selected_text(format!("{} kbit/s", choice.kbps))
+                        .show_ui(ui, |ui| {
+                            for kbps in KBPS {
+                                ui.selectable_value(&mut choice.kbps, kbps, format!("{kbps} kbit/s"));
+                            }
+                        });
+                    ui.end_row();
+                }
+                ui.label("Crêtes");
+                let mut capped = choice.capped || choice.target().is_some();
+                let ceiling = ui.add_enabled(
+                    choice.target().is_none(),
+                    Checkbox::new(&mut capped, "Jamais au-dessus de -1 dB en crête vraie"),
+                );
+                if ceiling
+                    .on_hover_text("Le fichier est mesuré une fois écrit, et décodé s'il est compressé. S'il dépasse, un limiteur retient ses crêtes ; sinon, le son n'est pas modifié.")
+                    .on_disabled_hover_text("Toujours, quand un niveau est visé.")
+                    .changed()
+                {
+                    choice.capped = capped;
+                }
+                ui.end_row();
                 ui.label("Niveau");
                 ui.add_enabled_ui(choice.division == Division::Mix, |ui| {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut choice.leveled, "Viser")
-                            .on_hover_text("Règle le volume du fichier. Ses crêtes sont limitées à -1 dB.")
+                            .on_hover_text("Règle le volume du fichier. Ses crêtes vraies restent sous -1 dB.")
                             .on_disabled_hover_text("Des fichiers séparés gardent leurs rapports de volume.");
                         let value = DragValue::new(&mut choice.target_lufs)
                             .range(TARGET_LUFS)
@@ -305,6 +352,7 @@ pub struct Exporting {
     current: Option<Current>,
     total: usize,
     peak: f32,
+    true_peak: f32,
     /// Du dernier fichier.
     loudness: Option<f64>,
 }
@@ -336,6 +384,7 @@ impl Exporting {
             place,
             current: None,
             peak: 0.0,
+            true_peak: 0.0,
             loudness: None,
         }
     }
@@ -379,6 +428,7 @@ impl Exporting {
                 Err(TryRecvError::Empty) => return None,
                 Ok(Ok(exported)) => {
                     self.peak = self.peak.max(exported.peak);
+                    self.true_peak = self.true_peak.max(exported.true_peak);
                     self.loudness = exported.loudness;
                     self.current = None;
                 }
@@ -433,7 +483,9 @@ impl Exporting {
             start,
             end,
             encoding: self.choice.encoding,
+            kbps: self.choice.kbps,
             target_lufs: self.choice.target(),
+            capped: self.choice.capped,
         };
         let progress = Arc::new(ExportProgress::default());
         let (sender, result) = channel();
@@ -456,8 +508,15 @@ impl Exporting {
 
     fn summary(&self) -> Result<String, String> {
         let place = self.place.display();
-        let over = self.peak > 1.0 && self.choice.encoding != Encoding::Wav32;
-        if over {
+        let true_peak = gain_to_db(self.true_peak);
+        let capped = self.choice.capped || self.choice.target().is_some();
+        if capped && true_peak > CEILING_DB {
+            return Err(format!(
+                "Exporté : {place}, mais la crête vraie atteint {true_peak:.1} dB. Choisissez un débit plus élevé."
+            ));
+        }
+        let clips = !capped && self.choice.encoding != Encoding::Wav32;
+        if clips && self.peak > 1.0 {
             return Err(format!(
                 "Exporté : {place}, mais saturé de {:.1} dB. Baissez le volume général.",
                 gain_to_db(self.peak)
@@ -473,8 +532,7 @@ impl Exporting {
         let missed = target.filter(|target| (target - loudness).abs() > FAR_LU);
         let missed = missed.map_or(String::new(), |target| format!(", au lieu de {target:.1}"));
         Ok(format!(
-            "Exporté : {place} ({loudness:.1} LUFS{missed}, crête {:.1} dB)",
-            gain_to_db(self.peak)
+            "Exporté : {place} ({loudness:.1} LUFS{missed}, crête vraie {true_peak:.1} dB)"
         ))
     }
 }
@@ -662,6 +720,34 @@ mod tests {
         assert_same(&sum(&files, &media, mix.len()), &mix);
         let whole = parts(&project, &choice(Division::Mix), &none);
         assert!(whole[0].project.master.effects.saturation.enabled);
+    }
+
+    #[test]
+    fn chained_buses_also_add_up_to_the_mix() {
+        let media = media();
+        let mut project = routed();
+        project.add_bus();
+        project.add_bus();
+        // Le 0 va dans le 2, qui part vers le 3 et le mixage ; le 1 s'entend et part dans le 2.
+        project.buses[0].output = Some(2);
+        project.buses[1].set_send(2, -3.0);
+        project.buses[2].set_send(3, -9.0);
+        project.buses[2].pan = 0.4;
+        project.tracks[2].output = Some(3);
+        let mix = render(&project, &media);
+        for (division, expected) in [
+            (Division::Tracks, &["01 ", "02 ", "03 "][..]),
+            (Division::Buses, &["01 ", "B02", "B03", "B04"]),
+        ] {
+            let choice = ExportChoice {
+                division,
+                ..Default::default()
+            };
+            let files = parts(&project, &choice, &Selection::new());
+            let names: Vec<_> = files.iter().map(|part| &part.name[..3]).collect();
+            assert_eq!(names, expected);
+            assert_same(&sum(&files, &media, mix.len()), &mix);
+        }
     }
 
     #[test]

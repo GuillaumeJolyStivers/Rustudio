@@ -4,9 +4,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::{db_to_gain, gain_to_db};
+use crate::true_peak::TruePeak;
 
 const LOOKAHEAD_SECONDS: f32 = 0.0015;
 const RELEASE_SECONDS: f32 = 0.1;
+/// Le gain qui bouge déplace un peu les crêtes entre les échantillons.
+const TRUE_PEAK_MARGIN_DB: f32 = 0.05;
 
 pub const CEILING_RANGE: std::ops::RangeInclusive<f32> = -12.0..=0.0;
 
@@ -15,6 +18,10 @@ pub const CEILING_RANGE: std::ops::RangeInclusive<f32> = -12.0..=0.0;
 pub struct LimiterSettings {
     pub enabled: bool,
     pub ceiling_db: f32,
+    /// Tient compte des crêtes entre les échantillons. Absent des anciens projets, qui
+    /// gardent leur son.
+    #[serde(default)]
+    pub true_peak: bool,
 }
 
 impl Default for LimiterSettings {
@@ -22,6 +29,7 @@ impl Default for LimiterSettings {
         Self {
             enabled: false,
             ceiling_db: -1.0,
+            true_peak: true,
         }
     }
 }
@@ -44,6 +52,7 @@ pub struct Limiter {
     settings: LimiterSettings,
     ceiling: f32,
     release: f32,
+    detector: TruePeak,
     /// Son retardé, et gain demandé par chaque échantillon.
     delay: Box<[[f32; 2]]>,
     wanted: Box<[f32]>,
@@ -63,6 +72,7 @@ impl Limiter {
             settings: LimiterSettings::default(),
             ceiling: 1.0,
             release: 1.0 - (-1.0 / (RELEASE_SECONDS * rate)).exp(),
+            detector: TruePeak::new(),
             delay: vec![[0.0; 2]; window].into_boxed_slice(),
             wanted: vec![1.0; window].into_boxed_slice(),
             held: vec![1.0; window].into_boxed_slice(),
@@ -75,12 +85,18 @@ impl Limiter {
 
     pub fn configure(&mut self, settings: LimiterSettings) {
         let settings = settings.sanitized();
-        if settings.enabled != self.settings.enabled {
+        let state = |settings: &LimiterSettings| (settings.enabled, settings.true_peak);
+        if state(&settings) != state(&self.settings) {
             self.fresh = false;
             self.reset();
         }
         self.settings = settings;
-        self.ceiling = db_to_gain(settings.ceiling_db);
+        let margin = if settings.true_peak {
+            TRUE_PEAK_MARGIN_DB
+        } else {
+            0.0
+        };
+        self.ceiling = db_to_gain(settings.ceiling_db - margin);
     }
 
     pub fn settings(&self) -> &LimiterSettings {
@@ -88,10 +104,19 @@ impl Limiter {
     }
 
     pub fn latency(&self) -> usize {
-        if self.settings.enabled {
-            self.delay.len() - 1
-        } else {
-            0
+        Self::latency_with(&self.settings, self.delay.len())
+    }
+
+    /// Retard qu'auraient ces réglages.
+    pub(crate) fn latency_of(&self, settings: &LimiterSettings) -> usize {
+        Self::latency_with(settings, self.delay.len())
+    }
+
+    fn latency_with(settings: &LimiterSettings, window: usize) -> usize {
+        match (settings.enabled, settings.true_peak) {
+            (false, _) => 0,
+            (true, false) => window - 1,
+            (true, true) => window - 1 + TruePeak::LATENCY,
         }
     }
 
@@ -99,6 +124,7 @@ impl Limiter {
         if std::mem::replace(&mut self.fresh, true) {
             return;
         }
+        self.detector.reset();
         self.delay.fill([0.0; 2]);
         self.wanted.fill(1.0);
         self.held.fill(1.0);
@@ -116,7 +142,12 @@ impl Limiter {
         let window = self.delay.len();
         let mut lowest = 1.0_f32;
         for (left, right) in left.iter_mut().zip(right) {
-            let peak = left.abs().max(right.abs());
+            let (frame, peak) = if self.settings.true_peak {
+                let found = self.detector.next([*left, *right]);
+                (found.frame, found.peak)
+            } else {
+                ([*left, *right], left.abs().max(right.abs()))
+            };
             let wanted = if peak > self.ceiling {
                 self.ceiling / peak
             } else {
@@ -138,7 +169,7 @@ impl Limiter {
             let old = std::mem::replace(&mut self.held[self.position], self.envelope);
             self.sum += f64::from(self.envelope) - f64::from(old);
 
-            self.delay[self.position] = [*left, *right];
+            self.delay[self.position] = frame;
             self.position += 1;
             if self.position == window {
                 self.position = 0;
@@ -159,6 +190,7 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::true_peak::TruePeakMeter;
 
     const RATE: f32 = 48_000.0;
 
@@ -167,8 +199,70 @@ mod tests {
         limiter.configure(LimiterSettings {
             enabled: true,
             ceiling_db,
+            true_peak: false,
         });
         limiter
+    }
+
+    fn harsh() -> Vec<f32> {
+        // Des sinus aigus et forts, un choc, et des carrés : tout ce qui dépasse entre
+        // deux échantillons.
+        (0..48_000)
+            .map(|i| {
+                let t = i as f32;
+                let square = if i % 109 < 54 { 1.2 } else { -1.2 };
+                let swell = 1.5 + (t * 0.000_9).sin();
+                swell * ((t * 1.571 + 0.7).sin() + (t * 2.2).sin()) + square
+            })
+            .collect()
+    }
+
+    #[test]
+    fn true_peaks_stay_under_the_ceiling() {
+        let true_peak = |samples: &[f32]| {
+            let mut meter = TruePeakMeter::default();
+            meter.push(samples, samples);
+            gain_to_db(meter.finish())
+        };
+        for enabled in [false, true] {
+            let mut limiter = Limiter::new(RATE);
+            limiter.configure(LimiterSettings {
+                enabled: true,
+                ceiling_db: -1.0,
+                true_peak: enabled,
+            });
+            let (mut left, mut right) = (harsh(), harsh());
+            limiter.process(&mut left, &mut right);
+            // Le début du son, brusque, compte aussi ; pas la coupure de la fin.
+            left.truncate(47_000);
+            let found = true_peak(&left);
+            assert_eq!(found <= -1.0, enabled, "{found} dB");
+            assert!(found > -1.6, "{found} dB");
+        }
+    }
+
+    #[test]
+    fn the_announced_delay_is_the_real_one() {
+        for true_peak in [false, true] {
+            let mut limiter = Limiter::new(RATE);
+            limiter.configure(LimiterSettings {
+                enabled: true,
+                ceiling_db: -1.0,
+                true_peak,
+            });
+            let mut left = vec![0.0; 500];
+            left[10] = 0.5;
+            let mut right = left.clone();
+            limiter.process(&mut left, &mut right);
+            assert_eq!(left[10 + limiter.latency()], 0.5);
+        }
+    }
+
+    #[test]
+    fn an_old_project_keeps_its_limiter() {
+        let old: LimiterSettings =
+            serde_json::from_str(r#"{"enabled":true,"ceiling_db":-1.0}"#).unwrap();
+        assert!(!old.true_peak && LimiterSettings::default().true_peak);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Son d'une tranche envoyé à l'interface, qui en dessine le spectre.
+//! Son d'une tranche, ou de la sortie, envoyé à l'interface qui le dessine.
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -20,6 +20,35 @@ pub(crate) fn scope() -> (Scope, Consumer<f32>) {
         samples,
     };
     (scope, heard)
+}
+
+/// Côté audio, pour ce que l'on entend à la sortie, en stéréo.
+pub(crate) struct OutputScope {
+    pub enabled: bool,
+    samples: Producer<[f32; 2]>,
+}
+
+pub(crate) fn output_scope() -> (OutputScope, Consumer<[f32; 2]>) {
+    let (samples, heard) = RingBuffer::new(CAPACITY);
+    let scope = OutputScope {
+        enabled: false,
+        samples,
+    };
+    (scope, heard)
+}
+
+impl OutputScope {
+    /// Sans attente ni allocation.
+    pub fn record(&mut self, left: &[f32], right: &[f32]) {
+        if !self.enabled {
+            return;
+        }
+        for (left, right) in left.iter().zip(right) {
+            if self.samples.push([*left, *right]).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl Scope {

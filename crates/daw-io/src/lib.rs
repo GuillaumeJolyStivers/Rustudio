@@ -1,12 +1,14 @@
 //! Frontière avec le monde extérieur : périphérique audio et fichiers.
 
 mod calibrate;
+mod compressed;
 mod devices;
 mod export;
 mod flac;
 mod input;
 mod keys;
 mod loader;
+mod m4a;
 mod midi;
 mod output;
 mod smf;
@@ -17,7 +19,9 @@ mod take;
 
 pub use calibrate::measure_latency;
 pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
-pub use export::{Encoding, ExportError, ExportJob, ExportProgress, Exported, bounce_wav, export};
+pub use export::{
+    Encoding, ExportError, ExportJob, ExportProgress, Exported, KBPS, bounce_wav, export,
+};
 pub use input::AudioInput;
 pub use loader::{Excerpt, LoadError, Observer, load_clip, load_excerpt, load_shaped};
 pub use midi::{MidiInputs, NoteTake, Performance, PlayedKey, RecordedControl, RecordedNote};

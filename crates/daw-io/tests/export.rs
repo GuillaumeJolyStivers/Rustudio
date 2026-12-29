@@ -5,8 +5,9 @@ use std::sync::Arc;
 use daw_core::{AudioClip, Command, Playlist};
 use std::path::Path;
 
-use daw_core::Loudness;
-use daw_io::{Encoding, ExportError, ExportJob, ExportProgress, Exported, export, load_clip};
+use daw_core::dsp::gain_to_db;
+use daw_core::{Loudness, TruePeakMeter};
+use daw_io::{Encoding, ExportError, ExportJob, ExportProgress, Exported, KBPS, export, load_clip};
 
 struct TempDir(PathBuf);
 
@@ -40,7 +41,9 @@ fn job(setup: Vec<Command>, master_gain: f32, encoding: Encoding) -> ExportJob {
         start: 0,
         end: None,
         encoding,
+        kbps: 192,
         target_lufs: None,
+        capped: false,
     }
 }
 
@@ -174,6 +177,124 @@ fn a_target_level_is_reached_under_the_ceiling() {
         assert!(left.iter().all(|sample| sample.abs() <= ceiling + 1.0e-6));
         assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
     }
+}
+
+/// Un son fort et aigu, dont les crêtes tombent entre les échantillons.
+fn harsh(sample_rate: u32) -> ExportJob {
+    let mut seed = 1_u32;
+    let samples = (0..sample_rate * 2).map(|frame| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = (seed >> 8) as f32 / (1 << 23) as f32 - 1.0;
+        let time = frame as f32 / sample_rate as f32;
+        let beat = (-(time % 0.25) * 30.0).exp();
+        let tone = |hz: f32| (time * hz * std::f32::consts::TAU).sin();
+        0.7 * tone(110.0) + 0.5 * tone(7_919.0) + noise * beat * 1.2
+    });
+    let left: Vec<f32> = samples.collect();
+    let right = left.iter().map(|sample| sample * 0.9).collect();
+    let clip = Arc::new(AudioClip::stereo(left, right));
+    let setup = vec![Command::SetPlaylist {
+        track: 0,
+        playlist: Some(Arc::new(Playlist::single(clip, 0))),
+    }];
+    ExportJob {
+        sample_rate,
+        capped: true,
+        ..job(setup, 1.0, Encoding::Wav24)
+    }
+}
+
+#[test]
+fn no_format_passes_the_ceiling_in_true_peak() {
+    let dir = TempDir::new("crete-vraie");
+    std::thread::scope(|scope| {
+        for encoding in Encoding::ALL {
+            for sample_rate in [44_100, 96_000] {
+                let path = dir.0.join(format!("{sample_rate}-{encoding:?}"));
+                scope.spawn(move || {
+                    let path = path.with_extension(encoding.extension());
+                    let job = ExportJob {
+                        encoding,
+                        ..harsh(sample_rate)
+                    };
+                    let result = run(&path, job).unwrap();
+                    let peak = gain_to_db(result.true_peak);
+                    assert!((-2.5..=-1.0).contains(&peak), "{encoding:?} : {peak} dB");
+                    if encoding.is_lossy() && encoding != Encoding::Mp3 {
+                        return;
+                    }
+                    // Un autre décodeur trouve la même longueur et la même crête.
+                    let mut meter = TruePeakMeter::default();
+                    let mut frames = 0;
+                    let rate = if encoding == Encoding::Mp3 && sample_rate == 96_000 {
+                        48_000
+                    } else {
+                        sample_rate
+                    };
+                    load_clip(&path, rate, &mut |left, right| {
+                        meter.push(left, right);
+                        frames += left.len() as u32;
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap();
+                    assert_eq!(frames, rate * 2, "{encoding:?}");
+                    assert!(gain_to_db(meter.finish()) <= -0.99, "{encoding:?}");
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn a_quiet_sound_is_not_changed_by_the_ceiling() {
+    let dir = TempDir::new("sous-plafond");
+    let [free, capped] = [false, true].map(|capped| {
+        let path = dir.0.join(format!("{capped}.wav"));
+        let job = ExportJob {
+            capped,
+            ..job(setup(0.5), 1.0, Encoding::Wav24)
+        };
+        run(&path, job).unwrap();
+        std::fs::read(path).unwrap()
+    });
+    assert!(free == capped);
+}
+
+#[test]
+fn every_rate_and_bitrate_is_accepted() {
+    let dir = TempDir::new("debits");
+    let lossy = Encoding::ALL.into_iter().filter(|e| e.is_lossy());
+    std::thread::scope(|scope| {
+        for encoding in lossy {
+            let dir = &dir.0;
+            scope.spawn(move || {
+                let mut sizes = Vec::new();
+                for kbps in KBPS {
+                    for sample_rate in [32_000, 44_100, 48_000, 88_200] {
+                        let path = dir.join(format!("{kbps}.{}", encoding.extension()));
+                        let job = ExportJob {
+                            sample_rate,
+                            kbps,
+                            ..job(varied(), 0.3, encoding)
+                        };
+                        let result = run(&path, job);
+                        assert!(
+                            result.is_ok(),
+                            "{encoding:?} {kbps} {sample_rate} {result:?}"
+                        );
+                    }
+                    sizes.push(std::fs::metadata(
+                        dir.join(format!("{kbps}.{}", encoding.extension())),
+                    ));
+                }
+                let sizes: Vec<u64> = sizes.into_iter().map(|size| size.unwrap().len()).collect();
+                assert!(
+                    sizes[0] < sizes[3] && sizes[3] < sizes[5],
+                    "{encoding:?} {sizes:?}"
+                );
+            });
+        }
+    });
 }
 
 #[test]

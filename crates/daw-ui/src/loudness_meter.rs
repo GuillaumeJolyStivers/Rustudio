@@ -1,6 +1,7 @@
 //! Niveau perçu de la sortie, en LUFS.
 
 use daw_core::LoudnessHistory;
+use daw_core::dsp::gain_to_db;
 use eframe::egui::{Sense, Ui, Widget};
 
 #[derive(Default)]
@@ -10,16 +11,22 @@ pub struct LoudnessMeter {
     /// Tout ce qui a été joué depuis le dernier départ.
     programme: LoudnessHistory,
     integrated: Option<f64>,
+    /// Crête vraie, depuis le même départ.
+    true_peak: f32,
+    /// Niveau du morceau pour le comparer à un autre : ne suit pas les premiers instants
+    /// d'une lecture.
+    settled: Option<f64>,
     playing: bool,
 }
 
 impl LoudnessMeter {
     /// `energies` : mesures arrivées depuis la dernière image. Chaque départ de la
     /// lecture recommence la mesure du morceau ; l'arrêt la conserve.
-    pub fn update(&mut self, energies: impl Iterator<Item = f64>, playing: bool) {
+    pub fn update(&mut self, energies: impl Iterator<Item = f64>, true_peak: f32, playing: bool) {
         if playing && !self.playing {
             self.restart();
         }
+        self.true_peak = self.true_peak.max(true_peak);
         self.playing = playing;
         let mut changed = false;
         for energy in energies {
@@ -32,12 +39,21 @@ impl LoudnessMeter {
         self.recent.forget_old();
         if changed {
             self.integrated = self.programme.integrated();
+            if self.programme.short_term().is_some() {
+                self.settled = self.integrated.or(self.settled);
+            }
         }
     }
 
     pub fn restart(&mut self) {
         self.programme.clear();
         self.integrated = None;
+        self.true_peak = 0.0;
+    }
+
+    /// Niveau du mixage, en LUFS, mesuré sur trois secondes au moins.
+    pub fn settled(&self) -> Option<f64> {
+        self.settled
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -67,6 +83,17 @@ impl LoudnessMeter {
             {
                 self.restart();
             }
+            let peak = gain_to_db(self.true_peak);
+            let hint = "Crête entre les échantillons, depuis le dernier départ. Au-dessus de -1 dB, un fichier compressé peut saturer à l'écoute.";
+            ui.weak("crête vraie").on_hover_text(hint);
+            let shown = (self.true_peak > 0.0).then_some(f64::from(peak));
+            let reading = eframe::egui::RichText::new(text(shown)).monospace();
+            ui.label(if peak > 0.0 {
+                reading.color(ui.visuals().error_fg_color)
+            } else {
+                reading
+            })
+            .on_hover_text(hint);
         });
     }
 }
@@ -88,16 +115,19 @@ mod tests {
     fn a_new_start_measures_again_and_a_stop_keeps_the_result() {
         let mut meter = LoudnessMeter::default();
         let read = |meter: &LoudnessMeter| text(meter.integrated);
-        meter.update([SOFT; 40].into_iter(), true);
+        meter.update([SOFT; 40].into_iter(), 0.5, true);
         assert_eq!(read(&meter), "-30.0");
         assert_eq!(text(meter.recent.short_term()), "-30.0");
-        meter.update([0.0; 40].into_iter(), false);
+        meter.update([0.0; 40].into_iter(), 0.0, false);
         assert_eq!(read(&meter), "-30.0");
         assert_eq!(meter.recent.momentary(), None);
-        meter.update([LOUD; 10].into_iter(), true);
+        meter.update([LOUD; 10].into_iter(), 0.25, true);
         assert_eq!(read(&meter), "-20.0");
+        assert_eq!(meter.true_peak, 0.25);
+        // Trop court pour changer le niveau de comparaison.
+        assert_eq!(text(meter.settled()), "-30.0");
         meter.restart();
-        meter.update(std::iter::empty(), true);
+        meter.update(std::iter::empty(), 0.0, true);
         assert_eq!(read(&meter), "    —");
     }
 }

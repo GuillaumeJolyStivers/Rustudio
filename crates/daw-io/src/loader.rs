@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::ErrorKind as IoErrorKind;
+use std::io::{self, ErrorKind as IoErrorKind};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -476,8 +476,42 @@ impl StreamResampler {
     }
 }
 
+/// Transmet chaque morceau à une fonction.
+struct Each<F>(F);
+
+impl<F: FnMut(&[f32], &[f32]) -> io::Result<()>> Stage for Each<F> {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        match channels {
+            [left, right] => (self.0)(left, right).map_err(LoadError::Cache),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Change le taux d'un son stéréo. `read` ajoute un morceau aux deux canaux ; rien
+/// d'ajouté : le son est fini.
+pub(crate) fn resample(
+    (from, to): (u32, u32),
+    mut read: impl FnMut(&mut [Vec<f32>; 2]) -> Result<(), LoadError>,
+    write: impl FnMut(&[f32], &[f32]) -> io::Result<()>,
+) -> Result<(), LoadError> {
+    let mut resampler = StreamResampler::new(from, to, 2)?;
+    let mut sink = Each(write);
+    let mut chunk = [Vec::new(), Vec::new()];
+    loop {
+        chunk.iter_mut().for_each(Vec::clear);
+        read(&mut chunk)?;
+        if chunk[0].is_empty() {
+            break;
+        }
+        resampler.push(&[&chunk[0], &chunk[1]], &mut sink)?;
+    }
+    let total = resampler.expected();
+    resampler.finish(total, &mut sink)
+}
+
 /// Décode `path` paquet par paquet. `push` reçoit un ou deux canaux et leur taux.
-fn decode(
+pub(crate) fn decode(
     path: &Path,
     mut push: impl FnMut(&[&[f32]], u32) -> Result<(), LoadError>,
 ) -> Result<(), LoadError> {

@@ -43,6 +43,7 @@
 | 37. Moteur de sons | Nouvel instrument, au choix dans une piste MIDI : trois sources mélangées (table d'ondes déformable, onde classique à voix superposées, FM à quatre opérateurs, corde pincée, enregistrement lu normalement ou en grains, bruit), deux filtres en série ou en parallèle, quatre enveloppes, quatre LFO libres ou calés sur le tempo, 32 liaisons d'un mouvement vers un réglage, jeu en accords ou à une voix avec glissé. Les 80 sons de l'éditeur de Piano Rythme sont fournis, avec leurs effets, et leur niveau est comparé à celui de l'original à chaque test. Un son très chargé, à 16 notes et à côté de 40 pistes, prend 28 % d'un cœur. La pression des touches s'enregistre et se dessine comme les molettes. Le panneau d'une piste montre l'essentiel, le créateur de sons tout le reste |
 | 38. Créateur de sons | Une fenêtre, deux niveaux : 18 réglages aux noms parlants, ou le détail complet. 197 sons en treize familles, dont les 80 de Piano Rythme, avec recherche et favoris ; sons personnels, partagés en fichier avec leurs enregistrements ou importés de Piano Rythme. Onde dessinée à la souris ou tirée d'un fichier audio, table en relief, onde et spectre en direct ; un mouvement se relie en le tirant sur un bouton. Mélange de deux sons, « Surprise » dosable, comparaison avant/après. Chaque réglage du son s'automatise, et une note s'envoie sur une case de la boîte à rythme. Le niveau de tous les sons fournis est vérifié à chaque test |
 | 39. Échantillonneur et arpégiateur | Couches selon la force, boucle à bords tirés sur le dessin du son, enveloppe et nuance par son ; un dossier de notes devient un instrument d'après le nom des fichiers. 64 voix, contre 32. Arpégiateur calé sur la mesure pour tout instrument, plugins compris : sept ordres, quatre octaves, swing, accents dessinés, touches retenues ; il égrène le clavier comme les clips, et s'y écrit note par note |
+| 40. Mixage et finition | Bus envoyés dans d'autres bus, en sortie comme en départ, jusqu'à quatre à la suite ; un choix qui formerait un cercle est grisé. Limiteur en crête vraie. Fenêtre « Analyse » : spectre du centre et des côtés, corrélation stéréo, et morceau de référence écouté à la place du mixage, au même niveau. Export en MP3, AAC, Ogg Vorbis et Opus en plus de WAV et FLAC : chaque fichier est relu une fois écrit, et refait plus bas s'il dépasse -1 dB en crête vraie. ffmpeg, qui mesure à part, confirme ce plafond pour les neuf formats |
 
 ## À valider avec du vrai matériel
 
@@ -71,7 +72,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
-| 40. Mixage et finition | Bus envoyés dans d'autres bus ; analyseur de spectre et corrélation stéréo ; crête vraie dans le limiteur et l'export ; morceau de référence à niveau égal ; export dans un format compressé | Un export ne dépasse jamais -1 dB en crête vraie, mesuré par un outil extérieur |
 | 41. Clips audio en détail | Lecture à l'envers ; attaques repérées, pour scinder ou caler sur la grille ; points d'ancrage qui étirent une partie du clip ; clip découpé envoyé dans un kit | Une batterie jouée à la main se cale sur la grille sans doubler ses coups |
 | 42. Voix | Accordeur sur l'entrée ; hauteur d'une voix affichée note par note, corrigée à la main ou vers la gamme du projet ; volume dessiné sur le clip | Une phrase chantée se corrige note par note, et les notes intactes restent telles quelles |
 | 43. Plusieurs cœurs | Pistes et bus répartis entre plusieurs threads audio, sans verrou ni allocation ; charge affichée par piste | Un projet trop lourd pour un cœur joue sans coupure, avec le même son qu'à l'export |
@@ -94,9 +94,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
   mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
   callback, avec une version par octave pour ne pas siffler dans l'aigu.
-- **Étape 40** : des bus en chaîne remettent en cause les trois étages du mixeur et leur retard
-  commun ; les cercles sont à refuser, comme pour les compresseurs pilotés. Le format
-  compressé dépend d'une bibliothèque à la licence compatible.
 - **Étape 41** : les points d'ancrage changent le calcul de l'étirement. Le faire avant
   l'étape 42, qui s'en sert.
 - **Étape 43** : la plus risquée. Elle commence par une mesure : si les grands projets tiennent
@@ -242,7 +239,11 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   exactement le mixage. Les fichiers séparés ignorent toujours
   le limiteur et les effets du mixage général.
 - Le niveau visé passe par un rendu intermédiaire en virgule flottante, à côté du fichier
-  demandé. La crête est celle des échantillons, pas la crête vraie entre deux échantillons.
+  demandé ; un fichier plafonné, compressé ou à un autre taux aussi. Le plafond est en crête
+  vraie (`true_peak.rs`), avec 0,05 dB de marge dans le limiteur.
+- Un encodeur avec perte déplace les crêtes. Chacun (`compressed.rs`) décode donc ce qu'il vient
+  d'écrire, et l'export recommence avec un plafond plus bas tant que le résultat dépasse. Un
+  nouveau format doit rendre la même mesure.
 - Une prise écrit un seul fichier par piste, tous passages bout à bout, et tous les fichiers
   ont le même nombre d'échantillons : rien ne se passe au retour de la boucle.
   `takes::passes` les découpe après coup, d'après les repères de lecture.
@@ -266,8 +267,10 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   tempo, il faut le scinder à cet endroit.
 - Une attaque est recopiée sans étirement autour de son premier échantillon : c'est ce qui
   garde les batteries nettes. Toutes les voies d'un fichier tournent de la même phase.
-- Le mixeur a trois étages : pistes, bus, mixage général. Les tranches d'un étage ont le même
-  retard ; `AudioProcessor::latency` les additionne.
+- Le mixeur a six étages : pistes, quatre rangs de bus (`MAX_BUS_CHAIN`), mixage général. Les
+  tranches d'un étage ont le même retard ; `AudioProcessor::latency` les additionne. Un son qui
+  saute un étage attend dans `Waiting` (`buses.rs`). L'interface refuse un cercle ou une chaîne
+  trop longue avec la même fonction que le moteur, `bus_links_fit`.
 - Un compresseur piloté (`sidechain.rs`) désigne sa piste par son rang : tout ce qui déplace,
   supprime ou extrait des pistes passe par `Project::move_track`, `remove_track` ou
   `keep_tracks`, qui renumérotent. `possible_drivers` et l'ouverture d'un projet écartent les
@@ -314,6 +317,9 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   toujours en mémoire, après les effets du mixage général, avant son volume et le limiteur.
   L'export ne la connaît pas. Une boucle déduit sa place de l'instant du projet, à chaque bloc : elle
   reste en mesure quand la lecture saute. À l'arrêt, elle tourne seule.
+- Le morceau de référence (`daw-core/reference.rs`) remplace la sortie après toutes les mesures :
+  vumètres, LUFS et crête vraie restent ceux du mixage. Seule la fenêtre d'analyse montre ce qui
+  s'entend. Il n'est pas dans `Project::files` : le projet joue, s'exporte et se rassemble sans lui.
 - `audition.rs` prépare ce son à part de `Media`, avec le même étirement que le clip une fois
   déposé. Il devine les boucles : un nom ou une durée ne suffit que si le son compte un nombre
   entier de temps. Le choix fait à la main l'emporte, et vaut jusqu'à la fermeture.

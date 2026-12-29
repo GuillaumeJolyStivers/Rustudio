@@ -4,6 +4,7 @@
 //! mixage général viennent toujours après toutes les pistes ; pour eux, le son du
 //! pilote est retardé d'autant que le leur.
 
+use crate::buses::MAX_BUS_CHAIN;
 use crate::effects::Delay;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES, MAX_TRACKS};
 use crate::plugin::is_audible;
@@ -87,11 +88,12 @@ pub(crate) struct Sidechains {
 }
 
 impl Sidechains {
-    /// `stage` : plus long retard d'un étage du mixeur.
+    /// `stage` : plus long retard d'un étage du mixeur ; il y a ceux des bus et celui du
+    /// mixage général.
     pub fn new(stage: usize) -> Self {
         let late = (0..=MASTER).map(|rank| Late {
             driver: None,
-            delay: Delay::new(if rank == MASTER { 2 * stage } else { stage }),
+            delay: Delay::new((MAX_BUS_CHAIN + usize::from(rank == MASTER)) * stage),
             delayed: Tap::SILENCE,
         });
         Self {
@@ -163,14 +165,9 @@ impl Sidechains {
     }
 
     /// Aligne les pilotes des bus et du mixage général sur ces retards.
-    pub fn set_latency(&mut self, buses: usize, master: usize) {
+    pub fn set_latency(&mut self, length: impl Fn(usize) -> usize) {
         for (rank, slot) in self.late.iter_mut().enumerate() {
-            let length = if rank == MASTER {
-                buses + master
-            } else {
-                buses
-            };
-            slot.delay.set_length(length);
+            slot.delay.set_length(length(rank));
         }
     }
 

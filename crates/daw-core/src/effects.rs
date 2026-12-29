@@ -842,7 +842,8 @@ impl Delay {
     }
 
     pub fn clear(&mut self) {
-        self.buffer.fill([0.0; 2]);
+        // La suite n'est jamais lue sans être passée par ici.
+        self.buffer[..self.length].fill([0.0; 2]);
         self.position = 0;
     }
 

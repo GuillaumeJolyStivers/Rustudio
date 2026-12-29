@@ -14,7 +14,7 @@ use daw_core::synth::{self, SynthSettings};
 use daw_core::{
     ArpNote, ArpSettings, ControlPoint, Controller, DEFAULT_TEMPO, LimiterSettings, MAX_BUSES,
     MAX_PLUGINS, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Region, Signature, Strip, TempoMap, TempoMark,
-    arpeggiate, fade_curve,
+    arpeggiate, bus_links_fit, fade_curve,
 };
 use daw_io::{InputChannels, MidiControl, MidiFile, MidiNote, MidiTrack, Performance, Shape};
 use daw_plugins::{Place, PluginKey, PluginState, Wanted};
@@ -57,8 +57,9 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// et saturation. 16 : gamme. 17 : sorties séparées des instruments. 18 : motifs.
 /// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
 /// modulations. 21 : moteur de sons. 22 : ses fichiers audio et ses courbes.
-/// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur.
-const FILE_VERSION: u32 = 23;
+/// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur. 24 : bus envoyés
+/// dans d'autres bus, limiteur en crête vraie et morceau de référence.
+const FILE_VERSION: u32 = 24;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -718,26 +719,57 @@ impl Track {
     }
 
     pub fn send_db(&self, bus: usize) -> f32 {
-        self.sends.get(bus).copied().unwrap_or(GAIN_FLOOR_DB)
+        send_db(&self.sends, bus)
     }
 
     pub fn set_send(&mut self, bus: usize, db: f32) {
-        if self.sends.len() <= bus {
-            self.sends.resize(bus + 1, GAIN_FLOOR_DB);
-        }
-        self.sends[bus] = db;
-        self.trim_sends();
-    }
-
-    /// Une seule écriture pour « aucun départ » : comparer deux projets reste juste.
-    fn trim_sends(&mut self) {
-        while self.sends.last().is_some_and(|db| *db <= GAIN_FLOOR_DB) {
-            self.sends.pop();
-        }
+        set_send(&mut self.sends, bus, db);
     }
 }
 
-/// Bus : reçoit des pistes ou leurs départs, et va au mixage général.
+fn send_db(sends: &[f32], bus: usize) -> f32 {
+    sends.get(bus).copied().unwrap_or(GAIN_FLOOR_DB)
+}
+
+fn set_send(sends: &mut Vec<f32>, bus: usize, db: f32) {
+    if sends.len() <= bus {
+        sends.resize(bus + 1, GAIN_FLOOR_DB);
+    }
+    sends[bus] = db;
+    trim_sends(sends);
+}
+
+/// Une seule écriture pour « aucun départ » : comparer deux projets reste juste.
+fn trim_sends(sends: &mut Vec<f32>) {
+    while sends.last().is_some_and(|db| *db <= GAIN_FLOOR_DB) {
+        sends.pop();
+    }
+}
+
+/// Le bus `removed` disparaît : les suivants changent de rang.
+fn forget_bus(output: &mut Option<usize>, sends: &mut Vec<f32>, removed: usize) {
+    *output = match *output {
+        Some(output) if output == removed => None,
+        Some(output) if output > removed => Some(output - 1),
+        output => output,
+    };
+    if removed < sends.len() {
+        sends.remove(removed);
+        trim_sends(sends);
+    }
+}
+
+fn sanitize_routes(output: &mut Option<usize>, sends: &mut Vec<f32>, buses: usize) {
+    *output = output.filter(|bus| *bus < buses);
+    sends.truncate(buses);
+    for db in sends.iter_mut() {
+        *db = db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
+    }
+    trim_sends(sends);
+}
+
+/// Bus : reçoit des pistes, d'autres bus ou leurs départs, et va au mixage général ou dans
+/// un autre bus.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Bus {
     pub name: String,
@@ -750,6 +782,27 @@ pub struct Bus {
     pub plugins: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    /// Bus de sortie ; `None` : le mixage général.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<usize>,
+    /// Départs vers d'autres bus, en dB.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sends: Vec<f32>,
+}
+
+impl Bus {
+    pub fn send_db(&self, bus: usize) -> f32 {
+        send_db(&self.sends, bus)
+    }
+
+    pub fn set_send(&mut self, bus: usize, db: f32) {
+        set_send(&mut self.sends, bus, db);
+    }
+
+    /// Vrai si ce bus envoie du son à cet autre.
+    pub fn feeds(&self, bus: usize) -> bool {
+        self.output == Some(bus) || self.send_db(bus) > GAIN_FLOOR_DB
+    }
 }
 
 /// Traitement du mixage général, avant son volume et le limiteur.
@@ -827,6 +880,9 @@ pub struct Project {
     pub limiter: LimiterSettings,
     #[serde(default, skip_serializing_if = "MasterStrip::is_empty")]
     pub master: MasterStrip,
+    /// Morceau à comparer au mixage. Le projet joue sans lui.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<PathBuf>,
     pub tracks: Vec<Track>,
     /// Dans n'importe quel ordre : leurs pistes donnent leur place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -850,6 +906,7 @@ impl Default for Project {
                 ..Default::default()
             },
             master: MasterStrip::default(),
+            reference: None,
             tracks: Vec::new(),
             folders: Vec::new(),
             buses: Vec::new(),
@@ -1894,20 +1951,72 @@ impl Project {
         }
     }
 
-    /// Supprime un bus. Ses pistes reviennent au mixage général, et les bus suivants
-    /// gardent les leurs.
+    /// Vrai si `from` peut envoyer du son à `to` : sans cercle, ni chaîne trop longue.
+    pub fn can_link_buses(&self, from: usize, to: usize) -> bool {
+        bus_links_fit(|a, b| {
+            (a, b) == (from, to) || self.buses.get(a).is_some_and(|bus| bus.feeds(b))
+        })
+    }
+
+    /// Coupe les chemins entre bus que le moteur refuserait.
+    pub fn cut_bus_circles(&mut self) {
+        let wanted = self.buses.clone();
+        for bus in &mut self.buses {
+            bus.output = None;
+            bus.sends.clear();
+        }
+        for (from, wanted) in wanted.iter().enumerate() {
+            let output = wanted.output;
+            if output.is_some_and(|to| self.can_link_buses(from, to)) {
+                self.buses[from].output = output;
+            }
+            for (to, db) in wanted.sends.iter().enumerate() {
+                if *db > GAIN_FLOOR_DB && self.can_link_buses(from, to) {
+                    self.buses[from].set_send(to, *db);
+                }
+            }
+        }
+    }
+
+    /// Bus que le son atteint en partant de ceux-ci, eux compris.
+    pub fn buses_after(&self, starts: impl Fn(usize) -> bool) -> Vec<bool> {
+        self.spread(starts, |from, to| self.buses[from].feeds(to))
+    }
+
+    /// Bus dont le son atteint celui-ci, lui compris.
+    pub fn buses_before(&self, bus: usize) -> Vec<bool> {
+        self.spread(|start| start == bus, |to, from| self.buses[from].feeds(to))
+    }
+
+    fn spread(
+        &self,
+        starts: impl Fn(usize) -> bool,
+        linked: impl Fn(usize, usize) -> bool,
+    ) -> Vec<bool> {
+        let count = self.buses.len();
+        let mut reached: Vec<bool> = (0..count).map(starts).collect();
+        // Chaque passage avance d'un bus au moins.
+        for _ in 0..count {
+            for at in 0..count {
+                if reached[at] {
+                    for (next, reached) in reached.iter_mut().enumerate() {
+                        *reached |= linked(at, next);
+                    }
+                }
+            }
+        }
+        reached
+    }
+
+    /// Supprime un bus. Ce qui y allait revient au mixage général, et les bus suivants
+    /// gardent leurs pistes.
     pub fn remove_bus(&mut self, index: usize) {
         self.buses.remove(index);
+        for bus in &mut self.buses {
+            forget_bus(&mut bus.output, &mut bus.sends, index);
+        }
         for track in &mut self.tracks {
-            track.output = match track.output {
-                Some(output) if output == index => None,
-                Some(output) if output > index => Some(output - 1),
-                output => output,
-            };
-            if index < track.sends.len() {
-                track.sends.remove(index);
-                track.trim_sends();
-            }
+            forget_bus(&mut track.output, &mut track.sends, index);
             automation::remove_bus(&mut track.automation, index);
             if let Some(slot) = &mut track.instrument_plugin {
                 slot.outputs.retain(|_, bus| *bus != index);
@@ -1944,13 +2053,16 @@ impl Project {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let folder = path.parent().unwrap_or(Path::new(""));
         let mut project = self.clone();
-        for source in project.files_mut() {
+        let reference = project.reference.take();
+        let mut reference = reference.into_iter().collect::<Vec<_>>();
+        for source in project.files_mut().chain(&mut reference) {
             if let Ok(relative) = source.strip_prefix(folder)
                 && let Some(relative) = relative.to_str()
             {
                 *source = relative.replace('\\', "/").into();
             }
         }
+        project.reference = reference.pop();
         let file = ProjectFile {
             version: FILE_VERSION,
             project,
@@ -1997,6 +2109,9 @@ impl Project {
             self.signature = Signature::default();
         }
         TempoMark::normalize(&mut self.changes);
+        if let Some(reference) = &mut self.reference {
+            *reference = folder.join(&*reference);
+        }
         self.master_db = self.master_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
         self.limiter = self.limiter.sanitized();
         self.tracks.truncate(MAX_TRACKS);
@@ -2036,6 +2151,10 @@ impl Project {
         for marker in &mut self.markers {
             marker.time = marker.time.clamp(0.0, MAX_START_SECONDS);
         }
+        for bus in &mut self.buses {
+            sanitize_routes(&mut bus.output, &mut bus.sends, bus_count);
+        }
+        self.cut_bus_circles();
         let mut id = 0;
         for track in &mut self.tracks {
             track.gain_db = track.gain_db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
@@ -2069,12 +2188,7 @@ impl Project {
             if let Some(slot) = &mut track.instrument_plugin {
                 slot.outputs.retain(|_, bus| *bus < bus_count);
             }
-            track.output = track.output.filter(|bus| *bus < bus_count);
-            track.sends.truncate(bus_count);
-            for db in &mut track.sends {
-                *db = db.clamp(GAIN_FLOOR_DB, GAIN_CEILING_DB);
-            }
-            track.trim_sends();
+            sanitize_routes(&mut track.output, &mut track.sends, bus_count);
             automation::sanitize(&mut track.automation, bus_count, MAX_START_SECONDS);
             for clip in &mut track.clips {
                 id += 1;
@@ -2875,6 +2989,67 @@ pub mod tests {
         // Couper un départ équivaut à ne jamais l'avoir ouvert.
         project.tracks[2].set_send(1, GAIN_FLOOR_DB);
         assert!(project.tracks[2].sends.is_empty());
+    }
+
+    #[test]
+    fn the_reference_follows_the_project_but_is_not_one_of_its_files() {
+        let folder = std::env::temp_dir().join(format!("rustudio-ref-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let project = Project {
+            reference: Some(folder.join("modèle.mp3")),
+            ..Project::default()
+        };
+        assert_eq!(project.files().count(), 0);
+        let path = folder.join("essai.rustudio");
+        project.save(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        let loaded = Project::load(&path);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(json.contains("\"reference\": \"modèle.mp3\""));
+        assert_eq!(loaded.unwrap(), project);
+    }
+
+    #[test]
+    fn buses_feed_each_other_without_circles() {
+        let mut project = project(vec![vec![]]);
+        for _ in 0..6 {
+            project.add_bus();
+        }
+        // 0 → 1 → 2, et 0 → 2 par un départ.
+        project.buses[0].output = Some(1);
+        project.buses[1].output = Some(2);
+        project.buses[0].set_send(2, -6.0);
+        assert!(!project.can_link_buses(2, 0) && !project.can_link_buses(1, 1));
+        assert!(project.can_link_buses(2, 3));
+        project.buses[2].output = Some(3);
+        // Quatre bus à la suite, pas cinq.
+        assert!(!project.can_link_buses(3, 4) && !project.can_link_buses(4, 0));
+        assert!(project.can_link_buses(4, 3));
+        assert_eq!(
+            project.buses_after(|bus| bus == 1),
+            [false, true, true, true, false, false]
+        );
+        assert_eq!(
+            project.buses_before(2),
+            [true, true, true, false, false, false]
+        );
+
+        let path = std::env::temp_dir().join(format!("rustudio-chaine-{}", std::process::id()));
+        project.save(&path).unwrap();
+        assert_eq!(Project::load(&path).unwrap().buses, project.buses);
+        // Un fichier abîmé : le chemin de trop est coupé, les autres restent.
+        let mut wrong = project.clone();
+        wrong.buses[3].output = Some(0);
+        wrong.buses[4].output = Some(40);
+        wrong.save(&path).unwrap();
+        let loaded = Project::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.buses, project.buses);
+
+        project.remove_bus(1);
+        assert_eq!(project.buses[0].output, None);
+        assert_eq!(project.buses[0].send_db(1), -6.0);
+        assert_eq!(project.buses[1].output, Some(2));
     }
 
     #[test]

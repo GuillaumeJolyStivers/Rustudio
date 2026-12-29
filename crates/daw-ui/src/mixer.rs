@@ -1,7 +1,7 @@
 //! Bus et réglages d'une tranche : effets, sortie et départs.
 
 use daw_core::effects::{EffectSettings, Reduction, Step};
-use daw_core::{CEILING_RANGE, LimiterSettings, MAX_BUSES, Strip};
+use daw_core::{CEILING_RANGE, LimiterSettings, MAX_BUS_CHAIN, MAX_BUSES, Strip};
 use eframe::egui::{
     Align, Button, ComboBox, Context, CursorIcon, DragValue, Grid, Id, Layout, Rect, Response,
     Sense, Stroke, Ui, Window, pos2, vec2,
@@ -82,7 +82,7 @@ fn show_bus(
         strip::mute_button(ui, &mut bus.muted);
         remove = ui
             .small_button("×")
-            .on_hover_text("Supprimer le bus ; ses pistes reviennent au mixage général")
+            .on_hover_text("Supprimer le bus ; ce qui y allait revient au mixage général")
             .clicked();
     });
     ui.spacing_mut().slider_width = 118.0;
@@ -170,9 +170,9 @@ pub fn show_window(
                     effects.order = Default::default();
                 }
             });
-            if let Strip::Track(index) = strip {
+            if strip != Strip::Master {
                 ui.separator();
-                routing(ui, project, index);
+                routing(ui, project, strip);
             }
         });
     if !open {
@@ -311,13 +311,22 @@ pub fn limiter(ui: &mut Ui, settings: &mut LimiterSettings, reduction: f32) {
         .suffix(" dB");
     ui.add(ceiling)
         .on_hover_text("Plafond : aucun son ne le dépasse");
+    ui.checkbox(&mut settings.true_peak, "Crête vraie")
+        .on_hover_text(
+            "Compte aussi ce que le son atteint entre les échantillons, une fois rendu par des enceintes ou un format compressé. Ajoute un tiers de milliseconde de retard.",
+        );
     if reduction >= 0.1 {
         ui.colored_label(REDUCTION_COLOR, format!("-{reduction:.1} dB"));
     }
 }
 
-fn routing(ui: &mut Ui, project: &mut Project, index: usize) {
-    if project.buses.is_empty() {
+/// Sortie et départs d'une piste ou d'un bus.
+fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
+    let own = match strip {
+        Strip::Bus(index) => Some(index),
+        _ => None,
+    };
+    if project.buses.len() <= usize::from(own.is_some()) {
         ui.horizontal(|ui| {
             ui.weak("Sortie : mixage général");
             if ui.button("Créer un bus").clicked() {
@@ -326,36 +335,88 @@ fn routing(ui: &mut Ui, project: &mut Project, index: usize) {
         });
         return;
     }
-    let track = &mut project.tracks[index];
-    let name = |output: Option<usize>| {
-        output
-            .and_then(|bus| project.buses.get(bus))
-            .map_or("Mixage général", |bus| bus.name.as_str())
+    // Les autres bus, et s'ils peuvent recevoir celui-ci.
+    let targets: Vec<(usize, String, bool)> = project
+        .buses
+        .iter()
+        .enumerate()
+        .filter(|(bus, _)| Some(*bus) != own)
+        .map(|(bus, content)| {
+            let allowed = own.is_none_or(|own| project.can_link_buses(own, bus));
+            (bus, content.name.clone(), allowed)
+        })
+        .collect();
+    let (mut output, levels, curves) = match strip {
+        Strip::Track(index) => {
+            let track = &project.tracks[index];
+            let levels: Vec<f32> = targets.iter().map(|t| track.send_db(t.0)).collect();
+            (track.output, levels, track.automation.as_slice())
+        }
+        Strip::Bus(index) => {
+            let bus = &project.buses[index];
+            let levels = targets.iter().map(|t| bus.send_db(t.0)).collect();
+            (bus.output, levels, bus.automation.as_slice())
+        }
+        Strip::Master => return,
     };
+    let refused = format!(
+        "Le son tournerait en rond, ou traverserait plus de {MAX_BUS_CHAIN} bus à la suite."
+    );
+    let mut changed = None;
+    let before = output;
     Grid::new("routing").num_columns(2).show(ui, |ui| {
         ui.label("Sortie");
+        let shown = targets.iter().find(|(bus, ..)| output == Some(*bus));
         ComboBox::from_id_salt("output")
-            .selected_text(name(track.output))
+            .selected_text(shown.map_or("Mixage général", |(_, name, _)| name.as_str()))
             .show_ui(ui, |ui| {
-                for output in std::iter::once(None).chain((0..project.buses.len()).map(Some)) {
-                    ui.selectable_value(&mut track.output, output, name(output));
+                ui.selectable_value(&mut output, None, "Mixage général");
+                for (bus, name, allowed) in &targets {
+                    ui.add_enabled_ui(*allowed, |ui| {
+                        ui.selectable_value(&mut output, Some(*bus), name)
+                            .on_disabled_hover_text(&refused);
+                    });
                 }
             });
         ui.end_row();
-        for (bus, content) in project.buses.iter().enumerate() {
-            ui.label(format!("Départ {}", content.name));
-            let mut level = track.send_db(bus);
-            let target = Target::Send(bus);
-            let driven = track.automation.iter().any(|curve| curve.target == target);
-            ui.add_enabled_ui(!driven, |ui| {
-                if gain_slider(ui, &mut level) {
-                    level = GAIN_FLOOR_DB;
+        for ((bus, name, allowed), level) in targets.iter().zip(levels) {
+            ui.label(format!("Départ {name}"));
+            let target = Target::Send(*bus);
+            let driven = curves.iter().any(|curve| curve.target == target);
+            let mut wanted = level;
+            let row = ui.add_enabled_ui(*allowed && !driven, |ui| {
+                if gain_slider(ui, &mut wanted) {
+                    wanted = GAIN_FLOOR_DB;
                 }
             });
-            track.set_send(bus, level);
+            if !allowed {
+                row.response.on_disabled_hover_text(&refused);
+            }
+            if wanted != level {
+                changed = Some((*bus, wanted));
+            }
             ui.end_row();
         }
     });
+    match strip {
+        Strip::Track(index) => {
+            let track = &mut project.tracks[index];
+            track.output = output;
+            if let Some((bus, level)) = changed {
+                track.set_send(bus, level);
+            }
+        }
+        Strip::Bus(index) => {
+            let bus = &mut project.buses[index];
+            if output != before {
+                bus.output = output;
+            }
+            if let Some((to, level)) = changed {
+                bus.set_send(to, level);
+            }
+        }
+        Strip::Master => {}
+    }
 }
 
 /// Bouton de création, désactivé quand tous les bus existent.
@@ -363,7 +424,7 @@ pub fn add_bus_button(ui: &mut Ui, project: &mut Project) {
     let button = Button::new("Nouveau bus");
     if ui
         .add_enabled(project.buses.len() < MAX_BUSES, button)
-        .on_hover_text("Regroupe des pistes, ou reçoit leurs départs")
+        .on_hover_text("Regroupe des pistes ou d'autres bus, ou reçoit leurs départs")
         .clicked()
     {
         project.add_bus();

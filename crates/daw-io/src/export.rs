@@ -7,18 +7,26 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use daw_core::dsp::{db_to_gain, gain_to_db};
-use daw_core::{Command, Limiter, LimiterSettings, Loudness, render_range};
+use daw_core::{Command, Limiter, LimiterSettings, Loudness, TruePeakMeter, render_range};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use serde::{Deserialize, Serialize};
 
+use crate::compressed::{Aac, Compressor, Mp3, Opus, Vorbis, usual_rate};
 use crate::flac::FlacWriter;
+use crate::loader::{LoadError, resample};
 
-/// Crête à ne pas dépasser quand on vise un niveau.
+/// Crête vraie à ne pas dépasser.
 const CEILING_DB: f32 = -1.0;
 /// Écart accepté avec le niveau visé.
 const CLOSE_ENOUGH_LU: f64 = 0.1;
 /// Le limiteur fait perdre du niveau : il faut quelques essais pour le rattraper.
 const MAX_TRIES: usize = 4;
+/// Un encodeur avec perte déplace les crêtes : le plafond descend jusqu'à ce que le son
+/// décodé tienne dessous.
+const MAX_ENCODINGS: usize = 6;
+const STEP_DB: f32 = 0.05;
+/// Débits proposés pour les formats avec perte.
+pub const KBPS: [u32; 6] = [96, 128, 160, 192, 256, 320];
 const CHUNK_FRAMES: usize = 1024;
 
 #[derive(Debug)]
@@ -62,15 +70,23 @@ pub enum Encoding {
     Wav32,
     Flac16,
     Flac24,
+    Mp3,
+    Vorbis,
+    Opus,
+    Aac,
 }
 
 impl Encoding {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 9] = [
         Self::Wav16,
         Self::Wav24,
         Self::Wav32,
         Self::Flac16,
         Self::Flac24,
+        Self::Mp3,
+        Self::Aac,
+        Self::Vorbis,
+        Self::Opus,
     ];
 
     pub fn name(self) -> &'static str {
@@ -80,6 +96,10 @@ impl Encoding {
             Self::Wav32 => "WAV 32 bits flottants",
             Self::Flac16 => "FLAC 16 bits",
             Self::Flac24 => "FLAC 24 bits",
+            Self::Mp3 => "MP3",
+            Self::Vorbis => "Ogg Vorbis",
+            Self::Opus => "Opus",
+            Self::Aac => "AAC (M4A)",
         }
     }
 
@@ -87,15 +107,33 @@ impl Encoding {
         match self {
             Self::Wav16 | Self::Wav24 | Self::Wav32 => "wav",
             Self::Flac16 | Self::Flac24 => "flac",
+            Self::Mp3 => "mp3",
+            Self::Vorbis => "ogg",
+            Self::Opus => "opus",
+            Self::Aac => "m4a",
         }
     }
 
-    /// Valeur de la pleine échelle ; `None` en virgule flottante.
+    /// Compressé avec perte : son débit se choisit.
+    pub fn is_lossy(self) -> bool {
+        matches!(self, Self::Mp3 | Self::Vorbis | Self::Opus | Self::Aac)
+    }
+
+    /// Taux du fichier pour un projet à ce taux.
+    fn rate(self, sample_rate: u32) -> u32 {
+        match self {
+            Self::Opus => 48_000,
+            _ if self.is_lossy() => usual_rate(sample_rate),
+            _ => sample_rate,
+        }
+    }
+
+    /// Valeur de la pleine échelle ; `None` hors des nombres entiers.
     fn full_scale(self) -> Option<f32> {
         match self {
             Self::Wav16 | Self::Flac16 => Some(32_767.0),
             Self::Wav24 | Self::Flac24 => Some(8_388_607.0),
-            Self::Wav32 => None,
+            _ => None,
         }
     }
 }
@@ -137,14 +175,21 @@ pub struct ExportJob {
     /// Coupe nette ici ; sinon, jusqu'à la fin des effets.
     pub end: Option<u64>,
     pub encoding: Encoding,
-    /// Niveau à atteindre, en LUFS, sans dépasser -1 dB en crête.
+    /// Débit d'un format avec perte.
+    pub kbps: u32,
+    /// Niveau à atteindre, en LUFS, sans dépasser -1 dB en crête vraie.
     pub target_lufs: Option<f32>,
+    /// Garde la crête vraie du fichier, une fois décodé, sous -1 dB. Un son qui n'y monte
+    /// pas n'est pas modifié.
+    pub capped: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Exported {
     /// Avant écrêtage : au-delà de 1.0, un fichier d'entiers est saturé.
     pub peak: f32,
+    /// Crête vraie du fichier, une fois décodé.
+    pub true_peak: f32,
     /// En LUFS ; `None` pour du silence.
     pub loudness: Option<f64>,
 }
@@ -162,22 +207,28 @@ pub fn export(
         name
     };
     let (partial, draft) = (beside(".partiel"), beside(".rendu"));
+    let converted = beside(".taux");
     let (partial, draft) = (Path::new(&partial), Path::new(&draft));
-    let (sample_rate, encoding, target) = (job.sample_rate, job.encoding, job.target_lufs);
-    let result = match target {
-        None => render(partial, job, progress),
-        Some(target) => {
-            let job = ExportJob {
-                encoding: Encoding::Wav32,
-                ..job
+    let converted = Path::new(&converted);
+    let (sample_rate, target, kbps) = (job.sample_rate, job.target_lufs, job.kbps);
+    let (encoding, rate) = (job.encoding, job.encoding.rate(sample_rate));
+    let capped = job.capped || target.is_some();
+    let result = if !capped && rate == sample_rate {
+        render(partial, job, progress)
+    } else {
+        let job = ExportJob {
+            encoding: Encoding::Wav32,
+            ..job
+        };
+        render(draft, job, progress).and_then(|drafted| {
+            let (source, drafted) = if rate == sample_rate {
+                (draft, drafted)
+            } else {
+                (converted, convert(draft, converted, rate, progress)?)
             };
-            render(draft, job, progress).and_then(|drafted| {
-                let mut leveler = Leveler::find(draft, drafted, target, progress)?;
-                let mut encoder = Encoder::create(partial, sample_rate, encoding)?;
-                leveler.run(progress, |left, right| encoder.write(left, right))?;
-                encoder.finish()
-            })
-        }
+            let create = || Encoder::create(partial, rate, encoding, kbps);
+            encode_under_ceiling(source, drafted, (target, capped), create, progress)
+        })
     };
     let result = result.and_then(|exported| {
         std::fs::rename(partial, path)?;
@@ -185,10 +236,74 @@ pub fn export(
     });
     // Peuvent ne pas exister.
     let _ = std::fs::remove_file(draft);
+    let _ = std::fs::remove_file(converted);
     if result.is_err() {
         let _ = std::fs::remove_file(partial);
     }
     result
+}
+
+/// Encode le rendu, au niveau voulu. Recommence plus bas tant que ses crêtes dépassent,
+/// ce que seuls les formats avec perte peuvent provoquer.
+fn encode_under_ceiling(
+    source: &Path,
+    drafted: Exported,
+    (target, capped): (Option<f32>, bool),
+    create: impl Fn() -> Result<Encoder, ExportError>,
+    progress: &ExportProgress,
+) -> Result<Exported, ExportError> {
+    let mut ceiling_db = capped.then_some(CEILING_DB);
+    let mut tries = 0;
+    loop {
+        let mut leveler = Leveler::find(source, drafted, target, ceiling_db, progress)?;
+        let mut encoder = create()?;
+        leveler.run(progress, |left, right| encoder.write(left, right))?;
+        let exported = encoder.finish()?;
+        tries += 1;
+        let over = gain_to_db(exported.true_peak) - CEILING_DB;
+        let Some(ceiling) = &mut ceiling_db else {
+            return Ok(exported);
+        };
+        if over <= 0.0 || tries == MAX_ENCODINGS {
+            return Ok(exported);
+        }
+        let reached = ceiling.min(gain_to_db(drafted.true_peak) + leveler.gain_db as f32);
+        *ceiling = reached - over - STEP_DB;
+    }
+}
+
+/// Recopie un rendu à un autre taux.
+fn convert(
+    from: &Path,
+    to: &Path,
+    rate: u32,
+    progress: &ExportProgress,
+) -> Result<Exported, ExportError> {
+    let mut reader = WavReader::open(from)?;
+    let from_rate = reader.spec().sample_rate;
+    let mut samples = reader.samples::<f32>();
+    let mut writer = Encoder::create(to, rate, Encoding::Wav32, 0)?;
+    let failed = |error: hound::Error| LoadError::Read(io::Error::other(error));
+    resample(
+        (from_rate, rate),
+        |[left, right]| {
+            progress.check().map_err(|_| LoadError::Cancelled)?;
+            for _ in 0..CHUNK_FRAMES {
+                let (Some(l), Some(r)) = (samples.next(), samples.next()) else {
+                    break;
+                };
+                left.push(l.map_err(failed)?);
+                right.push(r.map_err(failed)?);
+            }
+            Ok(())
+        },
+        |left, right| writer.write(left, right).map_err(io::Error::other),
+    )
+    .map_err(|error| match error {
+        LoadError::Cancelled => ExportError::Cancelled,
+        error => ExportError::Failed(io::Error::other(error)),
+    })?;
+    writer.finish()
 }
 
 /// Rend tout, en virgule flottante : pour rejouer le rendu à la place de ce qui l'a
@@ -201,13 +316,15 @@ pub fn bounce_wav(path: &Path, sample_rate: u32, setup: Vec<Command>) -> Result<
         start: 0,
         end: None,
         encoding: Encoding::Wav32,
+        kbps: 0,
         target_lufs: None,
+        capped: false,
     };
     export(path, job, &ExportProgress::default()).map(|_| ())
 }
 
 fn render(path: &Path, job: ExportJob, progress: &ExportProgress) -> Result<Exported, ExportError> {
-    let mut encoder = Encoder::create(path, job.sample_rate, job.encoding)?;
+    let mut encoder = Encoder::create(path, job.sample_rate, job.encoding, job.kbps)?;
     let range = (job.start, job.end);
     render_range(
         job.sample_rate,
@@ -228,6 +345,7 @@ fn render(path: &Path, job: ExportJob, progress: &ExportProgress) -> Result<Expo
 enum Writer {
     Wav(WavWriter<BufWriter<File>>),
     Flac(FlacWriter<BufWriter<File>>),
+    Lossy(Box<dyn Compressor>),
 }
 
 /// Fichier en cours d'écriture, mesuré au passage.
@@ -236,11 +354,17 @@ struct Encoder {
     encoding: Encoding,
     noise: Noise,
     peak: f32,
+    true_peak: TruePeakMeter,
     loudness: Loudness,
 }
 
 impl Encoder {
-    fn create(path: &Path, sample_rate: u32, encoding: Encoding) -> Result<Self, ExportError> {
+    fn create(
+        path: &Path,
+        sample_rate: u32,
+        encoding: Encoding,
+        kbps: u32,
+    ) -> Result<Self, ExportError> {
         let wav = |bits_per_sample, sample_format| {
             let spec = WavSpec {
                 channels: 2,
@@ -261,20 +385,33 @@ impl Encoder {
                 Encoding::Wav32 => wav(32, SampleFormat::Float)?,
                 Encoding::Flac16 => flac(16)?,
                 Encoding::Flac24 => flac(24)?,
+                Encoding::Mp3 => Writer::Lossy(Box::new(Mp3::new(path, sample_rate, kbps)?)),
+                Encoding::Vorbis => Writer::Lossy(Box::new(Vorbis::new(path, sample_rate, kbps)?)),
+                Encoding::Opus => Writer::Lossy(Box::new(Opus::new(path, kbps)?)),
+                Encoding::Aac => Writer::Lossy(Box::new(Aac::new(path, sample_rate, kbps)?)),
             },
             encoding,
             noise: Noise(1),
             peak: 0.0,
+            true_peak: TruePeakMeter::default(),
             loudness: Loudness::new(sample_rate),
         })
     }
 
     fn write(&mut self, left: &[f32], right: &[f32]) -> Result<(), ExportError> {
         self.loudness.push(left, right);
+        let samples = left.iter().chain(right);
+        self.peak = samples.fold(self.peak, |peak, sample| peak.max(sample.abs()));
+        if let Writer::Lossy(writer) = &mut self.writer {
+            // Mesuré une fois décodé.
+            return Ok(writer.write(left, right)?);
+        }
         let full_scale = self.encoding.full_scale();
+        if full_scale.is_none() {
+            self.true_peak.push(left, right);
+        }
         let dithered = matches!(self.encoding, Encoding::Wav16 | Encoding::Flac16);
         for (&left, &right) in left.iter().zip(right) {
-            self.peak = self.peak.max(left.abs()).max(right.abs());
             let Some(scale) = full_scale else {
                 if let Writer::Wav(writer) = &mut self.writer {
                     writer.write_sample(left)?;
@@ -289,24 +426,37 @@ impl Encoder {
                 let sample = sample.clamp(-1.0, 1.0) * scale + noise;
                 sample.round().clamp(-scale, scale) as i32
             });
+            // Ce que le fichier rendra, arrondi compris.
+            let [heard_left, heard_right] = samples.map(|sample| sample as f32 / scale);
+            self.true_peak.push(&[heard_left], &[heard_right]);
             match &mut self.writer {
                 Writer::Wav(writer) => {
                     writer.write_sample(samples[0])?;
                     writer.write_sample(samples[1])?;
                 }
                 Writer::Flac(writer) => writer.push(samples[0], samples[1])?,
+                Writer::Lossy(_) => {}
             }
         }
         Ok(())
     }
 
     fn finish(self) -> Result<Exported, ExportError> {
-        match self.writer {
-            Writer::Wav(writer) => writer.finalize()?,
-            Writer::Flac(writer) => writer.finish()?,
-        }
+        let measured = self.true_peak.finish();
+        let true_peak = match self.writer {
+            Writer::Wav(writer) => {
+                writer.finalize()?;
+                measured
+            }
+            Writer::Flac(writer) => {
+                writer.finish()?;
+                measured
+            }
+            Writer::Lossy(writer) => writer.finish()?,
+        };
         Ok(Exported {
             peak: self.peak,
+            true_peak,
             loudness: self.loudness.integrated(),
         })
     }
@@ -332,6 +482,7 @@ impl Noise {
 struct Leveler<'a> {
     draft: &'a Path,
     gain_db: f64,
+    ceiling_db: f32,
     /// Inutile si le gain laisse les crêtes sous le plafond.
     limited: bool,
 }
@@ -340,18 +491,21 @@ impl<'a> Leveler<'a> {
     fn find(
         draft: &'a Path,
         drafted: Exported,
-        target: f32,
+        target: Option<f32>,
+        ceiling_db: Option<f32>,
         progress: &ExportProgress,
     ) -> Result<Self, ExportError> {
-        let target = f64::from(target);
+        // Sans niveau à atteindre, le volume ne change pas.
+        let wanted = target.map(f64::from).zip(drafted.loudness);
         let mut leveler = Self {
             draft,
-            gain_db: drafted.loudness.map_or(0.0, |loudness| target - loudness),
+            gain_db: wanted.map_or(0.0, |(target, loudness)| target - loudness),
+            ceiling_db: ceiling_db.unwrap_or(CEILING_DB),
             limited: false,
         };
-        let peak_db = f64::from(gain_to_db(drafted.peak)) + leveler.gain_db;
-        leveler.limited = peak_db > f64::from(CEILING_DB);
-        if leveler.limited {
+        let peak_db = gain_to_db(drafted.true_peak) + leveler.gain_db as f32;
+        leveler.limited = ceiling_db.is_some_and(|ceiling| peak_db > ceiling);
+        if let (true, Some((target, _))) = (leveler.limited, wanted) {
             for _ in 0..MAX_TRIES {
                 let rate = WavReader::open(draft)?.spec().sample_rate;
                 let mut loudness = Loudness::new(rate);
@@ -378,7 +532,8 @@ impl<'a> Leveler<'a> {
         let mut limiter = Limiter::new(reader.spec().sample_rate as f32);
         limiter.configure(LimiterSettings {
             enabled: self.limited,
-            ceiling_db: CEILING_DB,
+            ceiling_db: self.ceiling_db,
+            true_peak: true,
         });
         let gain = db_to_gain(self.gain_db as f32);
         let mut skip = limiter.latency();

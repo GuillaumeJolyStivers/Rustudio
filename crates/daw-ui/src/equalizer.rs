@@ -181,6 +181,19 @@ impl Scales {
     }
 }
 
+/// Repères de hauteur, sur un dessin de la largeur du spectre.
+pub fn frequency_grid(ui: &Ui, rect: Rect) {
+    let (painter, scales) = (ui.painter_at(rect), Scales(rect));
+    let color = ui.visuals().weak_text_color();
+    let line = Stroke::new(1.0, color.gamma_multiply(0.35));
+    for (hz, label) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
+        painter.vline(scales.x(hz), rect.y_range(), line);
+        let place = pos2(scales.x(hz) + 3.0, rect.bottom() - 2.0);
+        let font = FontId::proportional(9.0);
+        painter.text(place, Align2::LEFT_BOTTOM, label, font, color);
+    }
+}
+
 /// Ce que l'interface retient de l'égaliseur affiché.
 #[derive(Default)]
 pub struct EqView {
@@ -285,13 +298,7 @@ impl EqView {
             ui.ctx().request_repaint();
         }
         let grid = ui.visuals().weak_text_color().gamma_multiply(0.35);
-        for (hz, label) in [(100.0, "100"), (1_000.0, "1k"), (10_000.0, "10k")] {
-            painter.vline(scales.x(hz), rect.y_range(), Stroke::new(1.0, grid));
-            let place = pos2(scales.x(hz) + 3.0, rect.bottom() - 2.0);
-            let font = FontId::proportional(9.0);
-            let color = ui.visuals().weak_text_color();
-            painter.text(place, Align2::LEFT_BOTTOM, label, font, color);
-        }
+        frequency_grid(ui, rect);
         for db in [-12.0, 0.0, 12.0] {
             painter.hline(rect.x_range(), scales.y(db), Stroke::new(1.0, grid));
         }

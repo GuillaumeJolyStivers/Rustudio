@@ -3,6 +3,7 @@ use rtrb::Producer;
 use crate::channel::Activity;
 use crate::effects::Reduction;
 use crate::engine::{MAX_BUSES, MAX_TRACKS, Strip};
+use crate::true_peak::TruePeakMeter;
 
 /// Crêtes gauche/droite.
 pub type StereoPeak = [f32; 2];
@@ -18,6 +19,8 @@ fn merge_peak(peak: &mut StereoPeak, other: StereoPeak) {
 pub struct MeterFrame {
     /// Sortie générale, avant écrêtage : au-delà de 1.0, la sortie sature.
     pub master: StereoPeak,
+    /// Crête vraie de la sortie, entre les échantillons.
+    pub true_peak: f32,
     /// Chaque piste après ses réglages (gain, panoramique, mute, solo), avant le
     /// volume général.
     pub tracks: [StereoPeak; MAX_TRACKS],
@@ -35,6 +38,7 @@ impl Default for MeterFrame {
     fn default() -> Self {
         Self {
             master: [0.0; 2],
+            true_peak: 0.0,
             tracks: [[0.0; 2]; MAX_TRACKS],
             buses: [[0.0; 2]; MAX_BUSES],
             track_reductions: [Reduction::default(); MAX_TRACKS],
@@ -48,6 +52,7 @@ impl Default for MeterFrame {
 impl MeterFrame {
     pub fn merge(&mut self, other: MeterFrame) {
         merge_peak(&mut self.master, other.master);
+        self.true_peak = self.true_peak.max(other.true_peak);
         self.limiter = self.limiter.max(other.limiter);
         let peaks = self.tracks.iter_mut().chain(&mut self.buses);
         for (peak, other) in peaks.zip(other.tracks.into_iter().chain(other.buses)) {
@@ -72,6 +77,7 @@ impl MeterFrame {
 pub(crate) struct MeterTap {
     producer: Producer<MeterFrame>,
     pending: MeterFrame,
+    true_peak: TruePeakMeter,
     frames_until_publish: usize,
     interval: usize,
 }
@@ -82,6 +88,7 @@ impl MeterTap {
         Self {
             producer,
             pending: MeterFrame::default(),
+            true_peak: TruePeakMeter::default(),
             frames_until_publish: interval,
             interval,
         }
@@ -118,6 +125,8 @@ impl MeterTap {
     pub fn observe_master(&mut self, left: &[f32], right: &[f32]) {
         let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
         merge_peak(&mut self.pending.master, [peak(left), peak(right)]);
+        self.true_peak.push(left, right);
+        self.pending.true_peak = self.pending.true_peak.max(self.true_peak.take());
 
         self.frames_until_publish = self.frames_until_publish.saturating_sub(left.len());
         // File pleine (UI figée ou réduite) : on garde l'accumulation en attente,

@@ -10,6 +10,7 @@
 
 mod arp;
 mod automation;
+mod buses;
 mod channel;
 mod clip;
 mod control;
@@ -32,6 +33,7 @@ mod order;
 mod playlist;
 mod plugin;
 mod preview;
+mod reference;
 mod sampler;
 mod saturation;
 mod scope;
@@ -44,11 +46,13 @@ pub mod synth;
 mod tempo;
 mod track;
 mod transport;
+mod true_peak;
 
 pub use arp::{
     ARP_STEPS, ArpNote, ArpOrder, ArpRate, ArpSettings, MAX_ARP_OCTAVES, MAX_ARP_SWING, arpeggiate,
 };
 pub use automation::{Automation, AutomationLane, Param, ParamEvent, interpolate};
+pub use buses::{MAX_BUS_CHAIN, bus_links_fit};
 pub use clip::AudioClip;
 pub use control::{
     BEND_SEMITONES, ControlEvent, ControlPoint, ControlValues, Controller, controls_at_rest,
@@ -77,3 +81,4 @@ pub use tempo::{
     DEFAULT_TEMPO, GridLine, LineKind, MAX_TEMPO, MAX_TEMPO_MARKS, MIN_TEMPO, MusicalPosition,
     Section, Signature, TempoMap, TempoMark,
 };
+pub use true_peak::TruePeakMeter;

@@ -17,6 +17,7 @@ use eframe::egui::{
     Window, vec2,
 };
 
+use crate::analyzer::{self, Analyzer, Compared};
 use crate::audio_panel::AudioPanel;
 use crate::audition;
 use crate::browser::{self, Browser, Dragged};
@@ -35,6 +36,7 @@ use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
 use crate::project::{Clip, Clipboard, LoopRange, Note, Project, Track, fader_gain};
 use crate::recovery::{self, Orphan, Recovery};
+use crate::reference::Reference;
 use crate::settings::{Settings, preset_folder, recovery_folder, sound_folder, template_folder};
 use crate::sound_tools::only_effects;
 use crate::strip::{self, volume};
@@ -74,6 +76,8 @@ struct Session {
     monitored: Option<usize>,
     /// Tranche dont le moteur relève le son, pour en dessiner le spectre.
     scoped: Option<Strip>,
+    /// Le moteur relève aussi la sortie.
+    analyzed: bool,
     /// Sortie ouverte ; `None` : celle du système.
     device: Option<DeviceRef>,
 }
@@ -300,6 +304,8 @@ pub struct App {
     effects_view: EffectsView,
     master_meter: PeakMeter,
     loudness: LoudnessMeter,
+    analyzer: Analyzer,
+    reference: Reference,
     export: Option<Exporting>,
     export_open: bool,
     freezing: Option<Freezing>,
@@ -360,6 +366,8 @@ impl App {
             },
             master_meter: PeakMeter::new(now),
             loudness: LoudnessMeter::default(),
+            analyzer: Analyzer::default(),
+            reference: Reference::default(),
             export: None,
             export_open: false,
             freezing: None,
@@ -509,6 +517,7 @@ impl App {
                 let sample_rate = engine.sample_rate();
                 self.media.set_sample_rate(sample_rate);
                 self.browser.audition.forget_engine();
+                self.reference.forget_engine();
                 self.session = Some(Session {
                     output,
                     engine,
@@ -517,6 +526,7 @@ impl App {
                     live: None,
                     monitored: None,
                     scoped: None,
+                    analyzed: false,
                     device,
                 });
             }
@@ -1688,7 +1698,8 @@ impl App {
             let Some(path) = picked else {
                 return Ok(());
             };
-            if project.files().any(|used| used == path) {
+            let mut used = project.files().chain(project.reference.as_deref());
+            if used.any(|used| used == path) {
                 return Err("ce fichier est utilisé par le projet".to_owned());
             }
             let files = parts.into_iter().map(|part| (path.clone(), part.project));
@@ -2034,7 +2045,8 @@ impl App {
             },
             Action::SaveTemplate => {
                 self.plugins.write_states(project, true);
-                let content = project.clone();
+                let mut content = project.clone();
+                content.reference = None;
                 let name = self.project_name();
                 self.templates.ask(Kind::Project, &name, content);
             }
@@ -2569,7 +2581,17 @@ impl App {
             });
         });
         self.master_meter.show(ui);
-        self.loudness.show(ui);
+        ui.horizontal(|ui| {
+            self.loudness.show(ui);
+            ui.separator();
+            ui.toggle_value(&mut self.analyzer.open, "Analyse")
+                .on_hover_text("Spectre, corrélation stéréo et morceau de référence");
+            if self.reference.measured().is_some() {
+                ui.add_enabled_ui(editable, |ui| {
+                    analyzer::listen_button(ui, &mut self.reference);
+                });
+            }
+        });
     }
 
     fn status(&mut self, ui: &mut Ui) {
@@ -2748,6 +2770,55 @@ impl App {
             self.effects_view.eq.spectrum.clear();
             self.creator.spectrum.clear();
         }
+        let open = self.analyzer.open;
+        if session.analyzed != open && session.engine.send(Command::SetOutputScope(open)).is_ok() {
+            session.analyzed = open;
+            self.analyzer.clear();
+        }
+    }
+
+    /// Fenêtre d'analyse, et écoute du morceau de référence.
+    fn show_analyzer(&mut self, ctx: &Context) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let sample_rate = session.engine.sample_rate();
+        let position = session.engine.reference_position() as f64 / f64::from(sample_rate);
+        // Le micro l'entendrait.
+        let enabled = self.recording.is_none();
+        let mix = self.loudness.settled();
+        let request = self.analyzer.show(
+            ctx,
+            Compared {
+                path: self.document.project.reference.as_ref(),
+                reference: &mut self.reference,
+                mix,
+                position,
+                enabled,
+            },
+            sample_rate,
+        );
+        match request {
+            Some(analyzer::Request::Choose) => {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Audio", &AUDIO_EXTENSIONS)
+                    .pick_file();
+                if let Some(path) = picked {
+                    self.document.project.reference = Some(path);
+                }
+            }
+            Some(analyzer::Request::Remove) => self.document.project.reference = None,
+            Some(analyzer::Request::Seek(seconds)) => {
+                let frame = (seconds * f64::from(sample_rate)) as usize;
+                self.send([Command::SeekReference(frame)]);
+            }
+            None => {}
+        }
+        let wanted = self.document.project.reference.as_deref();
+        match (self.reference).update(ctx, wanted, sample_rate, mix, enabled) {
+            Ok(commands) => self.send(commands),
+            Err(error) => self.fail(format!("Morceau de référence : {error}.")),
+        }
     }
 
     /// Relève ce que le moteur a publié depuis la dernière image.
@@ -2781,6 +2852,8 @@ impl App {
             shown.compressor = measured.compressor.max(shown.compressor * 0.9);
         }
         self.limiter_reduction = peaks.limiter.max(self.limiter_reduction * 0.9);
+        let output: Vec<_> = session.engine.drain_output().collect();
+        self.analyzer.feed(&output, session.engine.sample_rate());
         let heard = session.engine.drain_scope();
         if self.creator.strip(&self.document.project).is_some() {
             let heard: Vec<f32> = heard.collect();
@@ -2809,8 +2882,11 @@ impl App {
             }
         }
         let transport = session.engine.transport();
-        self.loudness
-            .update(session.engine.drain_loudness(), transport.playing);
+        self.loudness.update(
+            session.engine.drain_loudness(),
+            peaks.true_peak,
+            transport.playing,
+        );
         let rate = f64::from(session.engine.sample_rate());
         let disk_error = session.engine.take_disk_error();
         let status = Status {
@@ -3170,6 +3246,7 @@ impl eframe::App for App {
             self.fail(error);
         }
         self.choose_scope();
+        self.show_analyzer(&ctx);
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
         if self.plugins.write_favorites(&mut self.settings)
@@ -3198,7 +3275,12 @@ impl eframe::App for App {
                 .iter()
                 .chain(&self.bus_meters)
                 .any(PeakMeter::is_moving);
-        if status.playing || meters_moving || self.input.is_some() || self.plugins.is_busy() {
+        if status.playing
+            || meters_moving
+            || self.reference.listening
+            || self.input.is_some()
+            || self.plugins.is_busy()
+        {
             // Cadencé par la synchronisation verticale.
             ctx.request_repaint();
         } else if !self.plugins.is_empty() {

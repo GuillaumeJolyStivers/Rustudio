@@ -51,12 +51,21 @@ function add(name, text) {
   if (!texts.has(key)) texts.set(key, { text: text.trimEnd(), names: new Set() });
   texts.get(key).names.add(name);
 }
+/** Bibliothèques C que ces composants emportent, et le dossier de leur licence. */
+const BUNDLED = {
+  "mp3lame-sys": { LAME: "lame" },
+  aotuv_lancer_vorbis_sys: { "libvorbis (aoTuV, Lancer)": "vorbis_vendor" },
+  ogg_next_sys: { libogg: "ogg_vendor" },
+};
 const withoutEmail = (author) => author.replace(/\s*<.*>/, "");
 function standardText(license, authors) {
   if (/\bMIT\b/.test(license)) {
     return read(docs, "licenses/MIT.txt").replace("<year> <copyright holders>", authors);
   }
   if (/Apache-2\.0/.test(license)) return read(docs, "licenses/Apache-2.0.txt");
+  if (/BSD-3-Clause/.test(license)) {
+    return read(here, "licences/bsd-3-clause.txt").replace("<copyright holders>", authors);
+  }
   throw new Error(`Pas de texte pour ${license} (${authors})`);
 }
 
@@ -70,6 +79,9 @@ for (const entry of packages) {
     files.push(...readdirSync(fonts).filter((name) => name.endsWith(".txt")).map((name) => join(fonts, name)));
   }
   for (const file of files) add(title(entry), read(file));
+  for (const [name, inside] of Object.entries(BUNDLED[entry.name] ?? {})) {
+    add(`${name}, dans ${title(entry)}`, read(folder, inside, "COPYING"));
+  }
   if (files.length === 0 || entry.name === "epaint_default_fonts") {
     const authors = entry.authors.map(withoutEmail).join(", ") || `les auteurs de ${entry.name}`;
     add(title(entry), standardText(entry.license, authors));

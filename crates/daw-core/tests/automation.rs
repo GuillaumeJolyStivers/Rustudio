@@ -137,6 +137,7 @@ fn full_mix() -> Vec<Command> {
         Command::SetLimiter(LimiterSettings {
             enabled: true,
             ceiling_db: -6.0,
+            true_peak: false,
         }),
         Command::SetEffects {
             strip: TRACK,

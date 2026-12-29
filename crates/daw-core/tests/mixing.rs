@@ -152,6 +152,174 @@ fn every_path_stays_aligned_whatever_the_lookahead() {
     }
 }
 
+/// La piste 0 passe par le bus 0, qui va dans le 1, qui va dans le 2.
+fn chain() -> Vec<Command> {
+    vec![
+        Command::SetTrackOutput {
+            track: 0,
+            bus: Some(0),
+        },
+        Command::SetBusOutput {
+            bus: 0,
+            output: Some(1),
+        },
+        Command::SetBusOutput {
+            bus: 1,
+            output: Some(2),
+        },
+    ]
+}
+
+fn bus(bus: usize, gain: f32) -> Command {
+    Command::SetBus {
+        bus,
+        gain,
+        pan: 0.0,
+        muted: false,
+    }
+}
+
+#[test]
+fn a_bus_goes_through_the_others() {
+    let level = |setup: Vec<Command>| {
+        let mut all = vec![playlist(0, vec![0.1; 9_600])];
+        all.extend(chain());
+        all.extend(setup);
+        *export(all).last().unwrap()
+    };
+    let send = |bus, to, gain| Command::SetBusSend { bus, to, gain };
+    let output = |bus, output| Command::SetBusOutput { bus, output };
+    for (setup, expected) in [
+        (vec![], 0.1),
+        // Chaque bus de la chaîne compte.
+        (vec![bus(0, 0.5), bus(1, 0.5), bus(2, 0.5)], 0.0125),
+        // Un départ suit le volume du bus, et s'ajoute à sa sortie.
+        (vec![bus(0, 0.5), send(0, 3, 1.0)], 0.1),
+        (vec![send(0, 2, 1.0), bus(2, 0.5)], 0.1),
+        // Un cercle est refusé, et le bus s'entend quand même.
+        (vec![output(2, Some(0))], 0.1),
+        (vec![send(2, 0, 1.0), send(1, 1, 1.0)], 0.1),
+        (vec![output(99, Some(0)), output(0, Some(99))], 0.1),
+        (vec![output(0, Some(99)), bus(1, 0.0)], 0.1),
+    ] {
+        let description = format!("{setup:?}");
+        let found = level(setup);
+        assert!((found - expected).abs() < 1.0e-6, "{found} : {description}");
+    }
+}
+
+#[test]
+fn chained_buses_stay_aligned_whatever_the_lookahead() {
+    let routes = || {
+        let mut setup: Vec<_> = (0..5).map(|track| playlist(track, impulse())).collect();
+        setup.extend(chain());
+        let output = |track, bus| Command::SetTrackOutput {
+            track,
+            bus: Some(bus),
+        };
+        // Des entrées à chaque étage, un départ qui en saute un, et une piste directe.
+        setup.extend([output(1, 1), output(2, 2), output(3, 3)]);
+        setup.push(Command::SetBusSend {
+            bus: 0,
+            to: 2,
+            gain: 1.0,
+        });
+        setup
+    };
+    let mut expected = vec![0.0; 4_000];
+    expected[1_000] = 1.5;
+    for late in 0_u32..32 {
+        let mut setup = routes();
+        let strips = [
+            Strip::Track(0),
+            Strip::Bus(0),
+            Strip::Bus(1),
+            Strip::Bus(2),
+            Strip::Master,
+        ];
+        let chosen = strips.iter().enumerate();
+        let chosen = chosen.filter(|(rank, _)| late & (1 << rank) != 0);
+        setup.extend(chosen.map(|(_, strip)| lookahead(*strip)));
+        let found = export(setup);
+        for (index, (found, expected)) in found.iter().zip(&expected).enumerate() {
+            assert!(
+                (found - expected).abs() < 1.0e-6,
+                "{index} : {found} au lieu de {expected}, retards {late:b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rerouting_a_bus_while_playing_does_not_click() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    handle.send(playlist(0, vec![0.1; 200_000])).unwrap();
+    handle
+        .send(Command::SetTrackOutput {
+            track: 0,
+            bus: Some(0),
+        })
+        .unwrap();
+    handle.send(lookahead(Strip::Bus(1))).unwrap();
+    handle.send(Command::Play).unwrap();
+    render(&mut processor, 9_600);
+    let changes = [
+        Command::SetBusOutput {
+            bus: 0,
+            output: Some(1),
+        },
+        Command::SetBusOutput {
+            bus: 1,
+            output: Some(2),
+        },
+        Command::SetBusSend {
+            bus: 0,
+            to: 3,
+            gain: 0.5,
+        },
+        Command::SetBusOutput {
+            bus: 0,
+            output: None,
+        },
+    ];
+    for (command, expected) in changes.into_iter().zip([0.1, 0.1, 0.15, 0.15]) {
+        let description = format!("{command:?}");
+        handle.send(command).unwrap();
+        let heard = render(&mut processor, 19_200);
+        assert!(largest_step(&heard) < 0.002, "{description}");
+        let last = heard[19_199];
+        assert!((last - expected).abs() < 1.0e-4, "{last} : {description}");
+    }
+}
+
+#[test]
+fn the_reference_is_heard_and_the_measures_stay_those_of_the_mix() {
+    let (mut handle, mut processor) = create_engine(RATE);
+    for command in [
+        playlist(0, vec![0.1; 200_000]),
+        Command::SetOutputScope(true),
+        Command::SetReference(Some(Arc::new(AudioClip::mono(vec![0.8; 100_000])))),
+        Command::SetReferenceGain(0.5),
+        Command::ListenReference(true),
+        Command::Play,
+    ] {
+        handle.send(command).unwrap();
+    }
+    handle.drain_output().for_each(drop);
+    assert_eq!(render(&mut processor, 9_600)[9_599], 0.4);
+    assert_eq!(handle.reference_position(), 9_600);
+    assert_eq!(handle.drain_output().last(), Some([0.4; 2]));
+    assert_eq!(handle.drain_meters().master, [0.1; 2]);
+    // Changer de morceau passe par le mixage, et l'ancien revient à l'interface.
+    let next = Arc::new(AudioClip::mono(vec![0.2; 100_000]));
+    handle.send(Command::SetReference(Some(next))).unwrap();
+    let heard = render(&mut processor, 9_600);
+    assert_eq!(heard[9_599], 0.1);
+    assert!(largest_step(&heard) < 0.002);
+    handle.send(Command::ListenReference(false)).unwrap();
+    assert_eq!(render(&mut processor, 9_600)[9_599], 0.1);
+}
+
 #[test]
 fn live_playback_reports_the_heard_position_and_delays_the_metronome() {
     let onset = |latency: bool| {

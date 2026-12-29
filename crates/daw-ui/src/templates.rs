@@ -332,8 +332,9 @@ impl Project {
             buses: self.buses.clone(),
             ..Default::default()
         };
+        let used = template.buses_after(|bus| feeds(&template.tracks[0], bus));
         for bus in (0..template.buses.len()).rev() {
-            if !feeds(&template.tracks[0], bus) {
+            if !used[bus] {
                 template.remove_bus(bus);
             }
         }
@@ -358,6 +359,7 @@ impl Project {
             return false;
         }
         let mut places = Vec::new();
+        let first_new = self.buses.len();
         for mut bus in template.buses {
             let known = self.buses.iter().position(|other| other.name == bus.name);
             places.push(known.or_else(|| {
@@ -371,6 +373,16 @@ impl Project {
             }));
         }
         let place = |bus: usize| places.get(bus).copied().flatten();
+        // Un bus déjà là garde ses chemins ; ceux des nouveaux changent de rangs.
+        for bus in &mut self.buses[first_new..] {
+            bus.output = bus.output.and_then(place);
+            for (to, db) in std::mem::take(&mut bus.sends).into_iter().enumerate() {
+                if let Some(to) = place(to) {
+                    bus.set_send(to, db);
+                }
+            }
+        }
+        self.cut_bus_circles();
         track.output = track.output.and_then(place);
         let sends = std::mem::take(&mut track.sends);
         for (bus, db) in sends.into_iter().enumerate() {

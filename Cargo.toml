@@ -29,6 +29,11 @@ hound = "3.5"
 midir = "0.11.2"
 realfft = "3.5.1"
 rubato = "5.1.1"
+# Export compressé : MP3 (LAME), Ogg Vorbis, Opus et AAC.
+mp3lame-encoder = "0.3.0"
+vorbis_rs = { version = "0.5.6", default-features = false }
+opus-pure = "0.2.7"
+rusty_aac = "2.3.1"
 
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.18.0"

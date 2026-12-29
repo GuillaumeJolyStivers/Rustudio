@@ -65,9 +65,12 @@ mixage, effets, plugins CLAP et enregistrement.
   la force, sa boucle et son enveloppe.
 - **Arpégiateur** : sous chaque instrument, plugins compris. Il égrène les accords joués ou
   posés dans les clips, en mesure ; « Écrire dans les clips » en fait des notes à retoucher.
-- **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs. Porte de
+- **Mixage** : volume, panoramique, muet, solo, 16 bus et leurs départs, qui se rejoignent
+  entre eux jusqu'à quatre à la suite. Porte de
   bruit, égaliseur, compresseur, saturation, chorus, phaser, trémolo, écho et réverbération
-  par tranche, mixage général compris ; limiteur et niveau en LUFS à la sortie.
+  par tranche, mixage général compris ; limiteur, niveau en LUFS et crête vraie à la sortie.
+- **Analyse** : spectre, corrélation stéréo, et un morceau de référence à écouter à la place
+  du vôtre, au même niveau.
 - **Effets** (bouton FX) : tirez un effet ou un plugin par sa poignée pour changer l'ordre.
   L'égaliseur a huit bandes : tirez un point sur le spectre, la molette règle sa finesse, un
   double-clic le remet à zéro. « Préréglages » propose des réglages prêts et garde les vôtres.
@@ -79,9 +82,10 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. Le plugin
   s'ouvre avec sa fenêtre, ou une liste de réglages s'il n'en a pas. Préréglages, favoris,
   recherche par nom, et sorties d'un instrument envoyées chacune dans un bus.
-- **Export** : tout le projet, la boucle ou les clips choisis, en WAV ou en FLAC, avec un
-  niveau visé en LUFS si on le souhaite ; un seul fichier, un par piste ou un par bus. Les
-  notes s'exportent aussi en `.mid`.
+- **Export** : tout le projet, la boucle ou les clips choisis, en WAV, FLAC, MP3, AAC (M4A), Ogg
+  Vorbis ou Opus. Le fichier est relu pour que sa crête vraie reste sous -1 dB ; un niveau en
+  LUFS se vise si on le souhaite. Un seul fichier, un par piste ou un par bus. Les notes
+  s'exportent aussi en `.mid`.
 - **Récupération** : après un arrêt brutal, Rustudio propose de reprendre le projet modifié,
   à quelques secondes près.
 

@@ -155,6 +155,7 @@ fn a_loud_mix_never_goes_over_the_ceiling_and_stays_in_place() {
         Command::SetLimiter(LimiterSettings {
             enabled,
             ceiling_db: -1.0,
+            true_peak: false,
         })
     };
     assert!(peak(&export(vec![content(loud.clone())])) > 2.9);
