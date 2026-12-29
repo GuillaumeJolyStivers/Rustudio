@@ -154,6 +154,8 @@ enum Leave {
     /// `None` : demander quel projet ouvrir.
     Open(Option<PathBuf>),
     Quit,
+    /// Fermer, puis rouvrir la version installée.
+    Restart,
 }
 
 /// Réponse à la récupération d'un projet.
@@ -321,6 +323,8 @@ pub struct App {
     /// Fichiers passés en argument, qui attendent la réponse.
     waiting: Vec<PathBuf>,
     quitting: bool,
+    /// Rouvrir la nouvelle version après la fermeture.
+    relaunch: bool,
     title: String,
     notice: Option<Notice>,
 }
@@ -379,12 +383,14 @@ impl App {
             orphans: Vec::new(),
             waiting: Vec::new(),
             quitting: false,
+            relaunch: false,
             title: String::new(),
             notice: None,
         };
         app.creator.favorites = app.settings.favorite_sounds.clone();
         app.open_session(ctx);
         app.plugins.start(ctx, &app.settings);
+        app.updates.clean();
         app.updates.start(ctx, &app.settings.updates);
         if let Some(folder) = recovery_folder() {
             app.orphans = recovery::find(&folder);
@@ -867,7 +873,8 @@ impl App {
                     }
                 }
             }
-            Leave::Quit => {
+            Leave::Quit | Leave::Restart => {
+                self.relaunch = matches!(leave, Leave::Restart);
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -1140,6 +1147,7 @@ impl App {
     /// Applique les réglages audio modifiés dans leur fenêtre.
     fn show_about(&mut self, ctx: &Context) {
         let mut changed = false;
+        let settled = self.recording.is_none() && self.export.is_none();
         Window::new("À propos de Rustudio")
             .open(&mut self.about)
             .resizable(false)
@@ -1151,12 +1159,15 @@ impl App {
                     "Composants tiers : fichier LICENCES-TIERCES.txt, installé avec Rustudio.",
                 );
                 ui.separator();
-                changed = self.updates.show(ui, &mut self.settings.updates);
+                changed = self.updates.show(ui, &mut self.settings.updates, settled);
             });
         if (self.updates.poll(&mut self.settings.updates) || changed)
             && let Err(error) = self.settings.save()
         {
             self.fail(format!("Réglages non mémorisés : {error}."));
+        }
+        if std::mem::take(&mut self.updates.restart) {
+            self.leave(ctx, Leave::Restart);
         }
     }
 
@@ -2380,9 +2391,12 @@ impl App {
         if let Err(error) = result {
             self.fail(error);
         }
-        if let Some(version) = self.settings.updates.available()
-            && ui.button(format!("Version {version} disponible")).clicked()
-        {
+        let news = match (self.updates.ready(), self.settings.updates.available()) {
+            (Some(version), _) => Some(format!("Version {version} installée : redémarrer")),
+            (None, Some(version)) => Some(format!("Version {version} disponible")),
+            (None, None) => None,
+        };
+        if news.is_some_and(|news| ui.button(news).clicked()) {
             self.about = true;
         }
         chosen.or(recent).or(template)
@@ -3050,6 +3064,10 @@ impl eframe::App for App {
         if let Some(recovery) = self.recovery.take() {
             // Ni enregistré ni abandonné : la fenêtre s'est fermée d'elle-même.
             recovery.finish(self.document.is_dirty() && !self.quitting);
+        }
+        self.updates.finish();
+        if self.relaunch {
+            self.updates.relaunch(self.document.path());
         }
     }
 

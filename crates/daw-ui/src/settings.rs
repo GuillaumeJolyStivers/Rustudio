@@ -136,6 +136,11 @@ pub fn recovery_folder() -> Option<PathBuf> {
     Some(folder()?.join("Secours"))
 }
 
+/// Nouvelle version en cours de téléchargement.
+pub fn update_folder() -> Option<PathBuf> {
+    Some(folder()?.join("Mise a jour"))
+}
+
 fn folder() -> Option<PathBuf> {
     let variable = |name| std::env::var_os(name).map(PathBuf::from);
     let folder = if cfg!(windows) {

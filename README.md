@@ -111,11 +111,16 @@ même ». macOS bloque la première ouverture : l'autoriser dans Réglages Syst�
 
 Une fois installé, un double-clic sur un projet `.rustudio` l'ouvre.
 
-**Mettre à jour** : installer la nouvelle version par-dessus l'ancienne ; les réglages sont
-gardés. Une fois par jour au plus, Rustudio demande à GitHub le numéro de la dernière version
-publiée et l'affiche dans la barre de menus si elle est plus récente. Il n'envoie rien d'autre
-et ne télécharge rien. Cette recherche se coupe dans « Fichier », « À propos de Rustudio… ».
-Elle utilise `curl`.
+**Mettre à jour** : quand une nouvelle version existe, un bouton l'annonce dans la barre de
+menus. « Mettre à jour » la télécharge, vérifie son empreinte et l'installe pendant que vous
+travaillez ; « Redémarrer Rustudio » l'ouvre ensuite sur le même projet. Rien ne se télécharge
+sans ce clic, et en cas d'échec l'ancienne version reste en place. Sous Linux, le paquet
+`.deb` demande votre mot de passe, l'archive non. Les versions 0.6.0 et précédentes ne savent
+pas encore le faire : installer une dernière fois la nouvelle par-dessus, les réglages sont
+gardés.
+
+Rustudio cherche une version une fois par jour au plus, sur GitHub, et n'envoie rien d'autre.
+Cette recherche se coupe dans « Fichier », « À propos de Rustudio… ». Elle utilise `curl`.
 
 ## Compiler et lancer
 

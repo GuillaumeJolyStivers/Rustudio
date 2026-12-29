@@ -1,18 +1,31 @@
-//! Avis de nouvelle version. Rustudio lit la page publique des versions, une fois par jour
-//! au plus, et n'envoie rien d'autre que cette demande. Il ne télécharge ni n'installe rien.
+//! Nouvelle version. Rustudio lit la page publique des versions, une fois par jour au plus,
+//! et n'envoie rien d'autre que cette demande. Il ne télécharge et n'installe que sur un
+//! clic, le fichier publié pour ce système, dont il vérifie l'empreinte.
 //!
 //! La demande passe par `curl`, livré avec Windows et macOS et courant sous Linux :
 //! une bibliothèque HTTPS pèserait plus que tout le reste du programme.
 
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{Context, Ui};
+use eframe::egui::{Button, Context, ProgressBar, Ui};
 use serde::{Deserialize, Serialize};
+
+use crate::digest::sha256;
+use crate::installation::{Installation, system};
+use crate::settings::update_folder;
 
 const LATEST: &str = "https://api.github.com/repos/GuillaumeJolyStivers/Rustudio/releases/latest";
 const DOWNLOADS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
+const FILES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download");
+const CURL: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
+/// Aucun paquet n'approche cette taille.
+const MAX_BYTES: u64 = 500_000_000;
 const DAY: u64 = 24 * 3_600;
 
 /// Dans les réglages de l'ordinateur.
@@ -60,16 +73,172 @@ impl Version {
     }
 }
 
-/// Une recherche en cours ou finie.
+/// Où chercher. Les versions de développement peuvent viser un serveur d'essai.
+#[derive(Debug, Clone)]
+struct Source {
+    latest: String,
+    files: String,
+}
+
+impl Source {
+    fn usual() -> Self {
+        let trial = std::env::var("RUSTUDIO_ESSAI_MAJ").ok();
+        match trial.filter(|_| cfg!(debug_assertions)) {
+            Some(address) => Self::at(&address),
+            None => Self {
+                latest: LATEST.to_owned(),
+                files: FILES.to_owned(),
+            },
+        }
+    }
+
+    fn at(address: &str) -> Self {
+        Self {
+            latest: format!("{address}/latest"),
+            files: format!("{address}/download"),
+        }
+    }
+}
+
+/// Fichier d'une version publiée.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+    /// « sha256: » et l'empreinte.
+    digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Release {
+    version: Version,
+    assets: Vec<Asset>,
+}
+
+/// Avancement partagé avec le thread qui met à jour.
 #[derive(Default)]
+struct Progress {
+    received: AtomicU64,
+    total: AtomicU64,
+    /// Le téléchargement est fini : il est trop tard pour annuler.
+    installing: AtomicBool,
+    stop: AtomicBool,
+}
+
+struct Renewal {
+    progress: Arc<Progress>,
+    result: Receiver<Result<Version, String>>,
+    worker: JoinHandle<()>,
+    installation: Installation,
+}
+
+/// Une recherche en cours ou finie.
 pub struct Updates {
+    source: Source,
+    /// Où est cette copie de Rustudio, si elle sait se remplacer.
+    installation: Option<Installation>,
     search: Option<Receiver<Result<Version, String>>>,
+    renewal: Option<Renewal>,
+    /// Version installée, qui attend le redémarrage.
+    ready: Option<Version>,
+    /// Le redémarrage est demandé.
+    pub restart: bool,
     /// Demandée par l'utilisateur : ses erreurs se montrent.
     asked: bool,
     message: Option<String>,
 }
 
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            source: Source::usual(),
+            installation: Installation::find(),
+            search: None,
+            renewal: None,
+            ready: None,
+            restart: false,
+            asked: false,
+            message: None,
+        }
+    }
+}
+
 impl Updates {
+    /// Version installée, qui attend le redémarrage.
+    pub fn ready(&self) -> Option<Version> {
+        self.ready
+    }
+
+    /// Fait place nette après une mise à jour.
+    pub fn clean(&self) {
+        if let Some(installation) = self.installation.clone() {
+            std::thread::spawn(move || installation.clean());
+        }
+    }
+
+    fn renew(&mut self, ctx: &Context, installation: Installation) {
+        let (sender, result) = channel();
+        let progress = Arc::new(Progress::default());
+        let (source, shared, ctx) = (self.source.clone(), Arc::clone(&progress), ctx.clone());
+        let place = installation.clone();
+        let worker = std::thread::spawn(move || {
+            let done = update_folder()
+                .ok_or_else(|| "Aucun dossier où télécharger".to_owned())
+                .and_then(|folder| renew(&source, &place, &folder, &shared));
+            let _ = sender.send(done);
+            ctx.request_repaint();
+        });
+        self.message = None;
+        self.renewal = Some(Renewal {
+            progress,
+            result,
+            worker,
+            installation,
+        });
+    }
+
+    fn poll_renewal(&mut self) {
+        let Some(renewal) = &self.renewal else {
+            return;
+        };
+        let result = match renewal.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("La mise à jour s'est arrêtée".to_owned()),
+        };
+        let cancelled = renewal.progress.stop.load(Ordering::Relaxed);
+        let ending = if renewal.installation.is_there() {
+            "Rien n'a changé."
+        } else {
+            "Rustudio reste utilisable jusqu'à sa fermeture ; réinstallez-le ensuite."
+        };
+        self.renewal = None;
+        match result {
+            Ok(version) => self.ready = Some(version),
+            Err(_) if cancelled => {}
+            Err(error) => self.message = Some(format!("{}. {ending}", error.trim_end_matches('.'))),
+        }
+    }
+
+    /// À la fermeture : abandonne un téléchargement, mais laisse finir un remplacement.
+    pub fn finish(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.progress.stop.store(true, Ordering::Relaxed);
+            let installing = renewal.progress.installing.load(Ordering::Relaxed);
+            if !installing || renewal.installation.must_finish() {
+                let _ = renewal.worker.join();
+            }
+        }
+    }
+
+    /// Lance la version installée, sur ce projet.
+    pub fn relaunch(&self, project: Option<&Path>) {
+        if let Some(installation) = &self.installation {
+            // La fenêtre est déjà fermée : personne à prévenir.
+            let _ = installation.launch(project);
+        }
+    }
+
     /// Cherche si l'utilisateur le veut et que la dernière fois date.
     pub fn start(&mut self, ctx: &Context, choice: &UpdateChoice) {
         // Une horloge reculée ne bloque pas les recherches.
@@ -80,10 +249,10 @@ impl Updates {
 
     fn search(&mut self, ctx: &Context) {
         let (sender, receiver) = channel();
-        let ctx = ctx.clone();
+        let (ctx, address) = (ctx.clone(), self.source.latest.clone());
         std::thread::spawn(move || {
             // Le récepteur a disparu si l'application se ferme.
-            let _ = sender.send(latest(LATEST));
+            let _ = sender.send(latest(&address).map(|release| release.version));
             ctx.request_repaint();
         });
         self.search = Some(receiver);
@@ -92,6 +261,7 @@ impl Updates {
 
     /// Relève le résultat. Renvoie vrai si les réglages ont changé.
     pub fn poll(&mut self, choice: &mut UpdateChoice) -> bool {
+        self.poll_renewal();
         let result = match self.search.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return false,
             Some(Ok(result)) => result,
@@ -110,12 +280,34 @@ impl Updates {
     }
 
     /// Contenu de la fenêtre « À propos ». Renvoie vrai si les réglages ont changé.
-    pub fn show(&mut self, ui: &mut Ui, choice: &mut UpdateChoice) -> bool {
+    /// `settled` : rien n'empêche de fermer Rustudio.
+    pub fn show(&mut self, ui: &mut Ui, choice: &mut UpdateChoice, settled: bool) -> bool {
+        if let Some(version) = self.ready {
+            ui.horizontal(|ui| {
+                ui.strong(format!("La version {version} est installée."));
+                let button = ui.add_enabled(settled, Button::new("Redémarrer Rustudio"));
+                self.restart |= button
+                    .on_disabled_hover_text("Une prise ou un export est en cours.")
+                    .clicked();
+            });
+            ui.weak("Vous pouvez aussi continuer : elle servira au prochain lancement.");
+            return self.show_choice(ui, choice);
+        }
+        if let Some(renewal) = &self.renewal {
+            show_progress(ui, &renewal.progress);
+            return self.show_choice(ui, choice);
+        }
+        let copy = self.installation.clone();
         if let Some(version) = choice.available() {
             ui.horizontal(|ui| {
                 ui.strong(format!("La version {version} est disponible."));
+                if let Some(copy) = copy
+                    && ui.button("Mettre à jour").clicked()
+                {
+                    self.renew(ui.ctx(), copy);
+                }
                 if ui
-                    .button("Ouvrir la page de téléchargement")
+                    .button("Page de téléchargement")
                     .on_hover_text(DOWNLOADS)
                     .clicked()
                     && let Err(error) = open_page()
@@ -123,7 +315,11 @@ impl Updates {
                     self.message = Some(format!("{error}. L'adresse : {DOWNLOADS}"));
                 }
             });
-            ui.weak("Elle s'installe par-dessus celle-ci et garde vos réglages.");
+            ui.weak(if self.installation.is_some() {
+                "Rustudio la télécharge et l'installe pendant que vous travaillez. Vos réglages restent."
+            } else {
+                "Elle s'installe par-dessus celle-ci et garde vos réglages."
+            });
         } else if choice.latest.is_some() {
             ui.label("C'est la dernière version connue.");
         }
@@ -138,10 +334,34 @@ impl Updates {
         if let Some(message) = &self.message {
             ui.weak(message);
         }
+        self.show_choice(ui, choice)
+    }
+
+    fn show_choice(&self, ui: &mut Ui, choice: &mut UpdateChoice) -> bool {
         ui.checkbox(&mut choice.automatic, "Chercher au démarrage")
             .on_hover_text("Une fois par jour au plus, sur GitHub. Rien d'autre n'est envoyé.")
             .changed()
     }
+}
+
+fn show_progress(ui: &mut Ui, progress: &Progress) {
+    let megabytes = |bytes: &AtomicU64| bytes.load(Ordering::Relaxed) as f32 / 1.0e6;
+    let (received, total) = (megabytes(&progress.received), megabytes(&progress.total));
+    if progress.installing.load(Ordering::Relaxed) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Installation…");
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        let bar = ProgressBar::new(received / total.max(0.001)).desired_width(220.0);
+        ui.add(bar.text(format!("{received:.1} sur {total:.1} Mo")));
+        if ui.button("Annuler").clicked() {
+            progress.stop.store(true, Ordering::Relaxed);
+        }
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(100));
 }
 
 impl UpdateChoice {
@@ -156,33 +376,102 @@ fn now() -> u64 {
     elapsed.map_or(0, |elapsed| elapsed.as_secs())
 }
 
-/// Programme du système, sans fenêtre de console.
-fn system(program: &str) -> Command {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        // Le chemin entier : un programme du même nom ailleurs ne doit pas passer devant.
-        let path = std::path::Path::new(&root).join("System32").join(program);
-        let mut command = Command::new(path);
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
+/// Télécharge la dernière version et l'installe. Bloquant.
+fn renew(
+    source: &Source,
+    installation: &Installation,
+    folder: &Path,
+    progress: &Progress,
+) -> Result<Version, String> {
+    let release = latest(&source.latest)?;
+    let version = release.version;
+    if version <= Version::current() {
+        return Err(format!("La dernière version publiée est la {version}"));
     }
-    #[cfg(not(windows))]
-    Command::new(program)
+    let name = installation.package(&version.to_string());
+    let asset = release.assets.into_iter().find(|asset| asset.name == name);
+    let asset = asset.ok_or_else(|| format!("La version {version} n'est pas encore complète"))?;
+    // L'adresse ne vient pas de la réponse : seul le numéro en est tiré.
+    let address = format!("{}/v{version}/{name}", source.files);
+    let package = download(&address, &asset, folder, progress)?;
+    progress.installing.store(true, Ordering::Relaxed);
+    let installed = installation.replace(&package);
+    let _ = std::fs::remove_dir_all(folder);
+    installed.map(|()| version)
 }
 
-fn latest(address: &str) -> Result<Version, String> {
-    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = system(program)
+/// Renvoie le fichier une fois complet et vérifié.
+fn download(
+    address: &str,
+    asset: &Asset,
+    folder: &Path,
+    progress: &Progress,
+) -> Result<PathBuf, String> {
+    let wanted = asset.digest.as_deref();
+    let wanted = wanted
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .ok_or("GitHub ne donne pas l'empreinte de ce fichier")?;
+    if asset.size == 0 || asset.size > MAX_BYTES {
+        return Err("La taille annoncée est anormale".to_owned());
+    }
+    progress.total.store(asset.size, Ordering::Relaxed);
+    std::fs::create_dir_all(folder).map_err(|error| format!("Dossier refusé : {error}"))?;
+    let path = folder.join(&asset.name);
+    let _ = std::fs::remove_file(&path);
+    let protocol = if address.starts_with("https:") {
+        "=https"
+    } else {
+        "=http"
+    };
+    let mut child = system(CURL)
+        .args(["-q", "--silent", "--fail", "--location"])
+        .args(["--proto", protocol, "--proto-redir", "=https"])
+        .args(["--connect-timeout", "15", "--speed-limit", "1000"])
+        .args(["--speed-time", "30", "--user-agent", "Rustudio"])
+        .args(["--max-filesize", &asset.size.to_string(), "--output"])
+        .arg(&path)
+        .arg(address)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Le téléchargement a besoin du programme « curl »".to_owned())?;
+    let status = loop {
+        let received = std::fs::metadata(&path).map_or(0, |file| file.len());
+        progress.received.store(received, Ordering::Relaxed);
+        if progress.stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(folder);
+            return Err("Mise à jour annulée".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => return Err(format!("Le téléchargement s'est arrêté : {error}")),
+        }
+    };
+    let fail = |text: &str| {
+        let _ = std::fs::remove_dir_all(folder);
+        Err(text.to_owned())
+    };
+    if !status.success() {
+        return fail("Le téléchargement a échoué : vérifiez la connexion");
+    }
+    let found = std::fs::File::open(&path).and_then(sha256);
+    match found {
+        Ok(found) if found.eq_ignore_ascii_case(wanted) => Ok(path),
+        _ => fail("Le fichier reçu est abîmé ou modifié"),
+    }
+}
+
+fn latest(address: &str) -> Result<Release, String> {
+    let output = system(CURL)
         // « -q » d'abord : les réglages de curl de l'utilisateur ne comptent pas.
         .args(["-q", "--silent", "--location", "--proto-redir", "=https"])
         .args(["--max-time", "15", "--max-filesize", "1000000"])
         .args(["--header", "Accept: application/vnd.github+json"])
         .args(["--user-agent", "Rustudio", "--write-out", "\n%{http_code}"])
         .arg(address)
-        .stdin(Stdio::null())
         .output()
         .map_err(|_| "La recherche a besoin du programme « curl ».".to_owned())?;
     if !output.status.success() {
@@ -192,16 +481,22 @@ fn latest(address: &str) -> Result<Version, String> {
 }
 
 /// Réponse de GitHub, suivie du code HTTP sur une dernière ligne.
-fn read_answer(answer: &str) -> Result<Version, String> {
+fn read_answer(answer: &str) -> Result<Release, String> {
     #[derive(Deserialize)]
-    struct Release {
+    struct Answer {
         tag_name: String,
+        #[serde(default)]
+        assets: Vec<Asset>,
     }
     let (body, code) = answer.rsplit_once('\n').unwrap_or_default();
     match code {
-        "200" => serde_json::from_str::<Release>(body)
+        "200" => serde_json::from_str::<Answer>(body)
             .ok()
-            .and_then(|release| Version::read(&release.tag_name))
+            .and_then(|answer| {
+                let version = Version::read(&answer.tag_name)?;
+                let assets = answer.assets;
+                Some(Release { version, assets })
+            })
             .ok_or_else(|| "Réponse de GitHub incomprise.".to_owned()),
         "404" => Err("Aucune version publique n'est visible sur GitHub.".to_owned()),
         code => Err(format!("GitHub a refusé la demande (code {code}).")),
@@ -256,7 +551,8 @@ mod tests {
     #[test]
     fn answers_are_understood_or_explained() {
         let body = r#"{"tag_name":"v0.4.0","name":"Rustudio 0.4.0"}"#;
-        assert_eq!(read_answer(&format!("{body}\n200")), Ok(Version(0, 4, 0)));
+        let read = read_answer(&format!("{body}\n200")).unwrap();
+        assert_eq!((read.version, read.assets), (Version(0, 4, 0), vec![]));
         let refused = |answer: &str| read_answer(answer).unwrap_err();
         assert!(refused(&format!("{body}\n404")).contains("Aucune version"));
         assert!(refused("{}\n403").contains("403"));
@@ -293,9 +589,55 @@ mod tests {
             .unwrap();
             String::from_utf8(request).unwrap()
         });
-        assert_eq!(latest(&address), Ok(Version(1, 2, 3)));
+        assert_eq!(latest(&address).unwrap().version, Version(1, 2, 3));
         let request = served.join().unwrap();
         assert!(request.contains("User-Agent: Rustudio\r\n"));
+    }
+
+    /// Sert un même contenu à chaque demande.
+    fn serve(body: &'static [u8], times: usize) -> (String, JoinHandle<()>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/fichier", server.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            for _ in 0..times {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = [0; 4_096];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                let length = body.len();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                // curl coupe un fichier plus long qu'annoncé.
+                let _ = stream.write_all(body);
+            }
+        });
+        (address, served)
+    }
+
+    #[test]
+    fn only_the_announced_file_is_accepted() {
+        let folder = std::env::temp_dir().join(format!("rustudio-maj-{}", std::process::id()));
+        let (address, served) = serve(b"abc", 3);
+        let mut asset = Asset {
+            name: "paquet.exe".to_owned(),
+            size: 3,
+            digest: Some(format!("sha256:{}", sha256(&b"abc"[..]).unwrap())),
+        };
+        let get = |asset: &Asset| download(&address, asset, &folder, &Progress::default());
+        let path = get(&asset).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"abc");
+        // Autre contenu, ou plus long que prévu.
+        let right = asset.digest.replace(format!("sha256:{}", "0".repeat(64)));
+        assert!(get(&asset).unwrap_err().contains("abîmé"));
+        assert!(!folder.exists());
+        (asset.digest, asset.size) = (right, 2);
+        assert!(get(&asset).is_err());
+        served.join().unwrap();
+        // Sans empreinte, rien n'est demandé.
+        asset.digest = None;
+        assert!(get(&asset).unwrap_err().contains("empreinte"));
+        assert!(!folder.exists());
     }
 
     #[test]

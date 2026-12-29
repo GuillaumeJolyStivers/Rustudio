@@ -44,6 +44,7 @@
 | 38. Créateur de sons | Une fenêtre, deux niveaux : 18 réglages aux noms parlants, ou le détail complet. 197 sons en treize familles, dont les 80 de Piano Rythme, avec recherche et favoris ; sons personnels, partagés en fichier avec leurs enregistrements ou importés de Piano Rythme. Onde dessinée à la souris ou tirée d'un fichier audio, table en relief, onde et spectre en direct ; un mouvement se relie en le tirant sur un bouton. Mélange de deux sons, « Surprise » dosable, comparaison avant/après. Chaque réglage du son s'automatise, et une note s'envoie sur une case de la boîte à rythme. Le niveau de tous les sons fournis est vérifié à chaque test |
 | 39. Échantillonneur et arpégiateur | Couches selon la force, boucle à bords tirés sur le dessin du son, enveloppe et nuance par son ; un dossier de notes devient un instrument d'après le nom des fichiers. 64 voix, contre 32. Arpégiateur calé sur la mesure pour tout instrument, plugins compris : sept ordres, quatre octaves, swing, accents dessinés, touches retenues ; il égrène le clavier comme les clips, et s'y écrit note par note |
 | 40. Mixage et finition | Bus envoyés dans d'autres bus, en sortie comme en départ, jusqu'à quatre à la suite ; un choix qui formerait un cercle est grisé. Limiteur en crête vraie. Fenêtre « Analyse » : spectre du centre et des côtés, corrélation stéréo, et morceau de référence écouté à la place du mixage, au même niveau. Export en MP3, AAC, Ogg Vorbis et Opus en plus de WAV et FLAC : chaque fichier est relu une fois écrit, et refait plus bas s'il dépasse -1 dB en crête vraie. ffmpeg, qui mesure à part, confirme ce plafond pour les neuf formats |
+| Mise à jour en un clic | Avant l'étape 41 : la nouvelle version se télécharge et s'installe depuis Rustudio, sans repasser par l'installateur, puis se rouvre sur le même projet. Empreinte vérifiée, annulation possible, ancienne version remise en cas d'échec. Essayé en entier sous Windows ; reste à valider : un vrai Mac et un vrai paquet Debian |
 
 ## À valider avec du vrai matériel
 
@@ -57,7 +58,8 @@
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
-- l'avis de nouvelle version, à la prochaine version publiée (étape 31).
+- la mise à jour en un clic, avec les deux versions publiées après la 0.6.0, sous Windows,
+  sur un vrai Mac et avec le paquet Debian.
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
 0.6.x.
@@ -229,6 +231,11 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 - Un nouveau réglage a une valeur par défaut : un réglage incompris ne fait pas perdre les
   autres (`settings.rs`).
 - L'`AppId` de l'installateur Windows ne change jamais : il reconnaît la version installée.
+- Les noms des paquets publiés ne changent jamais : les versions installées les cherchent
+  (`Installation::package`). Une mise à jour ne s'installe que sur un clic, après vérification
+  de l'empreinte donnée par GitHub, et une version qui n'arrive pas laisse l'ancienne revenir.
+- `RUSTUDIO_ESSAI_MAJ` donne l'adresse d'un serveur d'essai, en version de développement
+  seulement.
 - `clap-essai` est un plugin de test qui compte les fautes de l'hôte ; il n'est pas livré.
 - L'export et la lecture partagent le même moteur. L'export utilise ses propres copies des
   plugins.

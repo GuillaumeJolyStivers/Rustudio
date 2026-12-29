@@ -255,7 +255,12 @@ pub fn presets_in_child(path: &Path) -> Result<Vec<Preset>, String> {
 }
 
 fn ask<T: DeserializeOwned>(argument: &str, path: &Path, timeout: Duration) -> Result<T, String> {
-    let program = std::env::current_exe().map_err(|error| error.to_string())?;
+    let program = if cfg!(target_os = "linux") {
+        // Reste valable quand une mise à jour a remplacé le fichier.
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe().map_err(|error| error.to_string())?
+    };
     let mut child = Command::new(program)
         .arg(argument)
         .arg(path)

@@ -38,6 +38,10 @@ Source: "..\..\target\release\rustudio.exe"; DestDir: "{app}"; Flags: ignorevers
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 Source: "..\LICENCES-TIERCES.txt"; DestDir: "{app}"
 
+[UninstallDelete]
+; Ancienne version, écartée par une mise à jour.
+Type: files; Name: "{app}\rustudio-ancien*.exe"
+
 [Icons]
 Name: "{autoprograms}\Rustudio"; Filename: "{app}\rustudio.exe"
 Name: "{autodesktop}\Rustudio"; Filename: "{app}\rustudio.exe"; Tasks: desktopicon
