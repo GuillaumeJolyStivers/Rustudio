@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use daw_io::AudioChoice;
+use daw_plugins::PluginKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -26,6 +27,10 @@ pub struct Settings {
     /// Identifiants des plugins favoris.
     #[serde(default)]
     pub favorite_plugins: BTreeSet<String>,
+    /// Plugins qui ont fait planter Rustudio, laissés de côté. Un identifiant vide vise tout
+    /// le fichier.
+    #[serde(default)]
+    pub held_plugins: Vec<PluginKey>,
     /// Sons favoris du créateur de sons.
     #[serde(default)]
     pub favorite_sounds: BTreeSet<String>,

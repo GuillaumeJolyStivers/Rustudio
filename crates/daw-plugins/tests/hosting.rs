@@ -14,7 +14,9 @@ use daw_core::{
     AudioClip, AudioProcessor, Automation, AutomationLane, Command, ControlPoint, Controller,
     EngineHandle, Param, Playlist, Region, SideOutputs, Strip, create_engine, render_offline,
 };
-use daw_plugins::{Catalog, Place, PluginKey, PluginState, Rack, Wanted, describe};
+use daw_plugins::{
+    Catalog, Place, PluginKey, PluginState, Rack, Wanted, describe, note_crashes, take_note,
+};
 
 #[global_allocator]
 static ALLOCATOR: AllocDisabler = AllocDisabler;
@@ -579,4 +581,103 @@ fn the_search_remembers_results_and_failures() {
     assert_eq!(catalog.failures().count(), 1);
     assert_eq!(search(false).1, 0, "tout est connu");
     assert_eq!(search(true).1, 1, "l'échec est réessayé");
+}
+
+/// Second processus de [`a_crash_names_the_plugin`] : il n'en revient pas.
+#[test]
+#[ignore = "lancé par a_crash_names_the_plugin"]
+fn crashing() {
+    note_crashes(Path::new(&std::env::var_os("RUSTUDIO_NOTE").unwrap()));
+    let mut studio = Studio::new();
+    // Le plugin sain, chargé aussi, ne doit pas être accusé.
+    let (healthy, key) = (key(SYNTH), key(GAIN));
+    let wanted = [
+        wanted(1, &healthy, Place::Instrument(1)),
+        wanted(2, &key, Place::Effect(TRACK, 0)),
+    ];
+    for _ in 0..50 {
+        studio.rack.update(&wanted, Some(RATE), true, |command| {
+            studio.handle.send(command)
+        });
+        // Le son sur son propre thread, comme en vrai.
+        std::thread::scope(|scope| {
+            scope.spawn(|| studio.processor.process(&mut [0.0; 512], &mut [0.0; 512]));
+        });
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("toujours là");
+}
+
+#[test]
+fn a_crash_names_the_plugin() {
+    library();
+    let note = |kind: &str| {
+        let name = format!("rustudio-note-{}-{kind}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crashing", "--ignored", "--nocapture"])
+            .env("RUSTUDIO_NOTE", &path)
+            .env("RUSTUDIO_ESSAI_PLANTE", kind)
+            .output()
+            .unwrap();
+        let found = take_note(&path);
+        assert!(!path.exists() && take_note(&path).is_none());
+        let survived = String::from_utf8_lossy(&output.stdout).contains("toujours là");
+        (survived, found.map(|key| (key.path, key.id)))
+    };
+    let library = std::path::absolute(library()).unwrap();
+    let blamed = |id: &str| (false, Some((library.clone(), id.to_owned())));
+    // Le premier chargé plante ; il porte donc la faute.
+    assert_eq!(note("ouverture"), blamed(SYNTH));
+    assert_eq!(note("sortie"), blamed(SYNTH));
+    // Sur un thread du plugin, seul le fichier est connu.
+    assert_eq!(note("seul"), blamed(""));
+    assert_eq!(note("jamais"), (true, None));
+    let (survived, found) = note("son");
+    assert!(!survived);
+    assert!([SYNTH, GAIN].contains(&found.unwrap().1.as_str()));
+}
+
+#[test]
+fn a_plugin_set_aside_leaves_the_sound_alone() {
+    let mut studio = Studio::new();
+    let (gain, synth) = (key(GAIN), key(SYNTH));
+    let state = PluginState::new(vec![1, 2, 3]);
+    let mut wanted = [
+        wanted(1, &gain, Place::Effect(TRACK, 0)),
+        wanted(2, &synth, Place::Instrument(1)),
+    ];
+    studio.settle(&wanted);
+    studio.rack.set_parameter(1, LEVEL, 0.5);
+    studio.send(constant(0, 0.25));
+    studio.send(Command::Play);
+    assert!((studio.settle(&wanted).last().unwrap() - 0.125).abs() < 1.0e-6);
+
+    // Le son passe sans lui, et l'autre plugin du même fichier tourne toujours.
+    studio.rack.hold(std::slice::from_ref(&gain));
+    assert!((studio.settle(&wanted).last().unwrap() - 0.25).abs() < 1.0e-6);
+    assert!(studio.rack.error(1).is_some() && !studio.rack.is_running(1));
+    assert!(studio.rack.is_running(2));
+    // Ses réglages ne sont ni lus ni changés, et un export le réclame.
+    wanted[0].state = Some(&state);
+    studio.settle(&wanted);
+    assert!(studio.rack.take_changes(|id| id == 1).is_empty());
+    assert!(studio.rack.offline(&wanted, RATE).is_err());
+
+    wanted[0].state = None;
+    studio.rack.release(&gain);
+    studio.settle(&wanted);
+    assert!(studio.rack.is_running(1));
+
+    // Une note sans identifiant vise tout le fichier ; « tous » vise tout.
+    let file = PluginKey {
+        id: String::new(),
+        ..synth.clone()
+    };
+    studio.rack.hold(&[file]);
+    studio.settle(&wanted);
+    assert!(studio.rack.is_running(1) && !studio.rack.is_running(2));
+    studio.rack.hold_all(true);
+    studio.settle(&wanted);
+    assert!(!studio.rack.is_running(1) && !studio.rack.is_running(2));
 }

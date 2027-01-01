@@ -30,6 +30,7 @@ use clap_sys::stream::{clap_istream, clap_ostream};
 use daw_core::{MAX_BLOCK, MAX_PLUGIN_LATENCY};
 use rtrb::{Producer, RingBuffer};
 
+use crate::crash::Watch;
 use crate::events::FASTEST;
 use crate::host::{Host, Waker};
 use crate::library::{Loaded, text};
@@ -80,7 +81,9 @@ pub(crate) struct Instance {
 
 impl Instance {
     pub fn create(library: &Rc<Loaded>, id: &str, waker: Waker) -> Result<Self, String> {
-        let host = Host::new(waker);
+        let watch = Watch::of(&library.key(id));
+        let _attempt = watch.attempt();
+        let host = Host::new(waker, watch);
         let id = CString::new(id).map_err(|error| error.to_string())?;
         // SAFETY: la fabrique est valide tant que `library` existe, et `host` vit
         // au moins aussi longtemps que le plugin (voir `Drop`).
@@ -187,6 +190,7 @@ impl Instance {
     /// l'ancienne a été rendue.
     pub fn processor(&mut self, sample_rate: u32, instrument: bool) -> Result<Processor, String> {
         assert!(!self.in_use());
+        let _attempt = self.host.watch.attempt();
         if self.active != Some(sample_rate) {
             self.deactivate();
             // SAFETY: le plugin est initialisé et inactif.
@@ -259,6 +263,7 @@ impl Instance {
     }
 
     pub fn deactivate(&mut self) {
+        let _running = self.host.watch.enter();
         if self.active.take().is_some() {
             // SAFETY: actif, et sa moitié audio a été rendue.
             unsafe {
@@ -271,6 +276,7 @@ impl Instance {
 
     /// Prévient le plugin que le rendu n'est pas en temps réel.
     pub fn set_offline(&self) {
+        let _running = self.host.watch.enter();
         let extension: *const clap_plugin_render = self.extension(CLAP_EXT_RENDER);
         if !extension.is_null() {
             // SAFETY: extension fournie par le plugin.
@@ -284,6 +290,7 @@ impl Instance {
 
     /// Répond aux demandes du plugin. À appeler à chaque image.
     pub fn pump(&mut self) {
+        let _running = self.host.watch.enter();
         if self.host.callback.swap(false, Ordering::AcqRel) {
             // SAFETY: nous sommes sur le thread de l'interface.
             unsafe {
@@ -373,6 +380,7 @@ impl Instance {
         let target = Target::new(preset)?;
         self.edited = None;
         self.host.take_preset_error();
+        let _attempt = self.host.watch.attempt();
         // SAFETY: extension fournie par le plugin ; les textes vivent pendant l'appel.
         let loaded = unsafe {
             (*self.preset_load).from_location.is_some_and(|load| {
@@ -390,6 +398,7 @@ impl Instance {
         if self.params.is_null() {
             return;
         }
+        let _running = self.host.watch.enter();
         let input = input_events(&events);
         let output = output_events(&self.host);
         let flush = || {
@@ -426,6 +435,7 @@ impl Instance {
         if self.state.is_null() {
             return None;
         }
+        let _running = self.host.watch.enter();
         let mut bytes = Vec::<u8>::new();
         let stream = clap_ostream {
             ctx: (&raw mut bytes).cast(),
@@ -463,6 +473,7 @@ impl Instance {
             return false;
         }
         self.edited = None;
+        let _attempt = self.host.watch.attempt();
         let mut rest = state.bytes();
         let stream = clap_istream {
             ctx: (&raw mut rest).cast(),
@@ -480,6 +491,7 @@ impl Instance {
         if self.params.is_null() {
             return 0;
         }
+        let _running = self.host.watch.enter();
         // SAFETY: extension fournie par le plugin.
         unsafe {
             (*self.params)
@@ -493,6 +505,7 @@ impl Instance {
         if self.params.is_null() {
             return None;
         }
+        let _running = self.host.watch.enter();
         // SAFETY: extension fournie par le plugin ; les structures sont remplies
         // s'il renvoie vrai, et les textes finissent par un zéro.
         unsafe {
@@ -551,6 +564,7 @@ impl Instance {
     }
 
     pub fn close_window(&mut self) {
+        let _running = self.host.watch.enter();
         self.window = None;
     }
 
@@ -559,6 +573,7 @@ impl Instance {
             window.focus();
             return Ok(());
         }
+        let _attempt = self.host.watch.attempt();
         self.host.gui_closed.store(false, Ordering::Relaxed);
         self.host.gui_size.store(0, Ordering::Relaxed);
         self.window = Some(PluginWindow::open(self.plugin, self.gui, title)?);
@@ -577,6 +592,7 @@ impl Drop for Instance {
             return;
         }
         self.deactivate();
+        let _running = self.host.watch.enter();
         // SAFETY: dernier appel, sur le thread de l'interface.
         unsafe {
             if let Some(destroy) = (*self.plugin).destroy {

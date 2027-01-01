@@ -139,6 +139,8 @@ struct Essai {
     rate: AtomicU32,
     active: AtomicBool,
     processing: AtomicBool,
+    /// Où planter, pour essayer l'hôte : voir [`fall`].
+    fall: Fall,
     /// Le paramètre de retard a changé pendant le traitement.
     restart: AtomicBool,
     audio: UnsafeCell<Audio>,
@@ -147,6 +149,37 @@ struct Essai {
     size: Cell<(u32, u32)>,
     timer: Cell<Option<clap_id>>,
     beats: Cell<u32>,
+}
+
+/// Plantage demandé par la variable `RUSTUDIO_ESSAI_PLANTE`.
+#[derive(Clone, Copy, PartialEq)]
+enum Fall {
+    Never,
+    /// Lecture interdite, à l'ouverture.
+    Opening,
+    /// Arrêt immédiat, sans rien dire au système.
+    Leaving,
+    /// Lecture interdite, pendant le son.
+    Playing,
+    /// De même, sur un thread à lui.
+    Alone,
+}
+
+impl Fall {
+    fn asked() -> Self {
+        match std::env::var("RUSTUDIO_ESSAI_PLANTE").as_deref() {
+            Ok("ouverture") => Self::Opening,
+            Ok("sortie") => Self::Leaving,
+            Ok("son") => Self::Playing,
+            Ok("seul") => Self::Alone,
+            _ => Self::Never,
+        }
+    }
+}
+
+fn fall() {
+    // SAFETY: aucune : c'est la faute voulue.
+    unsafe { null::<u8>().wrapping_add(8).read_volatile() };
 }
 
 impl Essai {
@@ -230,7 +263,14 @@ unsafe fn essai<'a>(plugin: *const clap_plugin) -> &'a Essai {
 
 unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
     // SAFETY: appelé par l'hôte avec notre plugin.
-    unsafe { essai(plugin) }.on_thread(false);
+    let this = unsafe { essai(plugin) };
+    this.on_thread(false);
+    match this.fall {
+        Fall::Opening => fall(),
+        Fall::Leaving => std::process::exit(3),
+        Fall::Alone => drop(std::thread::spawn(fall)),
+        Fall::Never | Fall::Playing => {}
+    }
     true
 }
 
@@ -353,6 +393,9 @@ unsafe extern "C" fn process(
         let this = essai(plugin);
         this.on_thread(true);
         this.check(this.processing.load(Ordering::Relaxed));
+        if this.fall == Fall::Playing {
+            fall();
+        }
         let process = &*process;
         let audio = &mut *this.audio.get();
         let frames = process.frames_count as usize;
@@ -782,6 +825,7 @@ unsafe extern "C" fn factory_create(
         rate: AtomicU32::new(48_000),
         active: AtomicBool::new(false),
         processing: AtomicBool::new(false),
+        fall: Fall::asked(),
         restart: AtomicBool::new(false),
         audio: UnsafeCell::new(Audio {
             voices: Default::default(),

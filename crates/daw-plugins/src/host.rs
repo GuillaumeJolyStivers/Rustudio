@@ -21,6 +21,7 @@ use clap_sys::host::clap_host;
 use clap_sys::id::clap_id;
 use clap_sys::version::CLAP_VERSION;
 
+use crate::crash::Watch;
 use crate::events::Registered;
 use crate::library::text;
 
@@ -40,6 +41,8 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct Host {
     raw: clap_host,
     waker: Waker,
+    /// Ce plugin, à signaler s'il fait tout planter.
+    pub watch: &'static Watch,
     main_thread: usize,
     /// Thread en train de traiter le son, 0 sinon.
     audio_thread: AtomicUsize,
@@ -66,7 +69,7 @@ unsafe impl Sync for Host {}
 
 impl Host {
     /// À créer sur le thread de l'interface.
-    pub fn new(waker: Waker) -> Arc<Self> {
+    pub fn new(waker: Waker, watch: &'static Watch) -> Arc<Self> {
         Arc::new_cyclic(|this: &std::sync::Weak<Self>| Self {
             raw: clap_host {
                 clap_version: CLAP_VERSION,
@@ -81,6 +84,7 @@ impl Host {
                 request_callback: Some(request_callback),
             },
             waker,
+            watch,
             main_thread: thread_key(),
             audio_thread: AtomicUsize::new(0),
             in_use: AtomicBool::new(false),
@@ -142,13 +146,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Identifie le thread courant sans allouer, donc aussi sur le thread audio.
 #[cfg(windows)]
-fn thread_key() -> usize {
+pub(crate) fn thread_key() -> usize {
     // SAFETY: sans condition d'appel.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() as usize }
 }
 
 #[cfg(not(windows))]
-fn thread_key() -> usize {
+pub(crate) fn thread_key() -> usize {
     // L'adresse d'une variable propre au thread ; pas d'allocation, car sa valeur
     // est constante et sans destructeur.
     thread_local!(static KEY: u8 = const { 0 });

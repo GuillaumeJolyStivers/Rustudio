@@ -499,7 +499,9 @@ impl Plugin for Processor {
         if frames > 0 {
             let host = Arc::as_ptr(&self.host);
             // SAFETY: `self.host` garde l'hôte en vie pendant l'appel.
-            unsafe { &*host }.on_audio_thread(|| {
+            let host = unsafe { &*host };
+            let _running = host.watch.enter();
+            host.on_audio_thread(|| {
                 self.run(state, events, &mut left[..frames], &mut right[..frames])
             });
         }
@@ -509,6 +511,7 @@ impl Plugin for Processor {
 impl Drop for Processor {
     fn drop(&mut self) {
         if self.started && !self.failed {
+            let _running = self.host.watch.enter();
             // SAFETY: le plugin est encore activé. Le moteur ne s'en sert plus : ce
             // thread tient le rôle du thread audio.
             self.host.on_audio_thread(|| unsafe {

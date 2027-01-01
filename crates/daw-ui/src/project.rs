@@ -32,6 +32,7 @@ use crate::rhythm::{MAX_PATTERNS, Pattern, swung_steps};
 use crate::sounds::SoundSlot;
 use crate::stretch::Stretch;
 use crate::takes::ClipTake;
+use crate::versions;
 use crate::volume;
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
@@ -1091,11 +1092,13 @@ impl Project {
 
     /// Remplace des fichiers par leur copie.
     pub fn relocate(&mut self, copies: &[(PathBuf, PathBuf)]) {
-        for file in self.files_mut() {
+        let mut reference = self.reference.take();
+        for file in self.files_mut().chain(&mut reference) {
             if let Some((_, copy)) = copies.iter().find(|(original, _)| original == file) {
                 file.clone_from(copy);
             }
         }
+        self.reference = reference;
     }
 
     /// Règle le niveau des clips audio choisis. Normaliser laisse tel quel un clip
@@ -2174,7 +2177,7 @@ impl Project {
                 "this is not a valid project ({error})"
             )
         })?;
-        Self::from_file(file, path.parent().unwrap_or(Path::new("")))
+        Self::from_file(file, versions::base(path))
     }
 
     fn from_file(file: ProjectFile, folder: &Path) -> Result<Self, String> {

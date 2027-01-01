@@ -4,6 +4,7 @@
 //! installe, déplace ou retire. Une moitié audio doit être revenue du moteur avant
 //! que son plugin change de place ou soit détruit : cela prend quelques images.
 
+use daw_core::lang::Text;
 use daw_core::{tr, trf};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ use crate::presets::Preset;
 use crate::state::PluginState;
 
 /// Un geste est fini quand plus rien ne bouge aussi longtemps.
+const HELD: Text = Text("laissé de côté", "set aside");
 const SETTLE: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +88,13 @@ pub struct Rack {
     slots: Vec<Slot>,
     /// Retirés du projet ou utilisés par un export, à détruire une fois rendus.
     retired: Vec<Instance>,
+    /// Ont fait planter Rustudio : jamais chargés. Un identifiant vide vise tout le fichier.
+    held: Vec<PluginKey>,
+    /// Aucun plugin n'est chargé, sauf ceux de `trusted`.
+    all_held: bool,
+    trusted: Vec<PluginKey>,
+    /// Ceux du projet qui sont laissés de côté.
+    held_ids: Vec<u64>,
 }
 
 impl Rack {
@@ -96,10 +105,43 @@ impl Rack {
             libraries: HashMap::new(),
             slots: Vec::new(),
             retired: Vec::new(),
+            held: Vec::new(),
+            all_held: false,
+            trusted: Vec::new(),
+            held_ids: Vec::new(),
         }
     }
 
+    /// Laisse ces plugins de côté. Ceux du projet gardent leur place et leurs réglages.
+    pub fn hold(&mut self, keys: &[PluginKey]) {
+        self.held.extend_from_slice(keys);
+        self.trusted.retain(|known| !keys.contains(known));
+    }
+
+    /// Laisse de côté tous les plugins, ou seulement ceux de [`Self::hold`].
+    pub fn hold_all(&mut self, all: bool) {
+        self.all_held = all;
+        self.trusted.clear();
+    }
+
+    pub fn holds_all(&self) -> bool {
+        self.all_held
+    }
+
+    pub fn is_held(&self, key: &PluginKey) -> bool {
+        let names = |held: &PluginKey| held.path == key.path && ["", &key.id].contains(&&*held.id);
+        (self.all_held || self.held.iter().any(names)) && !self.trusted.contains(key)
+    }
+
+    /// Charge de nouveau ce plugin.
+    pub fn release(&mut self, key: &PluginKey) {
+        self.trusted.push(key.clone());
+    }
+
     fn create(&mut self, key: &PluginKey) -> Result<Instance, String> {
+        if self.is_held(key) {
+            return Err(HELD.get().to_owned());
+        }
         let library = match self.libraries.get(&key.path) {
             Some(library) => Rc::clone(library),
             None => {
@@ -137,6 +179,10 @@ impl Rack {
             instance.pump();
         }
 
+        let (held, wanted): (Vec<Wanted>, Vec<Wanted>) =
+            wanted.iter().partition(|wanted| self.is_held(wanted.key));
+        self.held_ids = held.iter().map(|wanted| wanted.id).collect();
+        let wanted = wanted.as_slice();
         self.reconcile(wanted, &mut errors);
 
         if movable {
@@ -198,6 +244,14 @@ impl Rack {
         }
         self.retired.retain(Instance::in_use);
         errors
+    }
+
+    /// Vrai si le prochain [`Self::update`] charge un plugin, qui peut tout faire planter.
+    pub fn will_load(&self, wanted: &[Wanted]) -> bool {
+        let known = |wanted: &Wanted| self.slots.iter().any(|slot| slot.id == wanted.id);
+        wanted
+            .iter()
+            .any(|wanted| !known(wanted) && !self.is_held(wanted.key))
     }
 
     /// Charge ce qui manque, met de côté ce qui est en trop, et donne à chacun
@@ -349,6 +403,9 @@ impl Rack {
 
     /// Raison de l'absence d'un plugin.
     pub fn error(&self, id: u64) -> Option<&str> {
+        if self.held_ids.contains(&id) {
+            return Some(HELD.get());
+        }
         self.slot(id)?.instance.as_ref().err().map(String::as_str)
     }
 

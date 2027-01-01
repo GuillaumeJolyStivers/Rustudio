@@ -5,12 +5,14 @@
 //! copie dont le verrou est libre vient donc d'une session interrompue.
 
 use daw_core::{tr, trf};
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use daw_plugins::PluginKey;
 use serde::{Deserialize, Serialize};
 
 use crate::project::{Project, write_atomic};
@@ -19,8 +21,12 @@ use crate::project::{Project, write_atomic};
 const INTERVAL: Duration = Duration::from_secs(5);
 /// Un verrou sans copie, plus récent, peut venir d'un Rustudio en train de démarrer.
 const STALE_LOCK: Duration = Duration::from_secs(60);
+/// Attente au plus avant de charger un plugin.
+const SECURE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOCK_EXTENSION: &str = "verrou";
 const COPY_EXTENSION: &str = "secours";
+/// Plugin en cause, écrit en plein plantage.
+const NOTE_EXTENSION: &str = "plantage";
 
 #[derive(Serialize, Deserialize)]
 struct Copy {
@@ -62,6 +68,8 @@ enum Task {
         replaces: Option<Box<Orphan>>,
     },
     Clear,
+    /// Prévient que tout ce qui précède est écrit.
+    Tell(Sender<()>),
 }
 
 /// Protège le projet de cette session. Détruit sans [`Self::finish`], par exemple
@@ -78,6 +86,11 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    /// Fichier où noter le plugin qui ferait planter cette session.
+    pub fn note(&self) -> PathBuf {
+        self.lock_path.with_extension(NOTE_EXTENSION)
+    }
+
     pub fn start(folder: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
         let (lock_path, lock) = reserve(folder)?;
@@ -113,6 +126,19 @@ impl Recovery {
         } else if self.checked.elapsed() >= INTERVAL {
             self.write(path, project, None);
         }
+    }
+
+    /// Copie le projet sans attendre son tour, et ne rend la main qu'une fois la copie sur le
+    /// disque : ce qui suit risque de tout faire planter.
+    pub fn secure(&mut self, path: Option<&Path>, project: &Project, dirty: bool) {
+        if !dirty {
+            return;
+        }
+        self.write(path, project, None);
+        let (sender, told) = channel();
+        self.submit(Task::Tell(sender));
+        // Un disque trop lent ne doit pas figer la fenêtre.
+        let _ = told.recv_timeout(SECURE_TIMEOUT);
     }
 
     /// Reprend un projet retrouvé, protégé aussitôt par cette session.
@@ -180,6 +206,11 @@ fn run(copy: &Path, task: Task) -> Result<(), String> {
             }
             Ok(())
         }
+        Task::Tell(sender) => {
+            // Plus personne n'attend : l'attente a été trop longue.
+            let _ = sender.send(());
+            Ok(())
+        }
         Task::Clear => match std::fs::remove_file(copy) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
             _ => Ok(()),
@@ -207,6 +238,32 @@ fn reserve(folder: &Path) -> Result<(PathBuf, File), String> {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Plugins qui ont fait planter une session passée. Chaque note n'est lue qu'une fois ; à
+/// appeler avant [`find`], qui réserve les verrous.
+pub fn culprits(folder: &Path) -> Vec<PluginKey> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let notes = entries.flatten().map(|entry| entry.path());
+    let notes = notes.filter(|path| {
+        let end = path.extension().unwrap_or_default();
+        end == NOTE_EXTENSION || end == daw_plugins::ATTEMPT_EXTENSION
+    });
+    // Une session a pu laisser les deux.
+    let notes: BTreeSet<_> = notes
+        .map(|path| path.with_extension(NOTE_EXTENSION))
+        .collect();
+    let over = notes.into_iter().filter(|path| {
+        let lock = OpenOptions::new()
+            .write(true)
+            .open(path.with_extension(LOCK_EXTENSION));
+        // Sans verrou, sa session est finie ; refusé, elle charge peut-être un plugin.
+        lock.map_or(true, |lock| lock.try_lock().is_ok())
+    });
+    over.filter_map(|path| daw_plugins::take_note(&path))
+        .collect()
 }
 
 /// Projets des sessions interrompues, du plus récent au plus ancien. Une copie
@@ -333,6 +390,24 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].project, project(100.0));
         assert_eq!(folder.files(), 2);
+    }
+
+    #[test]
+    fn the_plugin_that_crashed_is_named_once() {
+        let folder = Folder::new("coupable");
+        let mut recovery = Recovery::start(&folder.0).unwrap();
+        recovery.write(None, &project(100.0), None);
+        let json = r#"{"path":"C:/CLAP/x.clap","id":"x"}"#;
+        std::fs::write(recovery.note(), json).unwrap();
+        // Cette session tourne encore : elle est en train de le charger.
+        assert!(culprits(&folder.0).is_empty());
+        crash(recovery);
+        let found = culprits(&folder.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "x");
+        assert!(culprits(&folder.0).is_empty());
+        // Le projet, lui, attend toujours.
+        assert_eq!(find(&folder.0).len(), 1);
     }
 
     #[test]

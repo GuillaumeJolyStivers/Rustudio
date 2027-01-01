@@ -105,7 +105,13 @@ mixage, effets, plugins CLAP et enregistrement.
   des courbes et retoucher une voix ; chaque bouton, piste et clip porte un nom pour les lecteurs
   d'écran. Le menu « Aide » (F1) montre les premiers pas.
 - **Récupération** : après un arrêt brutal, Rustudio propose de reprendre le projet modifié,
-  à quelques secondes près.
+  à quelques secondes près. Si un plugin est en cause, il reste de côté, avec ses réglages,
+  jusqu'à ce que vous cliquiez sur « Réessayer ».
+- **Versions précédentes** : chaque enregistrement garde la version qu'il remplace, dans le dossier
+  `<nom>.versions`. Le menu Fichier montre ce qui a changé depuis, piste par piste, et y revient ;
+  « Annuler » ramène au présent.
+- **Fichiers manquants** : si des sons ont été déplacés, Rustudio les cherche et propose de les
+  reprendre. Tous les projets depuis la version 0.1 s'ouvrent ([format](docs/FORMAT.md)).
 
 ### Reste à valider
 

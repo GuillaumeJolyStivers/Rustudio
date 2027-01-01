@@ -31,7 +31,12 @@ CLAP plugins and recording. The interface speaks English and French.
 - **Your way of working**: File, “Preferences…”: language, light or dark theme, interface size and
   every shortcut. Everything can be done with the keyboard, except drawing curves and correcting a
   voice; every button, track and clip has a name for screen readers.
-- **Recovery**: after a crash, Rustudio offers to pick the project up within a few seconds.
+- **Recovery**: after a crash, Rustudio offers to pick the project up within a few seconds. A plugin
+  that caused it is set aside, with its settings, until you click “Try again”.
+- **Previous versions**: every save keeps the one it replaces. The File menu shows what changed since,
+  track by track, and goes back to it; “Undo” returns to the present.
+- **Missing files**: when sounds have been moved, Rustudio looks for them. Every project since
+  version 0.1 opens.
 
 Press F1, or open the “Help” menu, for your first steps.
 

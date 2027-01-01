@@ -13,6 +13,7 @@ use clap_sys::plugin_features::CLAP_PLUGIN_FEATURE_INSTRUMENT;
 use clap_sys::version::clap_version_is_compatible;
 use libloading::Library;
 
+use crate::crash::{self, Watch};
 use crate::{PluginInfo, PluginKey};
 
 /// Bibliothèque initialisée. Elle reste chargée jusqu'à la fin du programme : un
@@ -26,6 +27,8 @@ pub(crate) struct Loaded {
 impl Loaded {
     pub fn open(path: &Path) -> Result<Rc<Self>, String> {
         let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        let watch = Watch::file(&path);
+        let _attempt = watch.attempt();
         let library = open_library(&binary(&path))
             .map_err(|error| trf!("illisible ({error})", "unreadable ({error})"))?;
         // Voir la note de la structure.
@@ -39,6 +42,7 @@ impl Loaded {
             "ce n'est pas un plugin CLAP",
             "this is not a CLAP plugin"
         ))?;
+        watch.set_module(entry.as_ptr() as usize);
         let file = c_path(&path)?;
         // SAFETY: `entry` pointe vers une donnée statique de la bibliothèque, jamais
         // déchargée. Les fonctions sont appelées comme CLAP le demande.
@@ -50,6 +54,7 @@ impl Loaded {
             if !functions.init.is_some_and(|init| init(file.as_ptr())) {
                 return Err(tr!("initialisation refusée", "initialisation refused").to_owned());
             }
+            crash::arm();
             let factory = functions
                 .get_factory
                 .map(|get| get(CLAP_PLUGIN_FACTORY_ID.as_ptr()))
@@ -81,6 +86,13 @@ impl Loaded {
 
     pub fn factory(&self) -> *const clap_plugin_factory {
         self.factory.as_ptr()
+    }
+
+    pub fn key(&self, id: &str) -> PluginKey {
+        PluginKey {
+            path: self.path.clone(),
+            id: id.to_owned(),
+        }
     }
 
     fn describe(&self) -> Vec<PluginInfo> {

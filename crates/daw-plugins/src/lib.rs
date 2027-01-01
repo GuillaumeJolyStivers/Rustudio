@@ -6,6 +6,7 @@
 //! avant toute désactivation.
 
 mod catalog;
+mod crash;
 mod events;
 mod gui;
 mod host;
@@ -30,6 +31,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use catalog::{Catalog, Probe, default_folders, presets_in_child, probe_in_child, probe_main};
+pub use crash::{ATTEMPT_EXTENSION, note_crashes, take_note};
 pub use instance::Parameter;
 pub use library::describe;
 pub use presets::{Preset, PresetLibrary, PresetSearch, describe_presets};

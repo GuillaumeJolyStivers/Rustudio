@@ -1,4 +1,5 @@
 use daw_core::{tr, trf};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -11,6 +12,7 @@ use daw_io::{
     MidiOutputs, NoteTake, Performance, RecordedTake, StreamError, Take, bounce_wav, load_midi,
     measure_latency, save_midi,
 };
+use daw_plugins::PluginKey;
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
     self, Button, CentralPanel, Color32, Context, DragAndDrop, Event, Id, LayerId, Modal,
@@ -40,6 +42,7 @@ use crate::links::{self, Pickup, Waiting};
 use crate::loudness_meter::LoudnessMeter;
 use crate::media::{Media, file_name, safe_name};
 use crate::midi_panel::MidiPanel;
+use crate::missing::Missing;
 use crate::mixer::{self, EffectsView, Live};
 use crate::names::{Names, Says, named};
 use crate::peak_meter::PeakMeter;
@@ -63,6 +66,7 @@ use crate::tempo;
 use crate::timeline::{self, Place, Playback, Timeline};
 use crate::tuner::Tuner;
 use crate::updates::Updates;
+use crate::versions::{self, Versions};
 use crate::voice_editor::VoiceEditor;
 use crate::writer::Writer;
 
@@ -242,6 +246,8 @@ enum Action {
     OpenRecent(usize),
     ForgetRecent,
     Collect,
+    Versions,
+    MissingFiles,
     AddMarker,
     PreviousMarker,
     NextMarker,
@@ -407,6 +413,10 @@ pub struct App {
     recovery: Option<Recovery>,
     /// Projets de sessions interrompues, proposés un par un.
     orphans: Vec<Orphan>,
+    /// Ce qu'il faut dire du plugin qui a fait planter la session précédente.
+    blamed: Option<String>,
+    versions: Versions,
+    missing: Missing,
     /// Fichiers passés en argument, qui attendent la réponse.
     waiting: Vec<PathBuf>,
     quitting: bool,
@@ -424,14 +434,7 @@ impl App {
         app.updates.clean();
         app.updates.start(ctx, &app.settings.updates);
         if let Some(folder) = recovery_folder() {
-            app.orphans = recovery::find(&folder);
-            match Recovery::start(&folder) {
-                Ok(recovery) => app.recovery = Some(recovery),
-                Err(error) => app.fail(trf!(
-                    "Pas de sauvegarde automatique : {error}.",
-                    "No autosave: {error}."
-                )),
-            }
+            app.guard(&folder);
         }
         if app.orphans.is_empty() {
             app.receive_files(ctx, initial_files);
@@ -510,6 +513,9 @@ impl App {
             recovery: None,
             orphans: Vec::new(),
             waiting: Vec::new(),
+            blamed: None,
+            versions: Versions::default(),
+            missing: Missing::default(),
             quitting: false,
             relaunch: false,
             title: String::new(),
@@ -517,6 +523,45 @@ impl App {
         };
         app.creator.favorites = app.settings.favorite_sounds.clone();
         app
+    }
+
+    /// Retrouve ce qu'un arrêt brutal a laissé dans ce dossier, puis y protège cette session.
+    fn guard(&mut self, folder: &Path) {
+        let culprits = recovery::culprits(folder);
+        self.orphans = recovery::find(folder);
+        self.blame(&culprits);
+        match Recovery::start(folder) {
+            Ok(recovery) => {
+                daw_plugins::note_crashes(&recovery.note());
+                self.recovery = Some(recovery);
+            }
+            Err(error) => self.fail(trf!(
+                "Pas de sauvegarde automatique : {error}.",
+                "No autosave: {error}."
+            )),
+        }
+    }
+
+    /// Laisse de côté les plugins qui ont fait planter Rustudio.
+    fn blame(&mut self, culprits: &[PluginKey]) {
+        if culprits.is_empty() {
+            return;
+        }
+        self.plugins.blame(culprits, &mut self.settings);
+        // Au pire, un nouveau plantage le désignera encore.
+        let _ = self.settings.save();
+        let names: BTreeSet<_> = culprits.iter().map(|key| file_name(&key.path)).collect();
+        let names = names.into_iter().collect::<Vec<_>>().join(", ");
+        let text = trf!(
+            "Un plugin a fait planter Rustudio : {names}. Il reste de côté, avec ses réglages, \
+             jusqu'à ce que vous cliquiez sur « Réessayer ».",
+            "A plugin crashed Rustudio: {names}. It is set aside, with its settings, until you \
+             click “Try again”."
+        );
+        if self.orphans.is_empty() {
+            self.fail(text.clone());
+        }
+        self.blamed = Some(text);
     }
 
     /// Tient à jour la copie de secours.
@@ -548,6 +593,9 @@ impl App {
             })
             .into_owned();
         let (age, outdated) = (recovery::age(orphan.modified), orphan.is_outdated());
+        // Le système n'a pas toujours dit qui a planté.
+        let suspect = self.blamed.is_none() && orphan.project.plugins().next().is_some();
+        let mut bare = false;
         let mut answer = None;
         Modal::new(Id::unique("recovery")).show(ctx, |ui| {
             ui.heading(tr!("Récupérer votre travail ?", "Recover your work?"));
@@ -565,9 +613,25 @@ impl App {
                     ),
                 );
             }
+            if let Some(blamed) = &self.blamed {
+                ui.add_space(4.0);
+                ui.label(blamed);
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button(tr!("Récupérer", "Recover")).clicked() {
+                    answer = Some(Answer::Recover);
+                }
+                if suspect
+                    && ui
+                        .button(tr!("Récupérer sans les plugins", "Recover without plugins"))
+                        .on_hover_text(tr!(
+                            "Si l'un d'eux est en cause. Ils gardent leur place et leurs réglages",
+                            "If one of them is to blame. They keep their place and settings"
+                        ))
+                        .clicked()
+                {
+                    bare = true;
                     answer = Some(Answer::Recover);
                 }
                 if ui.button(tr!("Plus tard", "Later")).clicked() {
@@ -585,10 +649,13 @@ impl App {
         let Some(answer) = answer else {
             return;
         };
+        if bare {
+            self.plugins.hold_all();
+        }
         match (answer, &mut self.recovery) {
             (Answer::Recover, Some(recovery)) => {
                 let (path, project) = recovery.adopt(self.orphans.remove(0));
-                self.replace_document(Document::recover(path, project));
+                self.replace_document(ctx, Document::recover(path, project));
                 self.notice = Some(Notice::Info(
                     tr!(
                         "Projet récupéré. Enregistrez-le pour le garder.",
@@ -602,7 +669,7 @@ impl App {
             (Answer::Recover, None) => {
                 // Sans copie de cette session, l'ancienne reste la seule : on la garde.
                 let orphan = self.orphans.remove(0);
-                self.replace_document(Document::recover(orphan.path, orphan.project));
+                self.replace_document(ctx, Document::recover(orphan.path, orphan.project));
                 self.orphans.clear();
             }
             (Answer::Later, _) => {
@@ -1005,9 +1072,9 @@ impl App {
 
     fn leave_now(&mut self, ctx: &Context, leave: Leave) {
         match leave {
-            Leave::New => self.replace_document(Document::default()),
+            Leave::New => self.replace_document(ctx, Document::default()),
             Leave::Template(rank) => match self.templates.project(rank) {
-                Ok(project) => self.replace_document(Document::from_template(project)),
+                Ok(project) => self.replace_document(ctx, Document::from_template(project)),
                 Err(error) => self.fail(error),
             },
             Leave::Open(path) => {
@@ -1024,7 +1091,7 @@ impl App {
                 };
                 match Document::open(path.clone()) {
                     Ok(document) => {
-                        self.replace_document(document);
+                        self.replace_document(ctx, document);
                         self.remember(&path);
                     }
                     Err(error) => {
@@ -1043,7 +1110,7 @@ impl App {
         }
     }
 
-    fn replace_document(&mut self, document: Document) {
+    fn replace_document(&mut self, ctx: &Context, document: Document) {
         self.send([Command::Pause, Command::Seek(0)]);
         self.resume = None;
         self.document = document;
@@ -1053,16 +1120,67 @@ impl App {
         self.freezing = None;
         self.collecting = None;
         self.media.clear();
+        self.request_sounds();
+        self.forget_choices();
+        self.versions.close();
+        self.missing
+            .check(&self.document.project, self.document.path(), ctx);
+        self.fit_when_loaded = true;
+        self.notice = None;
+    }
+
+    fn request_sounds(&mut self) {
         for source in self.document.project.clips().flat_map(Clip::sources) {
             self.media.request(source);
         }
+    }
+
+    /// Ce qui désignait des pistes ou des clips par leur rang ou leur numéro.
+    fn forget_choices(&mut self) {
         self.timeline.selected.clear();
         self.timeline.unfolded.clear();
         self.timeline.curves.clear();
         // Sinon la piste de même rang ouvrirait le micro.
         self.timeline.armed.clear();
-        self.fit_when_loaded = true;
-        self.notice = None;
+    }
+
+    /// Remplace le contenu du projet par une version précédente, d'un geste annulable.
+    fn go_back(&mut self, version: Project) {
+        self.plugins.write_states(&mut self.document.project, true);
+        self.document.commit();
+        self.document.project = version;
+        self.plugins.close_windows();
+        self.plugins.relocate(&mut self.document.project);
+        self.piano.close();
+        self.voice.close();
+        self.editing = None;
+        self.forget_choices();
+        self.request_sounds();
+        self.notice = Some(Notice::Info(
+            tr!(
+                "Version précédente reprise. Annuler ramène au projet d'avant.",
+                "Previous version restored. Undo brings back the project."
+            )
+            .to_owned(),
+        ));
+    }
+
+    fn show_safety(&mut self, ctx: &Context) {
+        let free = self.recording.is_none() && self.freezing.is_none() && self.collecting.is_none();
+        if let Some(version) = self.versions.show(ctx, &self.document.project, free) {
+            self.go_back(version);
+        }
+        if let Some(found) = self.missing.show(ctx, &self.document.project, free) {
+            self.document.relocate(&found);
+            for (old, new) in &found {
+                self.media.forget(old);
+                self.media.request(new);
+            }
+            self.notice = Some(Notice::Info(trf!(
+                "{} fichier(s) retrouvé(s). Enregistrez le projet pour le retenir.",
+                "{} file(s) found. Save the project to remember them."; found.len()
+            )));
+        }
     }
 
     /// Renvoie vrai si le projet est bien enregistré.
@@ -1085,11 +1203,17 @@ impl App {
             path.set_extension(PROJECT_EXTENSION);
         }
         self.plugins.write_states(&mut self.document.project, true);
+        let kept = versions::keep(&path);
         match self.document.save(path.clone()) {
             Ok(()) => {
-                self.notice = Some(Notice::Info(
-                    trf!("Enregistré : {}", "Saved: {}"; path.display()),
-                ));
+                self.versions.refresh(&path);
+                self.notice = Some(match kept {
+                    Ok(()) => Notice::Info(trf!("Enregistré : {}", "Saved: {}"; path.display())),
+                    Err(error) => Notice::Error(trf!(
+                        "Enregistré, mais sans garder la version précédente : {error}.",
+                        "Saved, but the previous version was not kept: {error}."
+                    )),
+                });
                 self.remember(&path);
                 true
             }
@@ -2642,6 +2766,12 @@ impl App {
                     ));
                 }
             }
+            Action::Versions => {
+                if let Some(path) = self.document.path() {
+                    self.versions.open(path);
+                }
+            }
+            Action::MissingFiles => self.missing.open(),
             Action::Collect => {
                 if let Err(error) = self.start_collect(ctx) {
                     self.fail(error);
@@ -2829,6 +2959,18 @@ impl App {
                 files,
                 tr!("Rassembler les fichiers", "Collect files"),
                 Action::Collect,
+            );
+            item(
+                ui,
+                !self.missing.is_empty(),
+                tr!("Fichiers manquants…", "Missing files…"),
+                Action::MissingFiles,
+            );
+            item(
+                ui,
+                self.document.path().is_some(),
+                tr!("Versions précédentes…", "Previous versions…"),
+                Action::Versions,
             );
             ui.separator();
             item(
@@ -3846,6 +3988,12 @@ impl App {
             .session
             .as_ref()
             .map(|session| session.engine.sample_rate());
+        if self.plugins.is_risky(&self.document.project)
+            && let Some(recovery) = &mut self.recovery
+        {
+            let document = &self.document;
+            recovery.secure(document.path(), &document.project, document.is_dirty());
+        }
         let session = &mut self.session;
         let errors =
             self.plugins
@@ -4183,12 +4331,12 @@ impl App {
         self.show_analyzer(&ctx);
         self.plugins
             .windows(&ctx, &self.document.project, self.recording.is_none());
-        if self.plugins.write_favorites(&mut self.settings)
+        if self.plugins.write_choices(&mut self.settings)
             && let Err(error) = self.settings.save()
         {
             self.fail(trf!(
-                "Favoris non mémorisés : {error}.",
-                "Favourites not saved: {error}."
+                "Choix non mémorisé : {error}.",
+                "Choice not saved: {error}."
             ));
         }
         self.show_audio_panel(&ctx);
@@ -4215,6 +4363,7 @@ impl App {
             ));
         }
         self.show_export(&ctx);
+        self.show_safety(&ctx);
         if let Some(told) = self.templates.show(&ctx) {
             self.notice = Some(match told {
                 Ok(text) => Notice::Info(text),

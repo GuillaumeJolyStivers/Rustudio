@@ -80,6 +80,42 @@ impl Trial {
         self.frame(Vec::new(), Some(&name));
     }
 
+    /// Laisse travailler les autres threads.
+    fn wait(&mut self, done: impl Fn(&App) -> bool) {
+        for _ in 0..1_000 {
+            self.frame(Vec::new(), None);
+            if done(&self.app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("trop long");
+    }
+
+    /// Clique sur ce qui porte ce nom, comme le ferait un lecteur d'écran.
+    fn click(&mut self, name: &str) {
+        let found = self
+            .nodes
+            .iter()
+            .find(|(_, node)| node.supports_action(Reach::Click) && self.name_of(node) == name);
+        let Some((id, _)) = found else {
+            let names: Vec<_> = self
+                .nodes
+                .iter()
+                .map(|(_, node)| self.name_of(node))
+                .collect();
+            panic!("« {name} » absent : {names:?}");
+        };
+        let request = eframe::egui::accesskit::ActionRequest {
+            action: Reach::Click,
+            target_tree: eframe::egui::accesskit::TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        };
+        self.frame(vec![Event::AccessKitActionRequest(request)], None);
+        self.frame(Vec::new(), None);
+    }
+
     fn press(&mut self, key: Key, modifiers: Modifiers) {
         let event = |pressed| Event::Key {
             key,
@@ -240,6 +276,42 @@ fn visit(mut look: impl FnMut(&Trial, &str)) {
         trial.app.preferences.open = false;
         trial.app.help.open = false;
     }
+    past(&mut trial);
+    for (place, action) in [
+        ("versions", Action::Versions),
+        ("manquants", Action::MissingFiles),
+    ] {
+        trial.app.run(&ctx, action, 0.0);
+        stop(&mut trial, place);
+        trial.app.versions.close();
+    }
+}
+
+/// Un projet enregistré deux fois, puis changé, dont un fichier a disparu.
+fn past(trial: &mut Trial) {
+    let folder = crate::settings::recovery_folder().unwrap();
+    let folder = folder.join(format!("{:?}", std::thread::current().id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("Chanson.rustudio");
+    let document = &mut trial.app.document;
+    document.project.tracks[0].clips.clear();
+    document.project.tracks[0].name = "Track 1".to_owned();
+    for tempo in [90.0, 100.0] {
+        document.project.tempo = tempo;
+        crate::versions::keep(&path).unwrap();
+        document.save(path.clone()).unwrap();
+    }
+    let gone = crate::project::Clip {
+        length: 1.0,
+        ..crate::project::Clip::audio(9_000, folder.join("gone.wav"), 0.0)
+    };
+    document.project.tracks[0].clips.push(gone);
+    document.project.add_track();
+    document.commit();
+    let app = &mut trial.app;
+    let ctx = trial.ctx.clone();
+    app.missing.check(&app.document.project, Some(&path), &ctx);
+    trial.wait(|app| !app.missing.is_empty());
 }
 
 #[test]
@@ -426,4 +498,358 @@ fn a_shortcut_is_changed_in_the_window() {
     trial.press(Key::K, Modifiers::NONE);
     assert!(trial.app.document.project.tracks[0].muted);
     assert_eq!(trial.app.settings.shortcuts[&Gesture::Mute], "K");
+}
+
+#[test]
+fn a_previous_version_comes_back_and_can_be_undone() {
+    let mut trial = Trial::new();
+    crowd(&mut trial);
+    past(&mut trial);
+    let ctx = trial.ctx.clone();
+    let before = trial.app.document.project.clone();
+    trial.app.run(&ctx, Action::Versions, 0.0);
+    trial.settle("versions-liste");
+    trial.click("il y a moins d'une minute");
+    trial.settle("versions-choix");
+    trial.click("Revenir à cette version");
+    let project = &trial.app.document.project;
+    assert_eq!(project.tempo, 90.0);
+    assert!(project.tracks.len() < before.tracks.len());
+    assert!(trial.app.document.is_dirty());
+    trial.app.document.undo();
+    assert_eq!(trial.app.document.project, before);
+}
+
+/// Le plugin d'essai, compilé.
+fn faulty() -> PluginKey {
+    let built = std::process::Command::new(env!("CARGO"))
+        .args(["build", "--package", "clap-essai"])
+        .status();
+    assert!(built.unwrap().success());
+    let program = std::env::current_exe().unwrap();
+    let mut folders = program.ancestors();
+    let file = format!(
+        "{}clap_essai{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let path = folders.find_map(|folder| Some(folder.join(&file)).filter(|path| path.exists()));
+    PluginKey {
+        path: path.unwrap(),
+        id: "rustudio.essai.gain".to_owned(),
+    }
+}
+
+/// Un plugin plante : tout est retrouvé au lancement suivant, sauf lui.
+#[test]
+fn a_plugin_crash_loses_nothing_and_does_not_come_back() {
+    let folder = std::env::temp_dir().join(format!("rustudio-plantage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let key = faulty();
+    let program = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(program)
+        .args([
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "app::trial::crashing",
+        ])
+        .env("RUSTUDIO_ESSAI_DOSSIER", &folder)
+        .env("RUSTUDIO_ESSAI_PLUGIN", &key.path)
+        .env("RUSTUDIO_ESSAI_PLANTE", "ouverture")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("plugin posé") && !text.contains("toujours là"),
+        "{text}"
+    );
+
+    let mut trial = Trial::new();
+    trial.app.guard(&folder);
+    assert_eq!(trial.app.orphans.len(), 1);
+    assert_eq!(trial.app.settings.held_plugins, [key]);
+    trial.settle("plantage");
+    trial.click("Récupérer");
+    // Le dernier geste d'avant le plantage est là, le plugin aussi, mais de côté.
+    let project = &trial.app.document.project;
+    assert_eq!(project.tempo, 77.0);
+    let slot = project.tracks[0].plugins[0].id;
+    trial.app.editing = Some(Strip::Track(0));
+    trial.settle("plugin-de-cote");
+    assert!(!trial.app.plugins.is_loaded(slot));
+    // Rien ne plante ici : il revient quand on le demande, et la décision est retenue.
+    trial.click("Réessayer");
+    trial.settle("plugin-repris");
+    assert!(trial.app.plugins.is_loaded(slot));
+    assert!(trial.app.settings.held_plugins.is_empty());
+    trial.app.document.project.tracks[0].plugins.clear();
+    trial.settle("plugin-retire");
+    if let Some(recovery) = trial.app.recovery.take() {
+        recovery.finish(false);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+#[ignore = "lancé par a_plugin_crash_loses_nothing_and_does_not_come_back"]
+fn crashing() {
+    let variable = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let mut trial = Trial::new();
+    trial.app.guard(&variable("RUSTUDIO_ESSAI_DOSSIER"));
+    crowd(&mut trial);
+    trial.app.document.project.tempo = 77.0;
+    trial.app.document.project.tracks[0]
+        .plugins
+        .push(crate::project::PluginSlot {
+            key: PluginKey {
+                path: variable("RUSTUDIO_ESSAI_PLUGIN"),
+                id: "rustudio.essai.gain".to_owned(),
+            },
+            ..crate::plugins::missing(1)
+        });
+    println!("plugin posé");
+    for _ in 0..100 {
+        trial.frame(Vec::new(), None);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("toujours là");
+}
+
+/// Hasard toujours le même : un problème trouvé se retrouve.
+struct Chance(u64);
+
+impl Chance {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+
+    fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.next(1_001) as f32 / 1_000.0
+    }
+}
+
+/// Un geste pris au hasard, parmi ceux qui n'ouvrent ni le micro ni un dialogue du système.
+fn gesture(trial: &mut Trial, chance: &mut Chance, sounds: &[PathBuf], plugin: &PluginKey) {
+    const ACTIONS: [Action; 20] = [
+        Action::Undo,
+        Action::Undo,
+        Action::Redo,
+        Action::Split,
+        Action::Crossfade,
+        Action::Cut,
+        Action::Copy,
+        Action::Paste,
+        Action::SelectAll,
+        Action::ToggleLoop,
+        Action::TogglePunch,
+        Action::LoopSelection,
+        Action::ToggleBrowser,
+        Action::Quantize,
+        Action::Duplicate,
+        Action::Delete,
+        Action::AddTrack,
+        Action::AddMidiTrack,
+        Action::AddRhythmTrack,
+        Action::AddMarker,
+    ];
+    let ctx = trial.ctx.clone();
+    let app = &mut trial.app;
+    let tracks = app.document.project.tracks.len();
+    let clips = app.document.project.clips().count();
+    match chance.next(16) {
+        0..=4 => {
+            let action = ACTIONS[chance.next(ACTIONS.len())];
+            app.run(&ctx, action, f64::from(chance.between(0.0, 20.0)));
+        }
+        5 if clips < 60 => {
+            let sound = sounds[chance.next(sounds.len())].clone();
+            app.add_sound(sound, None);
+        }
+        6 => app.seek(f64::from(chance.between(0.0, 20.0))),
+        7 => {
+            // Arrêté une fois sur cinq.
+            let pause = chance.next(5) == 0;
+            app.toggle_playback(pause);
+        }
+        8 if tracks > 0 => {
+            let strip = Strip::Track(chance.next(tracks));
+            app.editing = [Some(strip), Some(Strip::Master), None][chance.next(3)];
+        }
+        9 if clips > 0 => {
+            let rank = chance.next(clips);
+            app.timeline.selected = app
+                .document
+                .project
+                .clips()
+                .skip(rank)
+                .take(3)
+                .map(|clip| clip.id)
+                .collect();
+            app.timeline.opened = app.timeline.selected.iter().next().copied();
+        }
+        10 if tracks > 8 => app.document.project.remove_track(chance.next(tracks)),
+        11 if app.document.project.buses.len() < 4 => app.document.project.add_bus(),
+        11 => app.document.project.remove_bus(0),
+        12 => {
+            let tempo = chance.between(70.0, 160.0);
+            app.document.project.set_tempo_at(0.0, tempo.round());
+        }
+        13 if tracks > 0 => {
+            let id = app.document.project.next_plugin_id();
+            let track = &mut app.document.project.tracks[chance.next(tracks)];
+            if track.plugins.len() > 1 {
+                track.plugins.clear();
+            } else {
+                track.plugins.push(crate::project::PluginSlot {
+                    key: plugin.clone(),
+                    ..crate::plugins::missing(id)
+                });
+            }
+        }
+        _ if tracks > 0 => {
+            let track = &mut app.document.project.tracks[chance.next(tracks)];
+            track.gain_db = chance.between(-30.0, 3.0);
+            track.pan = chance.between(-1.0, 1.0);
+            track.muted = chance.next(6) == 0;
+            let effects = &mut track.effects;
+            effects.reverb.enabled = chance.next(3) == 0;
+            effects.echo.enabled = chance.next(3) == 0;
+            effects.eq.enabled = chance.next(2) == 0;
+            effects.compressor.enabled = chance.next(2) == 0;
+            if let Some(clip) = track.clips.first_mut().filter(|clip| !clip.is_midi()) {
+                clip.stretch.semitones = chance.next(9) as f64 - 4.0;
+            }
+        }
+        _ => app.document.project.add_midi_track(),
+    }
+}
+
+/// Des heures de travail au hasard, sur la vraie sortie audio et presque sans bruit.
+/// `RUSTUDIO_ESSAI_MINUTES` en donne la durée, `RUSTUDIO_ESSAI_PLUGIN` le plugin d'essai.
+#[test]
+#[ignore = "dure aussi longtemps qu'on le veut"]
+fn endurance() {
+    let minutes = std::env::var("RUSTUDIO_ESSAI_MINUTES").map_or(1, |text| text.parse().unwrap());
+    let plugin = PluginKey {
+        path: std::env::var_os("RUSTUDIO_ESSAI_PLUGIN").map_or_else(|| faulty().path, Into::into),
+        id: "rustudio.essai.gain".to_owned(),
+    };
+    let folder = std::env::temp_dir().join(format!("rustudio-endurance-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let sounds: Vec<_> = [(44_100, 110.0), (48_000, 220.0), (96_000, 331.0)]
+        .iter()
+        .map(|&(sample_rate, pitch)| {
+            let path = folder.join(format!("{sample_rate}.wav"));
+            let spec = hound::WavSpec {
+                channels: 2,
+                sample_rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            for frame in 0..sample_rate * 6 {
+                let phase = f64::from(frame) * pitch / f64::from(sample_rate);
+                let value = (phase * std::f64::consts::TAU).sin() * 9_000.0;
+                writer.write_sample(value as i16).unwrap();
+                writer.write_sample((value * 0.5) as i16).unwrap();
+            }
+            writer.finalize().unwrap();
+            path
+        })
+        .collect();
+
+    let mut trial = Trial::new();
+    trial.app.guard(&folder.join("secours"));
+    let path = folder.join("Endurance.rustudio");
+    trial.app.document.save(path.clone()).unwrap();
+    let ctx = trial.ctx.clone();
+    trial.app.open_session(&ctx);
+    assert!(trial.app.session.is_some(), "pas de sortie audio");
+
+    let mut chance = Chance(0x2026_0101);
+    let (start, mut said) = (Instant::now(), 0);
+    let (mut gestures, mut reloads, mut faults, mut late) = (0_u64, 0_u64, 0_u32, 0_u32);
+    // En demi-minutes.
+    let reopen = std::env::var("RUSTUDIO_ESSAI_ROUVRE").map_or(10, |text| text.parse().unwrap());
+    let mut longest = Duration::ZERO;
+    while start.elapsed() < Duration::from_secs(minutes * 60) {
+        if chance.next(4) == 0 {
+            gesture(&mut trial, &mut chance, &sounds, &plugin);
+            gestures += 1;
+        }
+        // Quoi qu'un geste annule, rien ne doit s'entendre.
+        trial.app.document.project.master_db = -60.0;
+        let before = Instant::now();
+        trial.frame(Vec::new(), None);
+        longest = longest.max(before.elapsed());
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Chaque demi-minute : tout enregistrer, relire, et comparer.
+        let half = start.elapsed().as_secs() / 30;
+        if half == said {
+            continue;
+        }
+        said = half;
+        assert!(trial.app.save(false), "à {half} demi-minutes");
+        let read = Project::load(&path).unwrap();
+        let known = &trial.app.document.project;
+        // Les numéros des clips et des plugins ne valent que pour la session.
+        let text = |project: &Project| {
+            let text = format!("{project:#?}");
+            let lines = text.lines().filter(|line| !line.trim().starts_with("id: "));
+            lines.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let (new, old) = (text(&read), text(known));
+        if new != old {
+            let changes: Vec<_> = new
+                .iter()
+                .zip(&old)
+                .filter(|(new, old)| new != old)
+                .take(5)
+                .collect();
+            panic!(
+                "relu autrement, {} et {} lignes : {changes:#?}",
+                new.len(),
+                old.len()
+            );
+        }
+        reloads += 1;
+        let (tracks, clips) = (known.tracks.len(), known.clips().count());
+        let session = trial.app.session.as_ref().unwrap();
+        let counts = (session.output.xruns(), session.engine.late_blocks());
+        let playing = session.engine.transport().playing;
+        println!(
+            "{} s ; {gestures} gestes ; {reloads} relectures ; {tracks} pistes, {clips} clips ; \
+             lecture {playing} ; coupures {} ; blocs en retard {} ; image la plus longue {} ms",
+            start.elapsed().as_secs(),
+            faults + counts.0,
+            late + counts.1,
+            longest.as_millis()
+        );
+        longest = Duration::ZERO;
+        // Toutes les cinq minutes, le projet est rouvert et la sortie relancée.
+        if half % reopen == 0 {
+            trial.app.leave_now(&ctx, Leave::Open(Some(path.clone())));
+            (faults, late) = (faults + counts.0, late + counts.1);
+            trial.app.open_session(&ctx);
+            if trial.app.session.is_none() {
+                let Some(Notice::Error(error)) = &trial.app.notice else {
+                    panic!("sortie audio perdue");
+                };
+                println!("sortie refusée, redemandée : {error}");
+                std::thread::sleep(Duration::from_secs(5));
+                trial.app.open_session(&ctx);
+                assert!(trial.app.session.is_some(), "sortie audio perdue");
+            }
+        }
+    }
+    if let Some(recovery) = trial.app.recovery.take() {
+        recovery.finish(false);
+    }
+    drop(trial);
+    std::fs::remove_dir_all(&folder).unwrap();
 }

@@ -50,6 +50,7 @@
 | 43. Plusieurs cœurs | Un projet de 128 pistes, avec 40 instruments chargés et autant de réverbérations, demandait 171 % du temps disponible sur un cœur ; réparti sur huit threads, il en prend 29 %. Sur une vraie sortie son, la lecture avance de 21 s en 21 s, contre 11 s sur un seul cœur. Même son à l'échantillon près quel que soit le nombre de threads, et l'export en profite. Charge totale en bas de la fenêtre ; un clic montre celle de chaque piste |
 | 44. Contrôleurs et synchronisation | Clic droit sur un volume ou un panoramique, ou bouton A pour tout autre réglage, plugins compris : « Lier à un bouton du contrôleur », puis le tourner. Le réglage attend que le bouton passe par sa valeur, donc sans saut. « Écrire » (touche W) : pendant la lecture, chaque réglage bougé dessine sa courbe, datée par ce qui s'entendait ; une prise de volume se relit à moins de 0,15 dB, ou d'un cran de contrôleur. Une piste MIDI joue un appareil extérieur, au clavier comme dans les clips. Horloge MIDI envoyée, avec départ, arrêt et position : sur une vraie sortie son, 99 % des battements partent à moins de 2 ms de ce qui s'entend, et rien ne dérive en dix minutes, même avec une carte son qui va plus vite que l'ordinateur |
 | 45. Interface pour tous | Anglais en plus du français, d'après la langue du système ou au choix : environ 1 450 textes, et les noms des sons fournis. Fenêtre « Préférences » : langue, thème clair ou sombre, taille de 75 à 200 %, raccourcis à changer un par un. Menu « Aide » : neuf pages, des premiers pas aux pannes courantes. Au clavier seul : pistes, clips, notes, frappes, réglages, menus du clic droit et export ; les courbes et la retouche d'une voix restent à la souris. Un test parcourt toutes les fenêtres et refuse un bouton sans nom pour un lecteur d'écran, un autre un mot français resté dans l'interface anglaise |
+| 46. Solidité | Un plugin qui fait planter Rustudio est nommé au lancement suivant et laissé de côté, avec ses réglages ; « Réessayer » le reprend. Le projet est mis à l'abri juste avant de charger un plugin ou d'ouvrir sa fenêtre, et toutes les 5 s sinon. Chaque enregistrement garde la version précédente, comparée piste par piste au projet ouvert. Fichiers déplacés retrouvés par leur nom. Format figé ([FORMAT.md](FORMAT.md)) : des projets écrits par les vraies versions 0.1 à 0.7 s'ouvrent. Essai continu : des gestes au hasard sur la vraie sortie audio, le projet relu et comparé toutes les 30 s ; il a fait corriger un arrondi des positions à la relecture |
 
 ## À valider avec du vrai matériel
 
@@ -68,24 +69,22 @@
   morceau enregistré et exporté en anglais par une personne qui ne parle pas français (étape 45) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
+- un plantage d'un vrai plugin du commerce, puis sa reprise (étape 46) ;
 - la mise à jour en un clic, avec les deux versions publiées après la 0.6.0, sous Windows,
   sur un vrai Mac et avec le paquet Debian.
 
 Un défaut trouvé pendant ces essais passe avant les étapes ci-dessous, et sort en version
-0.6.x.
+0.8.x.
 
 ## À venir
 
 Les étapes 24 à 26 ont donné la version 0.2, les étapes 27 à 29 la version 0.3, les étapes 30
 et 31 la version 0.4, les étapes 32 à 35 la version 0.5, les étapes 36 à 39 la
-version 0.6. La suite va de la finition d'un morceau à la solidité du logiciel : retoucher et
-mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Chaque groupe donne une version publiée.
+version 0.6, les étapes 40 à 43 la version 0.7, les étapes 44 à 46 la version 0.8. La suite est
+l'intelligence artificielle.
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| **Version 0.7 : retoucher et mixer** | | |
-| **Version 0.8 : matériel et solidité** | | |
-| 46. Solidité | Projet rouvert sans le plugin qui l'a fait planter ; versions précédentes du projet gardées et comparables ; fichiers manquants à retrouver ; essai continu de plusieurs heures ; format du projet figé pour la version 1.0 | Aucun plantage de plugin ne fait perdre plus de quelques secondes, et tous les projets depuis la 0.1 s'ouvrent |
 | **Version 0.9 : intelligence artificielle** | | |
 | 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
 | 48. Génération d'audio par IA | Catalogue de modèles à télécharger depuis le logiciel, avec taille, licence et matériel conseillé, reprise du téléchargement et vérification du fichier ; calcul sur cet ordinateur, processeur ou carte graphique. Boucle, bruitage ou accompagnement tiré d'un texte, au tempo et dans la gamme du projet ; variante ou suite d'un clip choisi. Plusieurs propositions à écouter dans le volet de fichiers avant dépôt. Un agent peut aussi s'en servir | Sans connexion une fois le modèle installé, une boucle demandée par écrit se dépose calée sur le projet, sans coupure de la lecture pendant le calcul |
@@ -384,3 +383,11 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 - Un réglage prend son nom, pour un lecteur d'écran, dans le texte à sa gauche (`names.rs`). Un
   bouton qui ne montre qu'un signe utilise `says`, une zone dessinée `region`.
 - `App::with` ouvre la fenêtre entière sans son ni plugins : `app/trial.rs` la conduit au clavier.
+- Tout appel à un plugin passe par `Watch` (`daw-plugins/crash.rs`) : `enter` dans le callback,
+  sans allocation ni attente ; `attempt`, qui écrit une note sur le disque, pour le charger ou ouvrir
+  sa fenêtre. C'est ce qui nomme le coupable après un plantage.
+- Ce qui risque de tout faire planter est précédé de `Recovery::secure`.
+- Un nouveau champ de `Project` doit se voir dans `compare.rs`, et suit les règles de
+  [FORMAT.md](FORMAT.md). Les projets de `crates/daw-ui/tests/projets/` ne se modifient pas.
+- `endurance` (`app/trial.rs`) travaille au hasard sur la vraie sortie audio, et relit ce qu'il
+  enregistre : à relancer avant une version. `RUSTUDIO_ESSAI_MINUTES` en donne la durée.

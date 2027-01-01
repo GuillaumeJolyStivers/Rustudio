@@ -255,6 +255,25 @@ const PAGES: [Page; 8] = [
                 "- Rustudio closed by itself: open it again, it offers to pick the \
                  project up within a few seconds.",
             ),
+            Text(
+                "- Un plugin a fait planter Rustudio : il reste de côté au lancement \
+                 suivant, avec ses réglages. « Réessayer », à sa place dans les effets, \
+                 le charge de nouveau.",
+                "- A plugin crashed Rustudio: it is set aside at the next start, with its \
+                 settings. “Try again”, in its place among the effects, loads it again.",
+            ),
+            Text(
+                "- Vous regrettez un changement : Fichier, « Versions précédentes… » \
+                 montre ce qui a changé depuis chaque enregistrement, et y revient.",
+                "- You regret a change: File, “Previous versions…” shows what changed since \
+                 each save, and goes back to it.",
+            ),
+            Text(
+                "- Des sons ont été déplacés : Fichier, « Fichiers manquants… » les \
+                 cherche et les remet à leur place.",
+                "- Sounds were moved: File, “Missing files…” looks for them and puts them \
+                 back.",
+            ),
         ],
     ),
 ];

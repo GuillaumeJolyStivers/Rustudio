@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use daw_core::{Command, MAX_PLUGINS};
 use daw_plugins::{
-    Catalog, Parameter, PluginInfo, Preset, PresetLibrary, PresetSearch, Rack, default_folders,
-    presets_in_child, probe_in_child,
+    Catalog, Parameter, PluginInfo, PluginKey, Preset, PresetLibrary, PresetSearch, Rack,
+    default_folders, presets_in_child, probe_in_child,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -41,6 +41,8 @@ pub struct Plugins {
     /// Identifiants des plugins favoris.
     favorites: BTreeSet<String>,
     favorites_changed: bool,
+    /// À ne plus laisser de côté.
+    released: Vec<PluginKey>,
     presets: PresetLibrary,
     preset_search: PresetSearch,
     /// Dernier préréglage choisi dans la liste ouverte.
@@ -166,6 +168,7 @@ impl Plugins {
             query: Query::default(),
             favorites: BTreeSet::new(),
             favorites_changed: false,
+            released: Vec::new(),
             presets: PresetLibrary::default(),
             preset_search: Arc::new(presets_in_child),
             tried: None,
@@ -178,6 +181,7 @@ impl Plugins {
     /// Reprend la dernière recherche et cherche les nouveautés.
     pub fn start(&mut self, ctx: &Context, settings: &Settings) {
         self.favorites.clone_from(&settings.favorite_plugins);
+        self.rack.hold(&settings.held_plugins);
         self.catalog = Catalog::load(plugin_cache().as_deref());
         self.search(ctx, settings, false);
     }
@@ -195,9 +199,31 @@ impl Plugins {
         );
     }
 
-    /// Recopie les favoris s'ils ont changé.
-    pub fn write_favorites(&mut self, settings: &mut Settings) -> bool {
-        let changed = std::mem::take(&mut self.favorites_changed);
+    /// Laisse de côté ce qui a fait planter Rustudio, pour de bon.
+    pub fn blame(&mut self, culprits: &[PluginKey], settings: &mut Settings) {
+        for key in culprits {
+            if !settings.held_plugins.contains(key) {
+                settings.held_plugins.push(key.clone());
+            }
+        }
+        self.rack.hold(culprits);
+    }
+
+    /// Laisse de côté tous les plugins.
+    pub fn hold_all(&mut self) {
+        self.rack.hold_all(true);
+    }
+
+    /// Recopie les favoris et les plugins repris s'ils ont changé.
+    pub fn write_choices(&mut self, settings: &mut Settings) -> bool {
+        let released = std::mem::take(&mut self.released);
+        for key in &released {
+            self.rack.release(key);
+            settings
+                .held_plugins
+                .retain(|held| held.path != key.path || !(held.id.is_empty() || held.id == key.id));
+        }
+        let changed = std::mem::take(&mut self.favorites_changed) || !released.is_empty();
         if changed {
             settings.favorite_plugins.clone_from(&self.favorites);
         }
@@ -216,6 +242,11 @@ impl Plugins {
     /// Vrai si une image doit suivre sans attendre.
     pub fn is_busy(&self) -> bool {
         self.rack.is_busy() || self.opening.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn is_loaded(&self, id: u64) -> bool {
+        self.rack.error(id).is_none()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -239,6 +270,12 @@ impl Plugins {
                 slot.key.clone_from(&found.key);
             }
         }
+    }
+
+    /// Vrai si [`Self::update`] va charger un plugin ou ouvrir sa fenêtre : c'est là qu'il
+    /// plante le plus souvent.
+    pub fn is_risky(&self, project: &Project) -> bool {
+        self.opening.is_some() || self.rack.will_load(&project.wanted_plugins())
     }
 
     /// Rapproche les plugins chargés du projet. Renvoie les erreurs nouvelles.
@@ -335,6 +372,19 @@ impl Plugins {
     }
 
     fn open_button(&mut self, ui: &mut Ui, slot: &PluginSlot) {
+        if self.rack.is_held(&slot.key) {
+            let hint = tr!(
+                "Laissé de côté : il a fait planter Rustudio, ou vous l'avez demandé. Le \
+                 charger de nouveau. Votre travail est protégé, mais enregistrez d'abord.",
+                "Set aside: it crashed Rustudio, or you asked for it. Load it again. Your work \
+                 is protected, but save first."
+            );
+            let button = ui.button(tr!("Réessayer", "Try again"));
+            if button.on_hover_text(hint).clicked() {
+                self.released.push(slot.key.clone());
+            }
+            return;
+        }
         let open = self.is_open(slot.id);
         let button = Button::selectable(open, tr!("Réglages", "Settings"));
         if ui
@@ -772,6 +822,19 @@ impl Plugins {
             });
             self.search(ui.ctx(), settings, false);
         }
+        ui.separator();
+        let mut all = self.rack.holds_all();
+        let label = tr!("Laisser tous les plugins de côté", "Set all plugins aside");
+        if ui
+            .checkbox(&mut all, label)
+            .on_hover_text(tr!(
+                "Jusqu'à la fermeture. Pour ouvrir un projet dont un plugin fait planter Rustudio",
+                "Until you quit. To open a project whose plugin crashes Rustudio"
+            ))
+            .changed()
+        {
+            self.rack.hold_all(all);
+        }
         let mut failures = self.catalog.failures().peekable();
         if failures.peek().is_some() {
             ui.separator();
@@ -1072,8 +1135,8 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].name, "Basse");
         let mut settings = Settings::default();
-        assert!(plugins.write_favorites(&mut settings));
-        assert!(!plugins.write_favorites(&mut settings));
+        assert!(plugins.write_choices(&mut settings));
+        assert!(!plugins.write_choices(&mut settings));
         assert!(settings.favorite_plugins.iter().eq(["Chœur"]));
     }
 
