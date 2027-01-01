@@ -300,7 +300,8 @@ impl Clip {
             id,
             start: time,
             offset: self.offset + left,
-            length: self.length - left,
+            // Un arrondi peut passer sous le minimum.
+            length: (self.length - left).max(MIN_CLIP_SECONDS),
             fade_in: 0.0,
             ..self.clone()
         };
@@ -363,7 +364,7 @@ impl Clip {
             for note in notes.iter_mut().flatten() {
                 let (from, to) = (moved(note.start + shift), moved(note.end() + shift));
                 note.start = from - origin;
-                note.length = to - from;
+                note.length = (to - from).max(MIN_NOTE_SECONDS);
             }
             for point in curves.iter_mut().flat_map(|curve| &mut curve.points) {
                 point.time = moved(point.time + shift) - origin;
@@ -371,7 +372,7 @@ impl Clip {
         }
         self.start = start;
         self.offset = start - origin;
-        self.length = end - start;
+        self.length = (end - start).max(MIN_CLIP_SECONDS);
     }
 
     /// Cale le début des notes sur la grille du projet, de pas `step` en noires.
@@ -2909,6 +2910,25 @@ pub mod tests {
         project.paste(&pasted, project.tempo_map().seconds(5.0));
         assert_eq!(played(&project).len(), 4);
         assert!(on_the_grid(&project));
+    }
+
+    #[test]
+    fn a_faster_tempo_keeps_the_shortest_clips_and_notes_readable() {
+        let mut project = Project::default();
+        project.add_midi_track();
+        project.add_midi_clip(0, 1.0, MIN_CLIP_SECONDS).unwrap();
+        let note = Note {
+            start: 0.0,
+            length: MIN_NOTE_SECONDS,
+            pitch: 60,
+            velocity: 1.0,
+        };
+        project.tracks[0].clips[0].notes = Some(vec![note]);
+        project.set_tempo_at(0.0, 200.0);
+        // L'ouverture n'a donc rien à y corriger.
+        let clip = &project.tracks[0].clips[0];
+        assert!(clip.length >= MIN_CLIP_SECONDS);
+        assert!(clip.notes.as_ref().unwrap()[0].length >= MIN_NOTE_SECONDS);
     }
 
     #[test]

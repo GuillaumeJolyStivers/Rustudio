@@ -733,7 +733,12 @@ fn gesture(trial: &mut Trial, chance: &mut Chance, sounds: &[PathBuf], plugin: &
 #[test]
 #[ignore = "dure aussi longtemps qu'on le veut"]
 fn endurance() {
-    let minutes = std::env::var("RUSTUDIO_ESSAI_MINUTES").map_or(1, |text| text.parse().unwrap());
+    let number =
+        |name: &str, usual: u64| std::env::var(name).map_or(usual, |text| text.parse().unwrap());
+    let minutes = number("RUSTUDIO_ESSAI_MINUTES", 1);
+    let pause = Duration::from_millis(number("RUSTUDIO_ESSAI_PAUSE", 40));
+    // En secondes, entre deux relectures.
+    let every = number("RUSTUDIO_ESSAI_RELIT", 30);
     let plugin = PluginKey {
         path: std::env::var_os("RUSTUDIO_ESSAI_PLUGIN").map_or_else(|| faulty().path, Into::into),
         id: "rustudio.essai.gain".to_owned(),
@@ -770,10 +775,10 @@ fn endurance() {
     trial.app.open_session(&ctx);
     assert!(trial.app.session.is_some(), "pas de sortie audio");
 
-    let mut chance = Chance(0x2026_0101);
+    let mut chance = Chance(number("RUSTUDIO_ESSAI_GRAINE", 0x2026_0101));
     let (start, mut said) = (Instant::now(), 0);
     let (mut gestures, mut reloads, mut faults, mut late) = (0_u64, 0_u64, 0_u32, 0_u32);
-    // En demi-minutes.
+    // En nombre de relectures.
     let reopen = std::env::var("RUSTUDIO_ESSAI_ROUVRE").map_or(10, |text| text.parse().unwrap());
     let mut longest = Duration::ZERO;
     while start.elapsed() < Duration::from_secs(minutes * 60) {
@@ -786,15 +791,15 @@ fn endurance() {
         let before = Instant::now();
         trial.frame(Vec::new(), None);
         longest = longest.max(before.elapsed());
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(pause);
 
-        // Chaque demi-minute : tout enregistrer, relire, et comparer.
-        let half = start.elapsed().as_secs() / 30;
+        // De temps en temps : tout enregistrer, relire, et comparer.
+        let half = start.elapsed().as_secs() / every;
         if half == said {
             continue;
         }
         said = half;
-        assert!(trial.app.save(false), "à {half} demi-minutes");
+        assert!(trial.app.save(false), "relecture {half}");
         let read = Project::load(&path).unwrap();
         let known = &trial.app.document.project;
         // Les numéros des clips et des plugins ne valent que pour la session.
