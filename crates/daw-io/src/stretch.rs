@@ -12,6 +12,8 @@ use std::sync::Arc;
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
+use crate::warp::{MIN_WARP_GAP, Warp};
+
 pub const MIN_STRETCH: f64 = 0.25;
 pub const MAX_STRETCH: f64 = 4.0;
 /// Transposition extrême, dans les deux sens.
@@ -31,12 +33,16 @@ const PATIENCE_SECONDS: f64 = 0.25;
 const COPIED_PART: f64 = 0.35;
 
 /// Durée et hauteur d'un son, assez arrondies pour servir de clé.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shape {
     /// Durée obtenue pour une durée d'un million.
     stretch: u32,
     /// Centièmes de demi-ton.
     cents: i32,
+    /// Retourné en dernier : les attaques ont été étirées à l'endroit.
+    reversed: bool,
+    /// La durée s'applique après lui.
+    warp: Warp,
 }
 
 impl Default for Shape {
@@ -53,21 +59,47 @@ impl Shape {
         Self {
             stretch: (stretch * 1.0e6).round() as u32,
             cents: (semitones * 100.0).round() as i32,
+            reversed: false,
+            warp: Warp::default(),
         }
     }
 
-    pub fn stretch(self) -> f64 {
+    /// Le même son, lu à l'envers ou non.
+    pub fn reversed(self, reversed: bool) -> Self {
+        Self { reversed, ..self }
+    }
+
+    /// Le même son, étiré entre ces points.
+    pub fn with_warp(self, warp: Warp) -> Self {
+        Self { warp, ..self }
+    }
+
+    pub fn is_reversed(&self) -> bool {
+        self.reversed
+    }
+
+    /// Durée obtenue pour un son de `seconds`.
+    pub fn lasting(&self, seconds: f64) -> f64 {
+        self.warp.place(seconds) * self.stretch()
+    }
+
+    pub fn stretch(&self) -> f64 {
         f64::from(self.stretch) / 1.0e6
     }
 
     /// Rapport des fréquences obtenues et d'origine.
-    pub fn pitch(self) -> f64 {
+    pub fn pitch(&self) -> f64 {
         (f64::from(self.cents) / 1200.0).exp2()
     }
 
     /// Vrai si le son reste tel quel.
-    pub fn is_plain(self) -> bool {
-        self == Self::default()
+    pub fn is_plain(&self) -> bool {
+        !self.reversed && self.keeps_time()
+    }
+
+    /// Vrai si ni la durée ni la hauteur ne changent.
+    pub(crate) fn keeps_time(&self) -> bool {
+        self.stretch == 1_000_000 && self.cents == 0 && self.warp.is_empty()
     }
 }
 
@@ -81,7 +113,7 @@ struct Anchor {
 }
 
 /// Cherche les attaques : une montée brusque du niveau, dans le grave ou dans l'aigu.
-struct Detector {
+pub(crate) struct Detector {
     /// Échantillons par mesure de niveau.
     block: usize,
     /// Niveaux récents : son entier et aigus.
@@ -100,7 +132,11 @@ impl Detector {
     /// Puissance moyenne en dessous de laquelle rien ne compte : -60 dB.
     const FLOOR: f32 = 1.0e-6;
 
-    fn new(sample_rate: u32) -> Self {
+    pub fn block(&self) -> usize {
+        self.block
+    }
+
+    pub fn new(sample_rate: u32) -> Self {
         Self {
             block: (sample_rate as usize / 200).max(1),
             history: VecDeque::with_capacity(Self::HISTORY + 1),
@@ -112,7 +148,7 @@ impl Detector {
 
     /// Examine un bloc de chaque canal. Renvoie le rang dans ce bloc de l'attaque qui y
     /// commence.
-    fn push(&mut self, channels: &[&[f32]]) -> Option<usize> {
+    pub fn push(&mut self, channels: &[&[f32]]) -> Option<usize> {
         let first = self.last;
         let mut level = [0.0_f32; 2];
         let mut count = 0;
@@ -253,9 +289,18 @@ impl Input {
 }
 
 /// Étire un son reçu par blocs. Le résultat dure exactement `ratio` fois l'entrée, à
-/// l'arrondi près.
+/// l'arrondi près ; avec des points d'ancrage, chacun tombe aussi à sa place.
 pub(crate) struct Stretcher {
     ratio: f64,
+    /// Points imposés, avant `ratio`.
+    warp: Warp,
+    sample_rate: f64,
+    /// Rang du prochain point imposé à fixer.
+    next: usize,
+    /// Dernier point imposé fixé.
+    imposed: f64,
+    /// Une attaque plus proche d'un point imposé que cela est la même.
+    gap: f64,
     size: usize,
     hop: usize,
     transform: Transform,
@@ -287,7 +332,15 @@ pub(crate) struct Stretcher {
 }
 
 impl Stretcher {
-    pub fn new(ratio: f64, sample_rate: u32, channels: usize) -> Self {
+    /// Pour ce son ; `pitch` : allongement de plus, avant une relecture plus rapide.
+    pub fn of_shape(shape: &Shape, sample_rate: u32, channels: usize) -> Self {
+        Self {
+            warp: shape.warp.clone(),
+            ..Self::new(shape.stretch() * shape.pitch(), sample_rate, channels)
+        }
+    }
+
+    fn new(ratio: f64, sample_rate: u32, channels: usize) -> Self {
         let rate = f64::from(sample_rate);
         let size = ((rate * WINDOW_SECONDS) as usize)
             .next_power_of_two()
@@ -296,6 +349,11 @@ impl Stretcher {
         let spectrum = || vec![Complex32::default(); bins];
         Self {
             ratio,
+            warp: Warp::default(),
+            sample_rate: rate,
+            next: 0,
+            imposed: f64::NEG_INFINITY,
+            gap: rate * MIN_WARP_GAP * 0.9,
             size,
             hop: size / OVERLAP,
             transform: Transform::new(size),
@@ -339,6 +397,7 @@ impl Stretcher {
     pub fn finish(&mut self, ready: &mut [Vec<f32>]) {
         let length = self.input.end();
         self.length = Some(length);
+        self.impose(length as f64 - self.gap);
         self.anchors.push_back(Anchor {
             input: length as f64,
             output: self.total(length) as f64,
@@ -348,7 +407,43 @@ impl Stretcher {
     }
 
     fn total(&self, length: usize) -> usize {
-        (length as f64 * self.ratio).round() as usize
+        self.place(length as f64).round() as usize
+    }
+
+    /// Place en sortie d'un instant de l'entrée.
+    fn place(&self, input: f64) -> f64 {
+        self.warp.place(input / self.sample_rate) * self.sample_rate * self.ratio
+    }
+
+    fn fix(&mut self, input: f64, onset: bool) {
+        let output = self.place(input);
+        self.anchors.push_back(Anchor {
+            input,
+            output,
+            onset,
+        });
+    }
+
+    fn next_point(&self) -> Option<f64> {
+        let point = self.warp.points().nth(self.next)?;
+        Some(point[0] * self.sample_rate)
+    }
+
+    /// Fixe les points imposés qui précèdent `limit`.
+    fn impose(&mut self, limit: f64) {
+        while let Some(input) = self.next_point()
+            && input < limit
+        {
+            self.next += 1;
+            self.imposed = input;
+            self.fix(input, true);
+        }
+    }
+
+    /// Vrai si un point imposé est déjà là, ou juste après.
+    fn is_imposed(&self, input: f64) -> bool {
+        let next = self.next_point();
+        input - self.imposed < self.gap || next.is_some_and(|next| next - input < self.gap)
     }
 
     /// Cherche les attaques et fixe le trajet jusqu'à elles.
@@ -360,21 +455,19 @@ impl Stretcher {
             let blocks = self.input.channels.iter();
             let blocks: Vec<_> = blocks.map(|channel| &channel[from..from + block]).collect();
             let onset = self.detector.push(&blocks);
+            let onset = onset
+                .filter(|_| position > 0)
+                .map(|offset| (position + offset) as f64);
+            // Un point imposé attend l'attaque qui le précéderait encore.
+            self.impose(onset.unwrap_or(position as f64) - self.gap);
             let last = self.anchors.back().map_or(0.0, |anchor| anchor.input);
             let elapsed = position as f64 - last;
-            let mut fix = |input: f64, onset: bool| {
-                self.anchors.push_back(Anchor {
-                    input,
-                    output: input * self.ratio,
-                    onset,
-                });
-            };
-            if let Some(offset) = onset
-                && position > 0
+            if let Some(onset) = onset
+                && !self.is_imposed(onset)
             {
-                fix((position + offset) as f64, true);
+                self.fix(onset, true);
             } else if elapsed >= self.piece + self.patience {
-                fix(last + self.piece, false);
+                self.fix(last + self.piece, false);
             }
         }
     }
@@ -395,7 +488,13 @@ impl Stretcher {
         };
         let (from, to) = (self.anchors[after.max(1) - 1], self.anchors[after]);
         let gaps = [to.input - from.input, to.output - from.output];
-        let most = (gaps[0].min(gaps[1]) * COPIED_PART).min(self.size as f64 / 2.0);
+        // Une attaque seule dans l'intervalle prend la part de l'autre.
+        let part = if from.onset && to.onset {
+            COPIED_PART
+        } else {
+            2.0 * COPIED_PART
+        };
+        let most = (gaps[0].min(gaps[1]) * part).min(self.size as f64 / 2.0);
         let copied = |anchor: Anchor| if anchor.onset { most } else { 0.0 };
         let (head, tail) = (copied(from), copied(to));
         let (past, left) = (output - from.output, to.output - output);
@@ -709,6 +808,39 @@ mod tests {
             let result = stretch(1.5, &[vec![0.0; length]], 64);
             assert_eq!(result[0].len(), (length as f64 * 1.5).round() as usize);
             assert!(result[0].iter().all(|sample| *sample == 0.0));
+        }
+    }
+
+    #[test]
+    fn hits_go_where_they_are_sent_without_doubling() {
+        // Joués à la main : en avance ou en retard sur une grille de 12 000.
+        let drift = [0, 700, -900, 400, 1_200, -300, -1_100, 0];
+        let played: Vec<usize> = (0..8)
+            .map(|hit| (12_000 * hit as i64 + 6_000 + drift[hit]) as usize)
+            .collect();
+        let sound = drum(&played, 104_000);
+        let seconds = |frames: usize| frames as f64 / f64::from(RATE);
+        let mut points: Vec<[f64; 2]> = (0..8)
+            .map(|hit| [seconds(played[hit]), seconds(12_000 * hit + 6_000)])
+            .collect();
+        points.push([seconds(103_000); 2]);
+        for (ratio, rate) in [(1.0, 1.0), (1.25, 1.25)] {
+            let shape = Shape::new(ratio, 0.0).with_warp(Warp::new(&points));
+            let mut stretcher = Stretcher::of_shape(&shape, RATE, 1);
+            let mut ready = vec![Vec::new()];
+            for block in sound.chunks(4_096) {
+                stretcher.push(&[block], &mut ready);
+            }
+            stretcher.finish(&mut ready);
+            assert_eq!(ready[0].len(), (104_000.0 * rate) as usize);
+            let mut finder = crate::AttackFinder::new(RATE);
+            finder.push(&ready[0], &ready[0]);
+            let found = finder.finish();
+            assert_eq!(found.len(), 8, "{found:?}");
+            for (hit, attack) in found.iter().enumerate() {
+                let wanted = seconds(12_000 * hit + 6_000) * rate;
+                assert!((attack.time - wanted).abs() < 0.001, "{hit} : {attack:?}");
+            }
         }
     }
 

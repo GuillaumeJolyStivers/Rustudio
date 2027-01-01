@@ -107,7 +107,7 @@ pub fn load_shaped(
     {
         return scan(wav, observe);
     }
-    let mut converter = Converter::new(target_rate, shape, limit, observe);
+    let mut converter = Converter::new(target_rate, &shape, limit, observe);
     decode(path, |channels, sample_rate| {
         converter.push(channels, sample_rate)
     })?;
@@ -130,7 +130,7 @@ pub fn load_excerpt(
     seconds: f64,
     observe: Observer,
 ) -> Result<Excerpt, LoadError> {
-    let mut converter = Converter::new(target_rate, shape, usize::MAX, observe);
+    let mut converter = Converter::new(target_rate, &shape, usize::MAX, observe);
     let (mut received, mut whole) = (0, true);
     let decoded = decode(path, |channels, sample_rate| {
         let left = (seconds * f64::from(sample_rate)) as usize - received;
@@ -178,24 +178,26 @@ trait Stage {
     fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError>;
 }
 
-/// Destination du décodage : la mémoire, puis le disque si le fichier est long.
-struct Sink<'a> {
+/// Son gardé en mémoire, puis sur le disque s'il est long.
+struct Store {
     limit: usize,
     memory: Vec<Vec<f32>>,
     disk: Option<CacheWriter>,
     frames: usize,
-    observe: Observer<'a>,
 }
 
-impl Stage for Sink<'_> {
-    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
-        let (Some(left), Some(right)) = (channels.first(), channels.last()) else {
-            return Ok(());
-        };
-        if (self.observe)(left, right).is_break() {
-            return Err(LoadError::Cancelled);
+impl Store {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            memory: Vec::new(),
+            disk: None,
+            frames: 0,
         }
-        self.frames += left.len();
+    }
+
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        self.frames += channels.first().map_or(0, |channel| channel.len());
         if let Some(disk) = &mut self.disk {
             return disk.write(channels).map_err(LoadError::Cache);
         }
@@ -214,9 +216,7 @@ impl Stage for Sink<'_> {
         }
         Ok(())
     }
-}
 
-impl Sink<'_> {
     fn finish(self) -> Result<AudioClip, LoadError> {
         let count = self.memory.len();
         if let Some(disk) = self.disk {
@@ -232,6 +232,75 @@ impl Sink<'_> {
     }
 }
 
+/// Destination du décodage.
+struct Sink<'a> {
+    store: Store,
+    observe: Observer<'a>,
+}
+
+impl Stage for Sink<'_> {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        let (Some(left), Some(right)) = (channels.first(), channels.last()) else {
+            return Ok(());
+        };
+        if (self.observe)(left, right).is_break() {
+            return Err(LoadError::Cancelled);
+        }
+        self.store.push(channels)
+    }
+}
+
+impl Sink<'_> {
+    /// Un long calcul sans résultat doit pouvoir être abandonné aussi.
+    fn check(&mut self) -> Result<(), LoadError> {
+        if (self.observe)(&[], &[]).is_break() {
+            return Err(LoadError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Retourne le son, si c'est demandé : il faut alors l'avoir reçu en entier.
+struct Turner<'a> {
+    store: Option<Store>,
+    sink: Sink<'a>,
+}
+
+impl Stage for Turner<'_> {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        let Some(store) = &mut self.store else {
+            return self.sink.push(channels);
+        };
+        self.sink.check()?;
+        store.push(channels)
+    }
+}
+
+impl<'a> Turner<'a> {
+    fn finish(mut self) -> Result<Sink<'a>, LoadError> {
+        if let Some(store) = self.store {
+            let channels = store.memory.len();
+            let clip = store.finish()?;
+            let mut end = clip.frames();
+            while end > 0 {
+                let from = end.saturating_sub(SCAN_FRAMES);
+                let (mut left, mut right) = match (clip.samples(), clip.read_disk(from..end)) {
+                    (Some((left, right)), _) => {
+                        (left[from..end].to_vec(), right[from..end].to_vec())
+                    }
+                    (None, Some(read)) => read.map_err(LoadError::Read)?,
+                    (None, None) => return Err(LoadError::NoAudio),
+                };
+                left.reverse();
+                right.reverse();
+                self.sink.push(&[&left[..], &right[..]][..channels])?;
+                end = from;
+            }
+        }
+        Ok(self.sink)
+    }
+}
+
 /// Donne au son sa durée et sa hauteur. Pour monter d'une octave, il est étiré du double
 /// puis relu deux fois plus vite.
 struct Shaper<'a> {
@@ -242,22 +311,21 @@ struct Shaper<'a> {
     /// Son étiré, à transmettre.
     ready: Vec<Vec<f32>>,
     received: usize,
-    sink: Sink<'a>,
+    turner: Turner<'a>,
 }
 
 impl Stage for Shaper<'_> {
     fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
-        if self.shape.is_plain() {
-            return self.sink.push(channels);
+        if self.shape.keeps_time() {
+            return self.turner.push(channels);
         }
         if self.tools.is_none() {
             let (count, pitch) = (channels.len(), self.shape.pitch());
-            let ratio = self.shape.stretch() * pitch;
             let changed = pitch != 1.0;
             let resampler = changed.then(|| StreamResampler::pitch(pitch, count));
             self.ready = vec![Vec::new(); count];
             self.tools = Some((
-                Stretcher::new(ratio, self.sample_rate, count),
+                Stretcher::of_shape(&self.shape, self.sample_rate, count),
                 resampler.transpose()?,
             ));
         }
@@ -275,28 +343,26 @@ impl<'a> Shaper<'a> {
         let ready: Vec<&[f32]> = self.ready.iter().map(Vec::as_slice).collect();
         match &mut self.tools {
             _ if ready.first().is_none_or(|ready| ready.is_empty()) => {
-                // Un long calcul sans résultat doit pouvoir être abandonné aussi.
-                if (self.sink.observe)(&[], &[]).is_break() {
-                    return Err(LoadError::Cancelled);
-                }
+                self.turner.sink.check()?;
             }
-            Some((_, Some(resampler))) => resampler.push(&ready, &mut self.sink)?,
-            _ => self.sink.push(&ready)?,
+            Some((_, Some(resampler))) => resampler.push(&ready, &mut self.turner)?,
+            _ => self.turner.push(&ready)?,
         }
         self.ready.iter_mut().for_each(Vec::clear);
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Sink<'a>, LoadError> {
+    fn finish(mut self) -> Result<Turner<'a>, LoadError> {
         if let Some((stretcher, _)) = &mut self.tools {
             stretcher.finish(&mut self.ready);
             self.pass_on()?;
         }
         if let Some((_, Some(resampler))) = self.tools {
-            let total = (self.received as f64 * self.shape.stretch()).round() as usize;
-            resampler.finish(total, &mut self.sink)?;
+            let rate = f64::from(self.sample_rate);
+            let total = (self.shape.lasting(self.received as f64 / rate) * rate).round() as usize;
+            resampler.finish(total, &mut self.turner)?;
         }
-        Ok(self.sink)
+        Ok(self.turner)
     }
 }
 
@@ -310,22 +376,22 @@ struct Converter<'a> {
 
 impl<'a> Converter<'a> {
     /// Au-delà de `limit` échantillons, le résultat va sur le disque.
-    fn new(target_rate: u32, shape: Shape, limit: usize, observe: Observer<'a>) -> Self {
+    fn new(target_rate: u32, shape: &Shape, limit: usize, observe: Observer<'a>) -> Self {
         Self {
             target_rate,
             resampler: None,
             shaper: Shaper {
-                shape,
+                shape: shape.clone(),
                 sample_rate: target_rate,
                 tools: None,
                 ready: Vec::new(),
                 received: 0,
-                sink: Sink {
-                    limit,
-                    memory: Vec::new(),
-                    disk: None,
-                    frames: 0,
-                    observe,
+                turner: Turner {
+                    store: shape.is_reversed().then(|| Store::new(limit)),
+                    sink: Sink {
+                        store: Store::new(limit),
+                        observe,
+                    },
                 },
             },
         }
@@ -351,7 +417,7 @@ impl<'a> Converter<'a> {
             let total = resampler.expected();
             resampler.finish(total, &mut self.shaper)?;
         }
-        self.shaper.finish()?.finish()
+        self.shaper.finish()?.finish()?.store.finish()
     }
 }
 

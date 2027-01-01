@@ -16,6 +16,7 @@ use crate::arrange::{self, Arrange};
 use crate::automation::{self, Curves, Shown};
 use crate::curve::Point;
 use crate::folders::Spot;
+use crate::hits::{self, HitEdit, HitSettings};
 use crate::joints::Crossed;
 use crate::media::Media;
 use crate::peak_meter::PeakMeter;
@@ -49,6 +50,9 @@ const REPEAT_SIZE: f32 = 16.0;
 const CURVE_MARGIN: f32 = 10.0;
 /// Distance à laquelle la souris attrape un point.
 const POINT_REACH: f32 = 9.0;
+
+/// Repère d'un point d'ancrage, en bas d'un clip.
+const ANCHOR_HEIGHT: f32 = 9.0;
 
 const MARK: Color32 = Color32::from_rgb(214, 158, 46);
 /// Distance, en pixels, où un clic droit vise un changement de tempo.
@@ -96,6 +100,8 @@ enum DragKind {
     Repeat,
     FadeIn,
     FadeOut,
+    /// Point d'ancrage de ce rang.
+    Anchor(usize),
 }
 
 struct ClipDrag {
@@ -163,6 +169,7 @@ impl ClipDrag {
         *clip = original.clone();
         match self.kind {
             DragKind::Move | DragKind::Repeat => {}
+            DragKind::Anchor(rank) => clip.move_anchor(rank, place(self.grabbed + moved)),
             DragKind::TrimStart => {
                 // Sans dépasser le début du fichier ni celui de la timeline.
                 let earliest = (original.start - original.offset).max(0.0);
@@ -353,6 +360,12 @@ pub struct Timeline {
     marker_drag: Option<(usize, f64)>,
     level_edit: Option<LevelEdit>,
     stretch_edit: Option<StretchEdit>,
+    hit_edit: Option<(u64, HitEdit)>,
+    hit_settings: HitSettings,
+    /// Instant visé par le clic droit qui a ouvert le menu d'un clip.
+    menu_time: f64,
+    /// Clip dont faire un kit.
+    pub slice: Option<u64>,
     /// Piste à geler ou à dégeler.
     pub freeze: Option<(usize, bool)>,
     pub duplicate: Option<usize>,
@@ -397,6 +410,10 @@ impl Timeline {
             marker_drag: None,
             level_edit: None,
             stretch_edit: None,
+            hit_edit: None,
+            hit_settings: HitSettings::default(),
+            menu_time: 0.0,
+            slice: None,
             freeze: None,
             duplicate: None,
             template: None,
@@ -405,6 +422,11 @@ impl Timeline {
             crossfade: false,
             lanes: Rect::NOTHING,
         }
+    }
+
+    /// Attaques retenues dans les clips, de 0 à 1.
+    pub fn sensitivity(&self) -> f32 {
+        self.hit_settings.sensitivity
     }
 
     /// Cadre la vue sur `duration` secondes.
@@ -742,6 +764,11 @@ impl Timeline {
         }
         if let Some(edit) = self.stretch_edit.take() {
             project.edit_stretch(&self.selected, edit);
+        }
+        match self.hit_edit.take() {
+            Some((id, HitEdit::Slice)) => self.slice = Some(id),
+            Some(edit) => project.edit_hits(edit, &self.selected, self.hit_settings, media),
+            None => {}
         }
         if let Some((id, edit)) = self.take_edit.take()
             && let Some((track, index)) = project.find(id)
@@ -1101,7 +1128,10 @@ impl Timeline {
             let time = self.origin + f64::from(pointer.x - lanes.left()) / self.scale;
             let moved = time - drag.grabbed;
             let map = project.tempo_map();
-            let place = |time: f64| if free { time } else { map.snap(time, None) };
+            // Un point d'ancrage suit la grille où l'on cale les attaques.
+            let anchored = matches!(drag.kind, DragKind::Anchor(_));
+            let step = anchored.then_some(self.hit_settings.grid);
+            let place = |time: f64| if free { time } else { map.snap(time, step) };
             if drag.kind == DragKind::Move {
                 let shift = place(drag.original.start + moved) - drag.original.start;
                 let row = Self::row_at(&self.rows, pointer.y - self.rows_top);
@@ -1821,6 +1851,10 @@ impl Timeline {
         })
     }
 
+    fn pixels(&self, seconds: f64) -> f32 {
+        (seconds * self.scale) as f32
+    }
+
     /// Ce que la souris attrape à cet endroit du clip.
     fn grab_at(&self, rect: Rect, clip: &Clip, pointer: Pos2) -> DragKind {
         if let Some([fade_in, fade_out]) = self.fade_handles(rect, clip) {
@@ -1832,6 +1866,14 @@ impl Timeline {
                 } else {
                     DragKind::FadeOut
                 };
+            }
+        }
+        if pointer.y > rect.bottom() - ANCHOR_HEIGHT - 4.0 {
+            let gap = |time: f64| (rect.left() + self.pixels(time - clip.start) - pointer.x).abs();
+            let near = clip.anchors().map(|(rank, time)| (rank, gap(time)));
+            let near = near.min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((rank, _)) = near.filter(|(_, gap)| *gap <= EDGE_WIDTH) {
+                return DragKind::Anchor(rank);
             }
         }
         if repeat_corner(rect).is_some_and(|corner| corner.contains(pointer)) {
@@ -1872,7 +1914,7 @@ impl Timeline {
             response = response.on_hover_cursor(match self.drag_kind(ui, kind, clip) {
                 DragKind::Move => CursorIcon::Grab,
                 DragKind::TrimStart | DragKind::TrimEnd => CursorIcon::ResizeHorizontal,
-                DragKind::Stretch => CursorIcon::ResizeColumn,
+                DragKind::Stretch | DragKind::Anchor(_) => CursorIcon::ResizeColumn,
                 DragKind::Repeat => CursorIcon::Copy,
                 DragKind::FadeIn | DragKind::FadeOut => CursorIcon::PointingHand,
             });
@@ -1880,6 +1922,11 @@ impl Timeline {
         if !(clip.is_midi() && clip.takes.is_empty()) {
             if response.secondary_clicked() && !self.selected.contains(&clip.id) {
                 self.select(clip.id, false);
+            }
+            if response.secondary_clicked()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                self.menu_time = self.raw_time(lane, pointer.x);
             }
             // Un réglage du gain ne ferme pas le menu.
             Popup::context_menu(&response)
@@ -1889,6 +1936,11 @@ impl Timeline {
                         self.level_edit = level_menu(ui, clip).or(self.level_edit);
                         self.stretch_edit = stretch::menu(ui, clip).or(self.stretch_edit);
                         ui.separator();
+                        ui.menu_button("Attaques, ancrage, à l'envers", |ui| {
+                            let settings = &mut self.hit_settings;
+                            let edit = hits::menu(ui, clip, self.menu_time, settings);
+                            self.hit_edit = edit.map(|edit| (clip.id, edit)).or(self.hit_edit);
+                        });
                         let button = Button::new("Fondu enchaîné").shortcut_text("X");
                         let hint = "Avec les clips voisins, s'ils se touchent. Sa durée se règle ensuite en tirant un des fondus";
                         if ui.add(button).on_hover_text(hint).clicked() {
@@ -1918,7 +1970,7 @@ impl Timeline {
             let crossed = match kind {
                 DragKind::FadeIn | DragKind::TrimStart => Crossed::find(project, clip.id, true),
                 DragKind::FadeOut | DragKind::TrimEnd => Crossed::find(project, clip.id, false),
-                DragKind::Move | DragKind::Stretch | DragKind::Repeat => None,
+                DragKind::Move | DragKind::Stretch | DragKind::Repeat | DragKind::Anchor(_) => None,
             };
             self.drag = Some(ClipDrag {
                 kind,
@@ -1926,6 +1978,7 @@ impl Timeline {
                 copies: Vec::new(),
                 original: clip.clone(),
                 group: project.selected_clips(&self.selected),
+                // Un point d'ancrage va sous la souris, sans garder l'écart.
                 grabbed: self.raw_time(lane, origin.x),
             });
         }
@@ -1991,7 +2044,7 @@ impl Timeline {
             label.push_str(&format!("  {:+.1} dB", clip.gain_db));
         }
         if clip.inverted {
-            label.push_str("  inversé");
+            label.push_str("  phase inversée");
         }
         label.push_str(&clip.stretch_label());
         if !clip.takes.is_empty() {
@@ -2024,6 +2077,7 @@ impl Timeline {
         if clip.is_midi() {
             self.paint_notes(painter, lane, rect, clip, color);
         } else {
+            self.paint_hits(ui, painter, lane, rect, (clip, media));
             self.paint_fades(ui, painter, lane, rect, clip);
         }
         if ui.rect_contains_pointer(rect.intersect(lane))
@@ -2056,6 +2110,39 @@ impl Timeline {
             }
         }
         painter.add(Shape::mesh(mesh));
+    }
+
+    /// Attaques du son, si on les demande, et points d'ancrage.
+    fn paint_hits(
+        &self,
+        ui: &Ui,
+        painter: &Painter,
+        lane: Rect,
+        rect: Rect,
+        (clip, media): (&Clip, &Media),
+    ) {
+        let body = rect.with_min_y(rect.top() + CLIP_HEADER);
+        let painter = painter.with_clip_rect(body.intersect(lane));
+        if self.hit_settings.shown && self.selected.contains(&clip.id) {
+            let line = Stroke::new(1.0, ui.visuals().warn_fg_color.gamma_multiply(0.8));
+            for hit in clip.hits(media, self.hit_settings.sensitivity) {
+                painter.vline(self.x(lane, hit.time), body.y_range(), line);
+            }
+        }
+        let color = ui.visuals().strong_text_color();
+        for (_, time) in clip.anchors() {
+            let (x, bottom) = (self.x(lane, time), body.bottom());
+            painter.vline(
+                x,
+                body.y_range(),
+                Stroke::new(1.0, color.gamma_multiply(0.5)),
+            );
+            let half = ANCHOR_HEIGHT * 0.6;
+            let tip = pos2(x, bottom - ANCHOR_HEIGHT);
+            let base = [pos2(x + half, bottom - 1.0), pos2(x - half, bottom - 1.0)];
+            let triangle = vec![tip, base[0], base[1]];
+            painter.add(Shape::convex_polygon(triangle, color, Stroke::NONE));
+        }
     }
 
     /// Courbe des fondus, et poignées si la souris est sur le clip.
@@ -2099,9 +2186,8 @@ impl Timeline {
         color: Color32,
     ) {
         // Tant que le son étiré n'est pas prêt, on dessine celui d'origine à sa place.
-        let ready = media.of_clip(clip).map(|audio| (audio, 1.0));
-        let original = || Some((media.get(&clip.source)?, 1.0 / clip.stretch.ratio));
-        let Some((audio, speed)) = ready.or_else(original) else {
+        let ready = media.of_clip(clip);
+        let Some(audio) = ready.or_else(|| media.get(&clip.source)) else {
             return;
         };
         let body = rect.with_min_y(rect.top() + CLIP_HEADER).shrink(2.0);
@@ -2109,12 +2195,25 @@ impl Timeline {
         if !visible.is_positive() {
             return;
         }
-        let rate = f64::from(audio.sample_rate) * speed;
+        let rate = f64::from(audio.sample_rate);
         let time_at = |x: f32| self.raw_time(lane, x) - clip.start;
-        let frame_at = |x: f32| ((time_at(x) + clip.offset) * rate) as usize;
+        let frame_at = |x: f32| {
+            let time = time_at(x) + clip.offset;
+            let time = match ready {
+                Some(_) => time,
+                None => clip.stretch.origin(time),
+            };
+            (time * rate) as usize
+        };
+        // À l'envers, la fin du fichier vient d'abord.
+        let frames = |from: f32, to: f32| {
+            let (from, to) = (frame_at(from), frame_at(to));
+            from.min(to)..from.max(to)
+        };
         let y = |sample: f32| body.center().y - sample.clamp(-1.0, 1.0) * body.height() / 2.0;
 
-        let shown = frame_at(visible.left().floor())..frame_at(visible.right().ceil() + 1.0) + 1;
+        let shown = frames(visible.left().floor(), visible.right().ceil() + 1.0);
+        let shown = shown.start..shown.end + 1;
         let view = audio.view(shown, rate / self.scale, painter.ctx());
         let mut mesh = Mesh::default();
         for column in visible.left().floor() as i32..visible.right().ceil() as i32 {
@@ -2123,9 +2222,9 @@ impl Timeline {
                 // La prise n'a pas encore commencé.
                 continue;
             }
-            let from = frame_at(x);
-            let to = frame_at(x + 1.0).max(from + 1);
-            if let Some(extent) = view.extent(from..to) {
+            let column = frames(x, x + 1.0);
+            let column = column.start..column.end.max(column.start + 1);
+            if let Some(extent) = view.extent(column) {
                 let gain = clip.fade_gain(time_at(x + 0.5)) * clip.gain();
                 let (high, low) = (y(extent.max * gain), y(extent.min * gain));
                 let (top, bottom) = (high.min(low), high.max(low));
@@ -2342,6 +2441,7 @@ mod tests {
 
     use crate::media::LoadedAudio;
     use crate::project::tests::{clip, project};
+    use crate::snapshot::Snapshot;
     use crate::takes::Version;
     use daw_core::AudioClip;
     use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
@@ -2363,6 +2463,9 @@ mod tests {
         plugins: Plugins,
         lanes: Rect,
         clock: f64,
+        snapshot: Snapshot,
+        /// Textes de la dernière image, et leur place.
+        texts: Vec<(String, Pos2)>,
     }
 
     impl Harness {
@@ -2383,6 +2486,8 @@ mod tests {
                 ],
                 lanes: Rect::NOTHING,
                 clock: 0.0,
+                snapshot: Snapshot::new(),
+                texts: Vec::new(),
             };
             harness.timeline.scale = 100.0;
             harness.frame(Vec::new(), Modifiers::NONE);
@@ -2414,8 +2519,62 @@ mod tests {
                 );
                 seek = shown.or(seek);
             });
-            output.drop_without_applying_deltas();
+            let texts = output.shapes.iter().filter_map(|clipped| {
+                let Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let middle = text.pos + text.galley.size() / 2.0;
+                Some((text.galley.text().to_owned(), middle))
+            });
+            self.texts = texts.collect();
+            self.snapshot.take(&self.ctx, output, None);
             seek
+        }
+
+        /// Écrit la prochaine image, si on l'a demandé.
+        fn picture(&mut self, name: &str) {
+            let ctx = self.ctx.clone();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1_000.0, 500.0))),
+                time: Some(self.clock),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                self.timeline.show(
+                    ui,
+                    &mut self.project,
+                    &self.media,
+                    &self.meters,
+                    &self.plugins,
+                    &mut None,
+                    STOPPED,
+                );
+            });
+            self.snapshot.take(&self.ctx, output, Some(name));
+        }
+
+        fn click(&mut self, pos: Pos2, button: PointerButton) {
+            for pressed in [true, false] {
+                let event = Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                self.frame(vec![Event::PointerMoved(pos), event], Modifiers::NONE);
+            }
+            for _ in 0..4 {
+                self.frame(Vec::new(), Modifiers::NONE);
+            }
+        }
+
+        /// Clique sur un texte affiché.
+        fn press(&mut self, name: &str) {
+            let found = self.texts.iter().find(|(text, _)| text.starts_with(name));
+            let at = found
+                .unwrap_or_else(|| panic!("{name} absent de {:?}", self.texts))
+                .1;
+            self.click(at, PointerButton::Primary);
         }
 
         /// Appuie en `from`, glisse jusqu'à `to` en plusieurs images, relâche.
@@ -2537,6 +2696,44 @@ mod tests {
         let clip = harness.clip(1).1;
         close(clip.length, 3.0);
         close(clip.stretch.ratio, 1.5);
+    }
+
+    #[test]
+    fn the_hits_of_a_clip_are_set_on_the_grid_from_its_menu() {
+        let mut harness = Harness::new();
+        // Deux coups joués en retard, à 0,54 et 1,05 s.
+        let mut sound = vec![0.0; 96_000];
+        for start in [25_920, 50_400] {
+            for index in 0..6_000 {
+                let wave = (index as f32 * 0.3).sin();
+                sound[start + index] = 0.8 * wave * (-(index as f32) / 1_500.0).exp();
+            }
+        }
+        let audio = LoadedAudio::in_memory(AudioClip::mono(sound), 48_000);
+        harness.media.insert(Path::new("clip.wav"), audio);
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let on_clip = harness.lanes.min + vec2(54.0, 60.0);
+        harness.click(on_clip, PointerButton::Secondary);
+        harness.press("Attaques, ancrage");
+        harness.press("Montrer les attaques");
+        harness.picture("attaques");
+        harness.press("Caler sur la grille");
+        let anchors: Vec<_> = harness.clip(1).1.anchors().map(|(_, time)| time).collect();
+        assert_eq!(anchors.len(), 2, "{anchors:?}");
+        close(anchors[0], 0.5);
+        close(anchors[1], 1.0);
+        // L'autre clip, non choisi, n'a pas bougé.
+        assert!(harness.clip(2).1.stretch.is_default());
+
+        // Le repère se tire, en bas du clip.
+        harness.click(pos2(600.0, 450.0), PointerButton::Primary);
+        let height = harness.timeline.rows[0].height;
+        let low = height - 10.0;
+        harness.gesture((0.5, low), (0.75, low), Modifiers::NONE);
+        harness.picture("ancrage");
+        let (_, clip) = harness.clip(1);
+        close(clip.anchors().next().unwrap().1, 0.75);
+        assert_eq!((clip.start, clip.length), (0.0, 2.0));
     }
 
     #[test]

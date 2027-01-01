@@ -14,6 +14,10 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Durée et hauteur** : dans le même menu, étirer un clip sans changer sa hauteur, ou le
   transposer sans changer sa durée. « Suivre le tempo » le garde calé sur les mesures ;
   indiquez le tempo d'une boucle, elle s'ajuste au projet.
+- **Clips audio en détail** : toujours dans ce menu, « Attaques, ancrage, à l'envers ».
+  Rustudio repère les coups et les débuts de notes, puis les cale sur la grille, scinde le
+  clip ou l'envoie en morceaux dans un kit. Un point d'ancrage, tiré en bas du clip, étire le
+  son autour de lui seulement.
 - **Organisation** : clic droit sur le nom d'une piste pour choisir sa couleur, la dupliquer
   avec ses effets et ses plugins, ou la ranger dans un dossier. Un dossier se replie, se
   déplace d'un bloc, et a son muet et son solo.
@@ -161,6 +165,7 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | X | Fondu enchaîné entre les clips audio voisins |
 | Ctrl+D | Dupliquer |
 | Ctrl en tirant la fin d'un clip audio | L'étirer au lieu de le rogner |
+| Alt en tirant un clip ou un point d'ancrage | Sans la grille |
 | Suppr | Supprimer |
 | Ctrl+Z / Ctrl+Y | Annuler / rétablir |
 | Ctrl+S / Ctrl+O / Ctrl+N | Enregistrer / ouvrir / nouveau projet |

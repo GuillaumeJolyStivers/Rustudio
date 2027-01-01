@@ -45,6 +45,7 @@
 | 39. Échantillonneur et arpégiateur | Couches selon la force, boucle à bords tirés sur le dessin du son, enveloppe et nuance par son ; un dossier de notes devient un instrument d'après le nom des fichiers. 64 voix, contre 32. Arpégiateur calé sur la mesure pour tout instrument, plugins compris : sept ordres, quatre octaves, swing, accents dessinés, touches retenues ; il égrène le clavier comme les clips, et s'y écrit note par note |
 | 40. Mixage et finition | Bus envoyés dans d'autres bus, en sortie comme en départ, jusqu'à quatre à la suite ; un choix qui formerait un cercle est grisé. Limiteur en crête vraie. Fenêtre « Analyse » : spectre du centre et des côtés, corrélation stéréo, et morceau de référence écouté à la place du mixage, au même niveau. Export en MP3, AAC, Ogg Vorbis et Opus en plus de WAV et FLAC : chaque fichier est relu une fois écrit, et refait plus bas s'il dépasse -1 dB en crête vraie. ffmpeg, qui mesure à part, confirme ce plafond pour les neuf formats |
 | Mise à jour en un clic | Avant l'étape 41 : la nouvelle version se télécharge et s'installe depuis Rustudio, sans repasser par l'installateur, puis se rouvre sur le même projet. Empreinte vérifiée, annulation possible, ancienne version remise en cas d'échec. Essayé en entier sous Windows ; reste à valider : un vrai Mac et un vrai paquet Debian |
+| 41. Clips audio en détail | Lecture à l'envers. Attaques repérées au chargement, avec une sensibilité au choix : le clip se cale sur la grille, plus ou moins fort, se scinde ou devient un kit avec les notes qui refont son rythme. Points d'ancrage à poser et à tirer sur le clip : le son s'étire entre eux, les bords ne bougent pas. Une batterie jouée à la main, avec jusqu'à 35 ms d'écart, garde ses huit coups, chacun à moins d'une milliseconde de la grille |
 
 ## À valider avec du vrai matériel
 
@@ -74,7 +75,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
-| 41. Clips audio en détail | Lecture à l'envers ; attaques repérées, pour scinder ou caler sur la grille ; points d'ancrage qui étirent une partie du clip ; clip découpé envoyé dans un kit | Une batterie jouée à la main se cale sur la grille sans doubler ses coups |
 | 42. Voix | Accordeur sur l'entrée ; hauteur d'une voix affichée note par note, corrigée à la main ou vers la gamme du projet ; volume dessiné sur le clip | Une phrase chantée se corrige note par note, et les notes intactes restent telles quelles |
 | 43. Plusieurs cœurs | Pistes et bus répartis entre plusieurs threads audio, sans verrou ni allocation ; charge affichée par piste | Un projet trop lourd pour un cœur joue sans coupure, avec le même son qu'à l'export |
 | **Version 0.8 : matériel et solidité** | | |
@@ -96,8 +96,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
   mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
   callback, avec une version par octave pour ne pas siffler dans l'aigu.
-- **Étape 41** : les points d'ancrage changent le calcul de l'étirement. Le faire avant
-  l'étape 42, qui s'en sert.
 - **Étape 43** : la plus risquée. Elle commence par une mesure : si les grands projets tiennent
   déjà sur un cœur, elle passe après la version 0.8.
 - **Étape 44** : une bonne part ne se valide qu'avec un vrai contrôleur et un vrai synthétiseur.
@@ -320,6 +318,14 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 - Un fondu enchaîné n'est pas enregistré à part : deux clips se chevauchent, et leurs fondus
   durent autant (`joints.rs`). Il prend le son au-delà de la jonction, d'un seul côté s'il
   le faut. Deux moitiés d'un clip coupé n'en reçoivent pas : le niveau y ferait une bosse.
+- Les attaques viennent toujours du fichier tel quel (`LoadedAudio::attacks`), puis sont
+  placées par `Stretch::place` : étirer un clip ne change pas ce qui est repéré.
+- Un son est ancré, étiré, transposé, puis retourné (`Shape`). Retourner d'abord abîmerait les
+  attaques. Les points d'ancrage sont donc comptés à l'endroit ; `Clip::forward` remet un clip
+  à l'endroit le temps d'un calcul.
+- Caler un clip fixe ses deux bords : ce qui l'entoure, et les autres clips du même fichier,
+  ne bougent pas. Une seule attaque par trait de grille, sinon deux coups n'en feraient qu'un.
+- Une coupe sur une attaque passe 3 ms avant elle : le court fondu d'un bord l'adoucirait.
 - L'écoute du volet de fichiers est une voix du moteur hors du projet (`daw-core/preview.rs`) :
   toujours en mémoire, après les effets du mixage général, avant son volume et le limiteur.
   L'export ne la connaît pas. Une boucle déduit sa place de l'instant du projet, à chaque bloc : elle

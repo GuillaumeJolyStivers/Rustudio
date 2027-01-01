@@ -38,7 +38,7 @@ fn follows(left: &Clip, right: &Clip) -> bool {
 /// Vrai si `right` joue la suite exacte de `left` : il n'y a rien à fondre.
 fn continues(left: &Clip, right: &Clip) -> bool {
     let drift = (right.offset - left.offset) - (right.start - left.start);
-    (&left.source, left.stretch, left.gain()) == (&right.source, right.stretch, right.gain())
+    (&left.source, &left.stretch, left.gain()) == (&right.source, &right.stretch, right.gain())
         && drift.abs() < 1.0e-4
 }
 

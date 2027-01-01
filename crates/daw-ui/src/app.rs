@@ -40,7 +40,7 @@ use crate::reference::Reference;
 use crate::settings::{Settings, preset_folder, recovery_folder, sound_folder, template_folder};
 use crate::sound_tools::only_effects;
 use crate::strip::{self, volume};
-use crate::sync::{EngineSync, full_setup};
+use crate::sync::{EngineSync, full_setup, part_setup};
 use crate::takes::{Looped, passes};
 use crate::taps::Taps;
 use crate::templates::{Kind, Templates};
@@ -104,6 +104,14 @@ struct Sampling {
     /// Nom de la piste qui le recevra ; `None` : une nouvelle boîte à rythme.
     track: Option<String>,
     key: Option<u8>,
+    result: Receiver<Result<(), String>>,
+}
+
+/// Parts d'un clip en train d'être écrites, pour en faire un kit.
+struct Slicing {
+    clip: u64,
+    parts: Vec<Clip>,
+    files: Vec<PathBuf>,
     result: Receiver<Result<(), String>>,
 }
 
@@ -313,6 +321,7 @@ pub struct App {
     freezing: Option<Freezing>,
     creator: Creator,
     sampling: Option<Sampling>,
+    slicing: Option<Slicing>,
     collecting: Option<Collecting>,
     /// Question « enregistrer avant de… ? » affichée.
     confirm: Option<Leave>,
@@ -377,6 +386,7 @@ impl App {
             freezing: None,
             creator: Creator::new(sound_folder()),
             sampling: None,
+            slicing: None,
             collecting: None,
             confirm: None,
             recovery: None,
@@ -945,6 +955,7 @@ impl App {
         if self.collecting.is_some()
             || self.freezing.is_some()
             || self.sampling.is_some()
+            || self.slicing.is_some()
             || self.export.is_some()
             || self.media.pending() > 0
         {
@@ -1893,6 +1904,87 @@ impl App {
             result,
         });
         Ok(())
+    }
+
+    /// Écrit les coups d'un clip à côté du projet, sur un thread de travail.
+    fn start_slicing(&mut self, ctx: &Context, id: u64) -> Result<(), String> {
+        if self.slicing.is_some() {
+            return Err("Attendez la fin du découpage en cours.".to_owned());
+        }
+        if self.document.path().is_none() && !self.save(false) {
+            return Err("Enregistrez d'abord le projet : les sons vont à côté.".to_owned());
+        }
+        let project = &self.document.project;
+        let found = project.find(id);
+        let Some(clip) = found.map(|(track, clip)| &project.tracks[track].clips[clip]) else {
+            return Ok(());
+        };
+        let Some(audio) = self.media.of_clip(clip) else {
+            return Err("Ce clip n'est pas encore prêt.".to_owned());
+        };
+        if project.tracks.len() >= MAX_TRACKS {
+            return Err("Il n'y a plus de place pour une piste.".to_owned());
+        }
+        let parts = clip.slices(clip.hits(&self.media, self.timeline.sensitivity()));
+        let folder = self.document.path().and_then(Path::parent);
+        let folder = folder.unwrap_or(Path::new("")).join(SAMPLE_FOLDER);
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        let name = clip.source.file_stem().unwrap_or_default();
+        let name = format!("{} coup", name.to_string_lossy());
+        let mut files: Vec<PathBuf> = Vec::new();
+        for _ in &parts {
+            files.push(take_path(&folder, &name, |path| {
+                files.iter().any(|file| file == path)
+            }));
+        }
+        let setups = parts.iter().map(|part| part_setup(part, audio));
+        let jobs: Vec<_> = files.iter().cloned().zip(setups).collect();
+        let sample_rate = audio.sample_rate;
+        let (sender, result) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut jobs = jobs.into_iter();
+            let result = jobs.try_for_each(|(path, setup)| bounce_wav(&path, sample_rate, setup));
+            // Le récepteur a disparu si l'application se ferme.
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+            ctx.request_repaint();
+        });
+        self.slicing = Some(Slicing {
+            clip: id,
+            parts,
+            files,
+            result,
+        });
+        Ok(())
+    }
+
+    /// Remplace le clip par son kit, une fois les coups écrits.
+    fn finish_slicing(&mut self) {
+        let Some(slicing) = &self.slicing else {
+            return;
+        };
+        let result = match slicing.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("l'écriture s'est arrêtée".to_owned()),
+        };
+        let Some(slicing) = self.slicing.take() else {
+            return;
+        };
+        if let Err(error) = result {
+            self.fail(format!("Découpage impossible : {error}."));
+            return;
+        }
+        let project = &mut self.document.project;
+        match project.slice_to_kit(slicing.clip, slicing.files, &slicing.parts) {
+            Some(clip) => {
+                self.timeline.opened = Some(clip);
+                let count = slicing.parts.len();
+                let text = format!("{count} coups dans un kit, à la place du clip.");
+                self.notice = Some(Notice::Info(text));
+            }
+            None => self.fail("Ce clip n'existe plus.".to_owned()),
+        }
     }
 
     /// Pose l'échantillon rendu sur sa case.
@@ -3110,6 +3202,7 @@ impl eframe::App for App {
 
         let status = self.poll_engine();
         self.finish_sampling(status.playhead);
+        self.finish_slicing();
         self.follow_recording(status.playhead);
         self.resume_position(status.has_content);
         let shortcut = self.shortcuts(&ctx, status);
@@ -3191,6 +3284,11 @@ impl eframe::App for App {
         self.drag_sound(ui, central);
         if let Some(clip) = self.timeline.opened.take() {
             self.piano.open(clip);
+        }
+        if let Some(clip) = self.timeline.slice.take()
+            && let Err(error) = self.start_slicing(&ctx, clip)
+        {
+            self.fail(error);
         }
         match self.timeline.freeze.take() {
             Some((track, true)) => {

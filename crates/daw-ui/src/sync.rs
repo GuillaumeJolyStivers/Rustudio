@@ -7,12 +7,12 @@ use std::sync::Arc;
 use daw_core::effects::EffectSettings;
 use daw_core::{
     ArpSettings, Automation, AutomationLane, Command, LimiterSettings, MAX_BUSES, MAX_TRACKS,
-    Playlist, SideOutputs, Space, Strip, TempoMap,
+    Playlist, Region, SideOutputs, Space, Strip, TempoMap,
 };
 
 use crate::automation;
 use crate::kit::Pad;
-use crate::media::Media;
+use crate::media::{LoadedAudio, Media};
 use crate::project::{Bus, Clip, MasterStrip, Project, Track, fader_gain};
 use daw_core::sound::{SOURCES, Sound, SoundPlayer};
 
@@ -291,6 +291,18 @@ impl EngineSync {
         }
         Ok(())
     }
+}
+
+/// Commandes qui jouent ce seul clip dès le début, sans sa piste.
+pub fn part_setup(clip: &Clip, audio: &LoadedAudio) -> Vec<Command> {
+    let region = Region {
+        start: 0,
+        ..clip.region(audio)
+    };
+    vec![Command::SetPlaylist {
+        track: 0,
+        playlist: Some(Arc::new(Playlist::new(vec![region]))),
+    }]
 }
 
 /// Toutes les commandes décrivant le projet, pour un rendu hors ligne. Sans la

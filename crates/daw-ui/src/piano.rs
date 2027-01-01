@@ -48,7 +48,7 @@ const MIN_LINE_SPACING: f64 = 8.0;
 const MIN_SCALE: f64 = 5.0;
 const MAX_SCALE: f64 = 5_000.0;
 /// Pas de la grille, en temps.
-const GRIDS: [(f64, &str); 8] = [
+pub const GRIDS: [(f64, &str); 8] = [
     (4.0, "1/1"),
     (2.0, "1/2"),
     (1.0, "1/4"),

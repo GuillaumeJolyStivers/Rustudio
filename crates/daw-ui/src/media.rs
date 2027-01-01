@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use daw_core::sound::SOURCES;
 use daw_core::{AudioClip, Drum};
-use daw_io::{Shape, load_shaped};
+use daw_io::{Attack, AttackFinder, Shape, load_shaped};
 use eframe::egui::Context;
 
 use crate::detail::{Detail, Window};
@@ -26,15 +26,18 @@ pub struct LoadedAudio {
     pub clip: Arc<AudioClip>,
     waveform: Waveform,
     detail: Detail,
+    /// Dans l'ordre.
+    pub attacks: Vec<Attack>,
     pub sample_rate: u32,
 }
 
 impl LoadedAudio {
-    fn new(clip: AudioClip, waveform: Waveform, sample_rate: u32) -> Self {
+    fn new(clip: AudioClip, waveform: Waveform, attacks: Vec<Attack>, sample_rate: u32) -> Self {
         Self {
             clip: Arc::new(clip),
             waveform,
             detail: Detail::default(),
+            attacks,
             sample_rate,
         }
     }
@@ -44,7 +47,9 @@ impl LoadedAudio {
         let mut waveform = WaveformBuilder::new();
         let (left, right) = clip.samples().unwrap();
         waveform.push(left, right);
-        Self::new(clip, waveform.finish(), sample_rate)
+        let mut finder = AttackFinder::new(sample_rate);
+        finder.push(left, right);
+        Self::new(clip, waveform.finish(), finder.finish(), sample_rate)
     }
 
     /// Prépare le dessin de `frames` à raison de `step` échantillons par colonne.
@@ -160,7 +165,7 @@ impl Media {
     pub fn prepare_shapes<'a>(&mut self, clips: impl Iterator<Item = &'a Clip>) {
         let mut used = HashSet::new();
         for (path, shape) in clips.flat_map(Clip::sounds) {
-            if !shape.is_plain() && used.insert((path, shape)) {
+            if !shape.is_plain() && used.insert((path, shape.clone())) {
                 self.prepare_file(path);
                 if let Some(variants) = self.sources.get_mut(path)
                     && !variants.iter().any(|(known, _)| *known == shape)
@@ -172,7 +177,7 @@ impl Media {
         for (path, variants) in &mut self.sources {
             if variants.len() > 1 {
                 variants.retain(|(shape, _)| {
-                    shape.is_plain() || used.contains(&(path.as_path(), *shape))
+                    shape.is_plain() || used.contains(&(path.as_path(), shape.clone()))
                 });
             }
         }
@@ -234,12 +239,12 @@ impl Media {
         self.sources.clear();
     }
 
-    fn source(&self, path: &Path, shape: Shape) -> Option<&Source> {
+    fn source(&self, path: &Path, shape: &Shape) -> Option<&Source> {
         let mut variants = self.sources.get(path)?.iter();
-        variants.find(|(known, _)| *known == shape).map(|(_, s)| s)
+        variants.find(|(known, _)| known == shape).map(|(_, s)| s)
     }
 
-    fn variant(&self, path: &Path, shape: Shape) -> Option<&LoadedAudio> {
+    fn variant(&self, path: &Path, shape: &Shape) -> Option<&LoadedAudio> {
         match self.source(path, shape) {
             Some(Source::Ready(audio)) => Some(audio),
             _ => None,
@@ -248,18 +253,18 @@ impl Media {
 
     /// Le fichier tel quel.
     pub fn get(&self, path: &Path) -> Option<&LoadedAudio> {
-        self.variant(path, Shape::default())
+        self.variant(path, &Shape::default())
     }
 
     /// Le son que joue un clip audio, à sa durée et à sa hauteur.
     pub fn of_clip(&self, clip: &Clip) -> Option<&LoadedAudio> {
-        self.variant(&clip.source, clip.stretch.shape())
+        self.variant(&clip.source, &clip.stretch.shape())
     }
 
     /// Durée du fichier d'un clip, une fois étiré.
     pub fn sound_of(&self, clip: &Clip) -> Option<f64> {
         let audio = self.get(&clip.source)?;
-        Some(audio.duration() * clip.stretch.ratio)
+        Some(clip.stretch.lasting(audio.duration()))
     }
 
     /// Vrai si seul l'étirement du clip manque encore.
@@ -269,7 +274,7 @@ impl Media {
             && !shape.is_plain()
             && self.get(&clip.source).is_some()
             && !matches!(
-                self.source(&clip.source, shape),
+                self.source(&clip.source, &shape),
                 Some(Source::Ready(_) | Source::Failed)
             )
     }
@@ -330,7 +335,8 @@ impl Media {
         queued.sort_by_key(|(_, (shape, _))| !shape.is_plain());
         for (path, (shape, source)) in queued {
             if workers < MAX_WORKERS {
-                *source = Source::Loading(spawn_decoder(path, self.sample_rate, *shape, ctx));
+                *source =
+                    Source::Loading(spawn_decoder(path, self.sample_rate, shape.clone(), ctx));
                 workers += 1;
             }
         }
@@ -358,8 +364,10 @@ fn spawn_decoder(path: &Path, sample_rate: u32, shape: Shape, ctx: &Context) -> 
     let (path, ctx) = (path.to_owned(), ctx.clone());
     std::thread::spawn(move || {
         let mut waveform = WaveformBuilder::new();
+        let mut finder = AttackFinder::new(sample_rate);
         let loaded = load_shaped(&path, sample_rate, shape, &mut |left, right| {
             waveform.push(left, right);
+            finder.push(left, right);
             if stop.load(Ordering::Relaxed) {
                 ControlFlow::Break(())
             } else {
@@ -367,7 +375,7 @@ fn spawn_decoder(path: &Path, sample_rate: u32, shape: Shape, ctx: &Context) -> 
             }
         });
         let loaded = loaded
-            .map(|clip| LoadedAudio::new(clip, waveform.finish(), sample_rate))
+            .map(|clip| LoadedAudio::new(clip, waveform.finish(), finder.finish(), sample_rate))
             .map_err(|error| error.to_string());
         // Le récepteur a disparu si le projet a été fermé entre-temps.
         let _ = sender.send(loaded);

@@ -4,14 +4,14 @@
 //! Dans un clip, toutes les durées sont celles du son étiré, donc de la timeline.
 
 use daw_core::{MAX_TEMPO, MIN_TEMPO, TempoMap};
-use daw_io::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape};
+use daw_io::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape, Warp, WarpPoint};
 use eframe::egui::{DragValue, Ui};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::project::{Clip, MIN_CLIP_SECONDS, Project, Selection};
 
-/// Changement de durée et de hauteur d'un son.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Ce qui change un son : points d'ancrage, durée, hauteur, puis sens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stretch {
     /// Durée obtenue sur durée d'origine.
     pub ratio: f64,
@@ -21,6 +21,27 @@ pub struct Stretch {
     /// Tempo du son d'origine, s'il doit suivre celui du projet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tempo: Option<f64>,
+    /// Durée du fichier, s'il est lu de la fin au début.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversed: Option<f64>,
+    /// Points d'ancrage, comptés dans le son à l'endroit.
+    #[serde(
+        default,
+        rename = "anchors",
+        skip_serializing_if = "Warp::is_empty",
+        serialize_with = "write_warp",
+        deserialize_with = "read_warp"
+    )]
+    pub warp: Warp,
+}
+
+fn write_warp<S: Serializer>(warp: &Warp, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(warp.points())
+}
+
+fn read_warp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Warp, D::Error> {
+    let points = Vec::<WarpPoint>::deserialize(deserializer)?;
+    Ok(Warp::new(&points))
 }
 
 impl Default for Stretch {
@@ -29,6 +50,8 @@ impl Default for Stretch {
             ratio: 1.0,
             semitones: 0.0,
             tempo: None,
+            reversed: None,
+            warp: Warp::default(),
         }
     }
 }
@@ -41,15 +64,39 @@ impl Stretch {
     /// Ce que le décodeur doit calculer.
     pub fn shape(&self) -> Shape {
         Shape::new(self.ratio, self.semitones)
+            .reversed(self.reversed.is_some())
+            .with_warp(self.warp.clone())
+    }
+
+    /// Place d'un instant du fichier dans le son obtenu.
+    pub fn place(&self, time: f64) -> f64 {
+        let place = self.lasting(time);
+        self.reversed
+            .map_or(place, |length| self.lasting(length) - place)
+    }
+
+    /// Instant du fichier entendu à `time` dans le son obtenu.
+    pub fn origin(&self, time: f64) -> f64 {
+        let end = self.reversed.map(|length| self.lasting(length));
+        let time = end.map_or(time, |end| end - time);
+        self.warp.origin(time / self.ratio)
+    }
+
+    /// Durée obtenue pour `seconds` du fichier.
+    pub fn lasting(&self, seconds: f64) -> f64 {
+        self.warp.place(seconds) * self.ratio
     }
 
     pub fn sanitized(self) -> Self {
         let tempo = self.tempo.filter(|tempo| tempo.is_finite());
+        let length = self.reversed.filter(|length| length.is_finite());
         Self {
             ratio: self.ratio.clamp(MIN_STRETCH, MAX_STRETCH),
             semitones: self.semitones.clamp(-MAX_SEMITONES, MAX_SEMITONES),
             // Un son étiré à l'extrême peut sortir des tempos d'un projet.
             tempo: tempo.map(|tempo| tempo.clamp(1.0, 10.0 * f64::from(MAX_TEMPO))),
+            reversed: length.map(|length| length.max(0.0)),
+            warp: self.warp,
         }
     }
 
@@ -95,13 +142,13 @@ impl Clip {
         if self.is_midi() {
             return;
         }
-        let fresh = change(self.stretch);
+        let fresh = change(self.stretch.clone());
         let factor = fresh.ratio / self.stretch.ratio;
         // Instants de chaque fichier comptés depuis le début du clip, le temps du calcul.
         let origin = self.takes.get(self.take).map_or(0.0, |take| take.origin);
         let base = self.offset - origin;
         for take in &mut self.takes {
-            let fresh = change(take.stretch);
+            let fresh = change(take.stretch.clone());
             let factor = fresh.ratio / take.stretch.ratio;
             take.origin = (base + take.origin) * factor - start;
             take.stretch = fresh;
@@ -118,7 +165,7 @@ impl Clip {
     /// Place le début du clip à `start`. Un son qui suit le tempo prend celui de là-bas.
     pub fn follow(&mut self, start: f64, map: &TempoMap) {
         let tempo = tempo_at(map, start);
-        if self.stretch.at(tempo) == self.stretch {
+        if self.stretch.clone().at(tempo) == self.stretch {
             self.start = start;
         } else {
             self.reshape(start, |stretch| stretch.at(tempo));
@@ -152,13 +199,23 @@ impl Clip {
                 ..stretch
             }
             .at(project),
-            StretchEdit::Reset => Stretch::default(),
+            StretchEdit::Reset => Stretch {
+                reversed: stretch.reversed,
+                warp: stretch.warp,
+                ..Stretch::default()
+            },
         });
     }
 
     /// Changement de durée et de hauteur, à lire sur le clip. Vide s'il n'y en a pas.
     pub fn stretch_label(&self) -> String {
         let mut label = String::new();
+        if self.stretch.reversed.is_some() {
+            label.push_str("  à l'envers");
+        }
+        if !self.stretch.warp.is_empty() {
+            label.push_str("  ancré");
+        }
         let percent = (self.stretch.ratio * 100.0).round();
         if percent != 100.0 {
             label.push_str(&format!("  {percent} %"));
@@ -189,7 +246,7 @@ impl Project {
 /// Durée et hauteur d'un clip audio. Le réglage vaut pour tous les clips choisis.
 pub fn menu(ui: &mut Ui, clip: &Clip) -> Option<StretchEdit> {
     let mut edit = None;
-    let stretch = clip.stretch;
+    let stretch = &clip.stretch;
     ui.separator();
     ui.horizontal(|ui| {
         ui.label("Durée");
@@ -247,14 +304,15 @@ pub fn menu(ui: &mut Ui, clip: &Clip) -> Option<StretchEdit> {
             }
         });
     }
-    if !stretch.is_default() && ui.button("Son d'origine").clicked() {
+    let changed = (stretch.ratio, stretch.semitones, stretch.tempo) != (1.0, 0.0, None);
+    if changed && ui.button("Durée et hauteur d'origine").clicked() {
         edit = Some(StretchEdit::Reset);
     }
     edit
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::media::Media;
     use crate::project::tests::{clip, project};
@@ -289,7 +347,7 @@ mod tests {
         writer.finalize().unwrap();
     }
 
-    fn load(media: &mut Media, project: &Project) {
+    pub fn load(media: &mut Media, project: &Project) {
         media.set_sample_rate(48_000);
         media.prepare_shapes(project.clips());
         for path in project.files() {
@@ -301,7 +359,7 @@ mod tests {
         }
     }
 
-    fn sound(project: &Project, media: &Media) -> Vec<f32> {
+    pub fn sound(project: &Project, media: &Media) -> Vec<f32> {
         let playlist = Playlist::new(project.tracks[0].regions(media));
         let setup = [Command::SetPlaylist {
             track: 0,
@@ -317,7 +375,7 @@ mod tests {
     }
 
     /// Débuts des coups, en secondes.
-    fn hits(sound: &[f32]) -> Vec<f64> {
+    pub fn hits(sound: &[f32]) -> Vec<f64> {
         let mut found: Vec<f64> = Vec::new();
         for (frame, sample) in sound.iter().enumerate() {
             let time = frame as f64 / 48_000.0;

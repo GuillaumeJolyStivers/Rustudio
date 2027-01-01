@@ -182,14 +182,24 @@ fn a_file_is_loaded_longer_and_higher() {
         })
         .collect();
     let file = TempFile::new("etire.wav", &wav(44_100, 2, &samples));
+    let reversed = load_shaped(
+        &file.0,
+        44_100,
+        Shape::default().reversed(true),
+        &mut |_, _| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    let (left, right) = reversed.samples().unwrap();
+    assert_eq!(left.len(), 44_100);
+    for (frame, pair) in samples.as_chunks::<2>().0.iter().rev().enumerate() {
+        assert!((left[frame] - f32::from(pair[0]) / 32_768.0).abs() < 1.0e-4);
+        assert!((right[frame] - f32::from(pair[1]) / 32_768.0).abs() < 1.0e-4);
+    }
     for (stretch, semitones, pitch) in [(1.5, 0.0, 300.0), (1.0, 12.0, 600.0), (0.8, -5.0, 224.7)] {
         let shape = Shape::new(stretch, semitones);
-        let clip = load_shaped(
-            &file.0,
-            48_000,
-            shape,
-            &mut |_, _| ControlFlow::Continue(()),
-        )
+        let clip = load_shaped(&file.0, 48_000, shape.clone(), &mut |_, _| {
+            ControlFlow::Continue(())
+        })
         .unwrap();
         assert_eq!(clip.frames(), (48_000.0 * stretch).round() as usize);
         let (left, right) = clip.samples().unwrap();

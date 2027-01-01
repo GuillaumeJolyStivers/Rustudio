@@ -167,7 +167,7 @@ impl Clip {
             take.notes.clone_from(&self.notes);
             take.curves.clone_from(&self.curves);
             (take.gain_db, take.inverted) = (self.gain_db, self.inverted);
-            take.stretch = self.stretch;
+            take.stretch.clone_from(&self.stretch);
         }
     }
 
@@ -190,7 +190,7 @@ impl Clip {
         self.notes.clone_from(&take.notes);
         self.curves.clone_from(&take.curves);
         (self.gain_db, self.inverted) = (take.gain_db, take.inverted);
-        self.stretch = take.stretch;
+        self.stretch.clone_from(&take.stretch);
     }
 
     /// Ce que le clip jouerait avec une autre prise.
@@ -217,7 +217,7 @@ impl Clip {
             shift: clip.start - clip.offset,
             gain_db: clip.gain_db,
             inverted: clip.inverted,
-            stretch: clip.stretch,
+            stretch: clip.stretch.clone(),
         };
         if clip.takes.is_empty() {
             return vec![version(&clip)];
@@ -272,7 +272,7 @@ impl Clip {
             // Recalculées, les origines diffèrent d'un arrondi.
             ((a.origin - mine) - (b.origin - theirs)).abs() < SAME
                 && (&a.source, &a.notes, &a.curves) == (&b.source, &b.notes, &b.curves)
-                && (a.gain_db, a.inverted, a.stretch) == (b.gain_db, b.inverted, b.stretch)
+                && (a.gain_db, a.inverted, &a.stretch) == (b.gain_db, b.inverted, &b.stretch)
         };
         self.takes.len() == other.takes.len() && self.takes.iter().zip(&other.takes).all(alike)
     }
@@ -349,7 +349,7 @@ impl Track {
                     }
                     let end = first.start + first.length as u64;
                     let same = first.gain == second.gain
-                        && (&a.source, a.stretch) == (&b.source, b.stretch)
+                        && (&a.source, &a.stretch) == (&b.source, &b.stretch)
                         && (first.offset + first.length).abs_diff(second.offset) <= 1;
                     left != right
                         && !same

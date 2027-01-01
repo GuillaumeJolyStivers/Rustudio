@@ -1,5 +1,6 @@
 //! Frontière avec le monde extérieur : périphérique audio et fichiers.
 
+mod attacks;
 mod calibrate;
 mod compressed;
 mod devices;
@@ -16,7 +17,9 @@ mod source;
 mod stream;
 mod stretch;
 mod take;
+mod warp;
 
+pub use attacks::{Attack, AttackFinder};
 pub use calibrate::measure_latency;
 pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
 pub use export::{
@@ -30,3 +33,4 @@ pub use smf::{MidiControl, MidiFile, MidiFileError, MidiNote, MidiTrack, load_mi
 pub use stream::{StreamError, StreamFault, StreamInfo};
 pub use stretch::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape};
 pub use take::{RecordedTake, Take};
+pub use warp::{MIN_WARP_GAP, Warp, WarpPoint};

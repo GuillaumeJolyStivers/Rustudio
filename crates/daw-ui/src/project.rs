@@ -58,8 +58,9 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// 19 : couleurs et dossiers de pistes. 20 : ordre des effets, égaliseur à huit bandes et
 /// modulations. 21 : moteur de sons. 22 : ses fichiers audio et ses courbes.
 /// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur. 24 : bus envoyés
-/// dans d'autres bus, limiteur en crête vraie et morceau de référence.
-const FILE_VERSION: u32 = 24;
+/// dans d'autres bus, limiteur en crête vraie et morceau de référence. 25 : clips à l'envers et
+/// points d'ancrage.
+const FILE_VERSION: u32 = 25;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -260,8 +261,8 @@ impl Clip {
 
     /// Les mêmes, avec la durée et la hauteur à leur donner.
     pub fn sounds(&self) -> impl Iterator<Item = (&Path, Shape)> {
-        let takes = self.takes.iter().map(|take| (&take.source, take.stretch));
-        let sounds = std::iter::once((&self.source, self.stretch)).chain(takes);
+        let takes = self.takes.iter().map(|take| (&take.source, &take.stretch));
+        let sounds = std::iter::once((&self.source, &self.stretch)).chain(takes);
         sounds
             .filter(|_| !self.is_midi())
             .map(|(path, stretch)| (path.as_path(), stretch.shape()))
@@ -2210,7 +2211,7 @@ impl Project {
                 let earliest = if silent { -MAX_START_SECONDS } else { 0.0 };
                 clip.offset = clip.offset.max(earliest);
                 clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
-                clip.stretch = clip.stretch.sanitized();
+                clip.stretch = std::mem::take(&mut clip.stretch).sanitized();
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
             }
@@ -2256,7 +2257,7 @@ impl Clip {
                 take.curves.clear();
             }
             take.gain_db = take.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
-            take.stretch = take.stretch.sanitized();
+            take.stretch = std::mem::take(&mut take.stretch).sanitized();
             take.origin = take.origin.clamp(-MAX_START_SECONDS, MAX_START_SECONDS);
             sanitize_notes(&mut take.notes, &mut take.curves);
         }

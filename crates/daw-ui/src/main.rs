@@ -23,6 +23,7 @@ mod equalizer;
 mod export;
 mod folders;
 mod harmony;
+mod hits;
 mod installation;
 mod joints;
 mod kit;
@@ -43,6 +44,8 @@ mod reference;
 mod rhythm;
 mod sample_names;
 mod settings;
+#[cfg(test)]
+mod snapshot;
 mod sound_library;
 mod sound_params;
 mod sound_tools;
