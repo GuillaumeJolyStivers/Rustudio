@@ -8,7 +8,8 @@ mkdir -p target
 cc -O2 -c -o target/glibc.o packaging/linux/glibc.c
 cargo rustc --release --locked -p daw-ui --bin rustudio -- \
     -C "link-arg=$PWD/target/glibc.o" \
-    -C link-arg=-Wl,--wrap=atan2f -C link-arg=-Wl,--wrap=log10f
+    -C link-arg=-Wl,--wrap=atan2f -C link-arg=-Wl,--wrap=log10f \
+    -C link-arg=-Wl,--wrap=asinf
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 architecture=$(dpkg --print-architecture)

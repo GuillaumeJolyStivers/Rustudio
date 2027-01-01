@@ -16,3 +16,7 @@ float __wrap_atan2f(float y, float x) { return old_atan2f(y, x); }
 __asm__(".symver old_log10f, log10f@" ORIGIN);
 float old_log10f(float x);
 float __wrap_log10f(float x) { return old_log10f(x); }
+
+__asm__(".symver old_asinf, asinf@" ORIGIN);
+float old_asinf(float x);
+float __wrap_asinf(float x) { return old_asinf(x); }
