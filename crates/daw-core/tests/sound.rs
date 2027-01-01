@@ -673,39 +673,48 @@ fn no_setting_can_break_the_sound() {
     }
 }
 
-/// Part du temps réel prise par le rendu.
-fn measure(setup: Vec<Command>) -> f64 {
-    let start = std::time::Instant::now();
-    let [left, _] = export(setup);
-    assert!(peak(&left) > 0.01);
-    start.elapsed().as_secs_f64() / (left.len() as f64 / f64::from(RATE))
+/// Part du temps réel prise par le rendu. Le plus rapide de trois : un autre programme ne
+/// peut que le ralentir.
+fn measure(setup: impl Fn() -> Vec<Command>) -> f64 {
+    let once = || {
+        let setup = setup();
+        let start = std::time::Instant::now();
+        let [left, _] = export(setup);
+        assert!(peak(&left) > 0.01);
+        start.elapsed().as_secs_f64() / (left.len() as f64 / f64::from(RATE))
+    };
+    (0..3).map(|_| once()).fold(f64::INFINITY, f64::min)
 }
 
 #[test]
 fn sixteen_notes_of_a_heavy_sound_leave_room_for_the_rest() {
     let notes = (0..16).map(|index| note(0, 96_000, 40 + index));
     let notes: Vec<_> = notes.collect();
-    let alone = measure(setup(prepared(heavy()), notes.clone(), Vec::new()));
+    let sound = || setup(prepared(heavy()), notes.clone(), Vec::new());
+    let alone = measure(sound);
     println!("seul : {:.1} %", alone * 100.0);
-    let mut commands = setup(prepared(heavy()), notes, Vec::new());
     // Un vrai projet à côté : 40 pistes de son, chacune égalisée et compressée.
     let clip = (0..96_000).map(|i| (TAU * 220.0 * i as f32 / RATE as f32).sin() * 0.05);
     let clip = Arc::new(AudioClip::mono(clip.collect()));
     let mut effects = EffectSettings::default();
     (effects.eq.enabled, effects.compressor.enabled) = (true, true);
-    for track in 1..=40 {
-        commands.extend([
-            Command::SetEffects {
-                strip: Strip::Track(track),
-                effects,
-            },
-            Command::SetPlaylist {
-                track,
-                playlist: Some(Arc::new(Playlist::single(Arc::clone(&clip), 0))),
-            },
-        ]);
-    }
-    let load = measure(commands);
+    let whole = || {
+        let mut commands = sound();
+        for track in 1..=40 {
+            commands.extend([
+                Command::SetEffects {
+                    strip: Strip::Track(track),
+                    effects,
+                },
+                Command::SetPlaylist {
+                    track,
+                    playlist: Some(Arc::new(Playlist::single(Arc::clone(&clip), 0))),
+                },
+            ]);
+        }
+        commands
+    };
+    let load = measure(whole);
     println!("avec 40 pistes : {:.1} %", load * 100.0);
     assert!(load < 0.8, "{load}");
 }

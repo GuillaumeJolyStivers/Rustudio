@@ -47,6 +47,7 @@ mod tempo;
 mod track;
 mod transport;
 mod true_peak;
+mod volume;
 
 pub use arp::{
     ARP_STEPS, ArpNote, ArpOrder, ArpRate, ArpSettings, MAX_ARP_OCTAVES, MAX_ARP_SWING, arpeggiate,
@@ -82,3 +83,4 @@ pub use tempo::{
     Section, Signature, TempoMap, TempoMark,
 };
 pub use true_peak::TruePeakMeter;
+pub use volume::VolumeLine;

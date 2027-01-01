@@ -39,6 +39,7 @@ fn follows(left: &Clip, right: &Clip) -> bool {
 fn continues(left: &Clip, right: &Clip) -> bool {
     let drift = (right.offset - left.offset) - (right.start - left.start);
     (&left.source, &left.stretch, left.gain()) == (&right.source, &right.stretch, right.gain())
+        && left.volume == right.volume
         && drift.abs() < 1.0e-4
 }
 

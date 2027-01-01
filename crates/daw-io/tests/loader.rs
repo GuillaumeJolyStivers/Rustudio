@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use daw_core::AudioClip;
-use daw_io::{LoadError, Shape, load_excerpt};
+use daw_io::{LoadError, Shape, TunedNote, Tuning, load_excerpt, load_shaped};
 
 /// Charge, et vérifie que l'observateur a vu exactement tout l'audio.
 fn load_clip(path: &Path, rate: u32) -> Result<AudioClip, LoadError> {
@@ -172,8 +172,6 @@ fn loading_can_be_abandoned() {
 
 #[test]
 fn a_file_is_loaded_longer_and_higher() {
-    use daw_io::{Shape, load_shaped};
-
     let samples: Vec<i16> = (0..44_100)
         .flat_map(|frame| {
             let phase = f64::from(frame) * 300.0 * std::f64::consts::TAU / 44_100.0;
@@ -212,6 +210,43 @@ fn a_file_is_loaded_longer_and_higher() {
         let apart = left.iter().zip(right).map(|(a, b)| (a + b).abs());
         assert!(apart.fold(0.0, f32::max) < 1.0e-3);
     }
+}
+
+#[test]
+fn a_corrected_note_leaves_the_rest_of_the_file_alone() {
+    // 40 s en mono : le résultat va sur le disque.
+    let samples: Vec<i16> = (0..40 * 48_000)
+        .map(|frame| {
+            let turn = f64::from(frame) * 220.0 / 48_000.0 % 1.0;
+            let wave = (1..6).map(|rank| (std::f64::consts::TAU * turn * f64::from(rank)).sin());
+            (wave.sum::<f64>() * 4_000.0) as i16
+        })
+        .collect();
+    let file = TempFile::new("voix.wav", &wav(48_000, 1, &samples));
+    let plain = everything(&load_clip(&file.0, 48_000).unwrap());
+    let note = TunedNote {
+        start: 20.0,
+        end: 21.0,
+        pitch: 57.0,
+        shift: 0.5,
+        steady: 0.0,
+    };
+    let shape = Shape::default().with_tuning(Tuning::new(&[note]));
+    assert!(!shape.is_plain());
+    let clip = load_shaped(
+        &file.0,
+        48_000,
+        shape,
+        &mut |_, _| ControlFlow::Continue(()),
+    )
+    .unwrap();
+    assert!(clip.samples().is_none());
+    let tuned = everything(&clip);
+    let (from, to) = (20 * 48_000, 21 * 48_000);
+    assert_eq!(tuned.0.len(), plain.0.len());
+    assert_eq!(tuned.0[..from], plain.0[..from]);
+    assert_eq!(tuned.0[to..], plain.0[to..]);
+    assert_ne!(tuned.0[from..to], plain.0[from..to]);
 }
 
 #[test]

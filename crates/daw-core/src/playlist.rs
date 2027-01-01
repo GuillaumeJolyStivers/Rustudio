@@ -9,6 +9,7 @@ use crate::control::{ControlPoint, Lane, lanes};
 use crate::disk::{DiskClip, Fetch};
 use crate::engine::INTERNAL_BLOCK;
 use crate::synth::Note;
+use crate::volume::VolumeLine;
 
 /// Fondu appliqué aux bords créés par une coupe ou un rognage.
 const EDGE_FADE_FRAMES: usize = 128;
@@ -27,6 +28,8 @@ pub struct Region {
     pub fade_out: usize,
     /// Négatif : le signal est aussi inversé.
     pub gain: f32,
+    /// Volume dessiné, compté depuis le début du clip audio.
+    pub volume: Option<Arc<VolumeLine>>,
 }
 
 /// Gain d'un fondu selon son avancement, de 0 à 1. Puissance constante : deux
@@ -49,6 +52,7 @@ impl Region {
     fn continues_into(&self, next: &Region) -> bool {
         Arc::ptr_eq(&self.clip, &next.clip)
             && self.gain == next.gain
+            && self.volume == next.volume
             && next.start.abs_diff(self.end()) <= 1
             && next.offset.abs_diff(self.offset + self.length) <= 1
     }
@@ -145,6 +149,7 @@ impl Playlist {
             fade_in: 0,
             fade_out: 0,
             gain: 1.0,
+            volume: None,
         }])
     }
 
@@ -284,6 +289,9 @@ impl Playlist {
 impl PlacedRegion {
     /// Ajoute `input`, qui commence à l'échantillon `first` de la région.
     fn mix(&self, first: usize, input: (&[f32], &[f32]), left: &mut [f32], right: &mut [f32]) {
+        if let Some(volume) = &self.region.volume {
+            return self.mix_drawn(volume, first, input, left, right);
+        }
         let output = left.iter_mut().zip(right);
         for (index, ((out_left, out_right), (in_left, in_right))) in
             output.zip(input.0.iter().zip(input.1)).enumerate()
@@ -291,6 +299,28 @@ impl PlacedRegion {
             let gain = self.edge_gain(first + index);
             *out_left += in_left * gain;
             *out_right += in_right * gain;
+        }
+    }
+
+    /// De même, en suivant le volume dessiné.
+    fn mix_drawn(
+        &self,
+        volume: &VolumeLine,
+        first: usize,
+        input: (&[f32], &[f32]),
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
+        for from in (0..left.len()).step_by(INTERNAL_BLOCK) {
+            let range = from..(from + INTERNAL_BLOCK).min(left.len());
+            let mut gains = [1.0; INTERNAL_BLOCK];
+            let gains = &mut gains[..range.len()];
+            volume.apply(self.region.offset + first + from, gains);
+            for (index, gain) in range.zip(gains) {
+                let gain = *gain * self.edge_gain(first + index);
+                left[index] += input.0[index] * gain;
+                right[index] += input.1[index] * gain;
+            }
         }
     }
 
@@ -325,6 +355,7 @@ mod tests {
             fade_in: 0,
             fade_out: 0,
             gain: 1.0,
+            volume: None,
         }
     }
 
@@ -358,6 +389,27 @@ mod tests {
         let whole = render(&Playlist::single(Arc::clone(&clip), 100), 2_500);
         let halves = vec![region(&clip, 100, 0, 700), region(&clip, 800, 700, 1_300)];
         assert_eq!(render(&Playlist::new(halves), 2_500), whole);
+    }
+
+    #[test]
+    fn a_drawn_volume_survives_a_cut() {
+        let samples: Vec<f32> = (0..2_000).map(|i| (i as f32 * 0.05).sin()).collect();
+        let clip = Arc::new(AudioClip::mono(samples.clone()));
+        let line = VolumeLine::new(vec![(200.0, 0.0), (1_000.0, -12.0), (1_500.0, 6.0)]);
+        let volume = Some(Arc::new(line.clone()));
+        let drawn = |region: Region| Region {
+            volume: volume.clone(),
+            ..region
+        };
+        let whole = drawn(region(&clip, 100, 0, 2_000));
+        let whole = render(&Playlist::new(vec![whole]), 2_500);
+        let halves = [region(&clip, 100, 0, 700), region(&clip, 800, 700, 1_300)];
+        let halves = halves.map(drawn).to_vec();
+        assert_eq!(render(&Playlist::new(halves), 2_500), whole);
+        for frame in (0..2_000).step_by(64) {
+            let expected = samples[frame] * line.gain_at(frame as f64);
+            assert!((whole[100 + frame] - expected).abs() < 1.0e-6, "{frame}");
+        }
     }
 
     #[test]

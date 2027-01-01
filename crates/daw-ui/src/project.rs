@@ -30,6 +30,7 @@ use crate::rhythm::{MAX_PATTERNS, Pattern, swung_steps};
 use crate::sounds::SoundSlot;
 use crate::stretch::Stretch;
 use crate::takes::ClipTake;
+use crate::volume;
 
 pub use daw_core::dsp::{GAIN_FLOOR_DB, fader_gain};
 use daw_core::dsp::{db_to_gain, gain_to_db};
@@ -59,8 +60,8 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// modulations. 21 : moteur de sons. 22 : ses fichiers audio et ses courbes.
 /// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur. 24 : bus envoyés
 /// dans d'autres bus, limiteur en crête vraie et morceau de référence. 25 : clips à l'envers et
-/// points d'ancrage.
-const FILE_VERSION: u32 = 25;
+/// points d'ancrage. 26 : notes d'une voix corrigées et volume dessiné sur un clip.
+const FILE_VERSION: u32 = 26;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
@@ -138,6 +139,9 @@ pub struct Clip {
     /// Signal retourné, pour remettre deux micros en phase.
     #[serde(default)]
     pub inverted: bool,
+    /// Volume dessiné, en dB, à des instants comptés comme `offset`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume: Vec<Point>,
     /// Durée et hauteur données au fichier. `offset` et `length` se comptent après.
     #[serde(default, skip_serializing_if = "Stretch::is_default")]
     pub stretch: Stretch,
@@ -306,6 +310,7 @@ impl Clip {
             fade_out: 0.0,
             gain_db: 0.0,
             inverted: false,
+            volume: Vec::new(),
             stretch: Stretch::default(),
             takes: Vec::new(),
             take: 0,
@@ -427,6 +432,7 @@ impl Clip {
             fade_in: frames((self.fade_in - silence).max(0.0)) as usize,
             fade_out: frames(self.fade_out) as usize,
             gain: self.gain(),
+            volume: self.volume_line(audio.sample_rate),
         }
     }
 }
@@ -2198,6 +2204,7 @@ impl Project {
                     clip.source = PathBuf::new();
                     (clip.fade_in, clip.fade_out) = (0.0, 0.0);
                     (clip.gain_db, clip.inverted) = (0.0, false);
+                    clip.volume.clear();
                     clip.stretch = Stretch::default();
                 } else {
                     clip.source = folder.join(&clip.source);
@@ -2211,6 +2218,7 @@ impl Project {
                 let earliest = if silent { -MAX_START_SECONDS } else { 0.0 };
                 clip.offset = clip.offset.max(earliest);
                 clip.gain_db = clip.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+                volume::sanitize(&mut clip.volume);
                 clip.stretch = std::mem::take(&mut clip.stretch).sanitized();
                 clip.length = clip.length.max(MIN_CLIP_SECONDS);
                 clip.limit_fades();
@@ -2251,12 +2259,14 @@ impl Clip {
             if midi {
                 take.source = PathBuf::new();
                 (take.gain_db, take.inverted, take.origin) = (0.0, false, 0.0);
+                take.volume.clear();
                 take.stretch = Stretch::default();
             } else {
                 take.source = folder.join(&take.source);
                 take.curves.clear();
             }
             take.gain_db = take.gain_db.clamp(-CLIP_GAIN_DB, CLIP_GAIN_DB);
+            volume::sanitize(&mut take.volume);
             take.stretch = std::mem::take(&mut take.stretch).sanitized();
             take.origin = take.origin.clamp(-MAX_START_SECONDS, MAX_START_SECONDS);
             sanitize_notes(&mut take.notes, &mut take.curves);

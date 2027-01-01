@@ -12,6 +12,7 @@ use std::sync::Arc;
 use realfft::num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
+use crate::tuning::Tuning;
 use crate::warp::{MIN_WARP_GAP, Warp};
 
 pub const MIN_STRETCH: f64 = 0.25;
@@ -43,6 +44,8 @@ pub struct Shape {
     reversed: bool,
     /// La durée s'applique après lui.
     warp: Warp,
+    /// Notes corrigées en premier, à leur place dans le fichier.
+    tuning: Tuning,
 }
 
 impl Default for Shape {
@@ -61,6 +64,7 @@ impl Shape {
             cents: (semitones * 100.0).round() as i32,
             reversed: false,
             warp: Warp::default(),
+            tuning: Tuning::default(),
         }
     }
 
@@ -72,6 +76,15 @@ impl Shape {
     /// Le même son, étiré entre ces points.
     pub fn with_warp(self, warp: Warp) -> Self {
         Self { warp, ..self }
+    }
+
+    /// Le même son, ces notes corrigées.
+    pub fn with_tuning(self, tuning: Tuning) -> Self {
+        Self { tuning, ..self }
+    }
+
+    pub fn tuning(&self) -> &Tuning {
+        &self.tuning
     }
 
     pub fn is_reversed(&self) -> bool {
@@ -94,7 +107,7 @@ impl Shape {
 
     /// Vrai si le son reste tel quel.
     pub fn is_plain(&self) -> bool {
-        !self.reversed && self.keeps_time()
+        !self.reversed && self.tuning.is_empty() && self.keeps_time()
     }
 
     /// Vrai si ni la durée ni la hauteur ne changent.

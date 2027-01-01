@@ -46,6 +46,9 @@ pub struct ClipTake {
     pub gain_db: f32,
     #[serde(default)]
     pub inverted: bool,
+    /// Comme celui du clip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume: Vec<Point>,
     #[serde(default, skip_serializing_if = "Stretch::is_default")]
     pub stretch: Stretch,
 }
@@ -60,6 +63,7 @@ pub struct Version {
     pub shift: f64,
     pub gain_db: f32,
     pub inverted: bool,
+    pub volume: Vec<Point>,
     pub stretch: Stretch,
 }
 
@@ -72,6 +76,7 @@ impl Version {
             shift,
             gain_db: 0.0,
             inverted: false,
+            volume: Vec::new(),
             stretch: Stretch::default(),
         }
     }
@@ -106,6 +111,7 @@ impl Version {
             shift: start,
             gain_db: 0.0,
             inverted: false,
+            volume: Vec::new(),
             stretch: Stretch::default(),
         }
     }
@@ -155,6 +161,7 @@ impl Version {
             origin,
             gain_db: moved.gain_db,
             inverted: moved.inverted,
+            volume: moved.volume,
             stretch: moved.stretch,
         }
     }
@@ -167,6 +174,7 @@ impl Clip {
             take.notes.clone_from(&self.notes);
             take.curves.clone_from(&self.curves);
             (take.gain_db, take.inverted) = (self.gain_db, self.inverted);
+            take.volume.clone_from(&self.volume);
             take.stretch.clone_from(&self.stretch);
         }
     }
@@ -190,6 +198,7 @@ impl Clip {
         self.notes.clone_from(&take.notes);
         self.curves.clone_from(&take.curves);
         (self.gain_db, self.inverted) = (take.gain_db, take.inverted);
+        self.volume.clone_from(&take.volume);
         self.stretch.clone_from(&take.stretch);
     }
 
@@ -217,6 +226,7 @@ impl Clip {
             shift: clip.start - clip.offset,
             gain_db: clip.gain_db,
             inverted: clip.inverted,
+            volume: clip.volume.clone(),
             stretch: clip.stretch.clone(),
         };
         if clip.takes.is_empty() {
@@ -273,6 +283,7 @@ impl Clip {
             ((a.origin - mine) - (b.origin - theirs)).abs() < SAME
                 && (&a.source, &a.notes, &a.curves) == (&b.source, &b.notes, &b.curves)
                 && (a.gain_db, a.inverted, &a.stretch) == (b.gain_db, b.inverted, &b.stretch)
+                && a.volume == b.volume
         };
         self.takes.len() == other.takes.len() && self.takes.iter().zip(&other.takes).all(alike)
     }
@@ -323,6 +334,7 @@ fn heard(clips: &[Clip], start: f64) -> Version {
         shift: start,
         gain_db: 0.0,
         inverted: false,
+        volume: Vec::new(),
         stretch: Stretch::default(),
     }
 }

@@ -46,6 +46,7 @@
 | 40. Mixage et finition | Bus envoyés dans d'autres bus, en sortie comme en départ, jusqu'à quatre à la suite ; un choix qui formerait un cercle est grisé. Limiteur en crête vraie. Fenêtre « Analyse » : spectre du centre et des côtés, corrélation stéréo, et morceau de référence écouté à la place du mixage, au même niveau. Export en MP3, AAC, Ogg Vorbis et Opus en plus de WAV et FLAC : chaque fichier est relu une fois écrit, et refait plus bas s'il dépasse -1 dB en crête vraie. ffmpeg, qui mesure à part, confirme ce plafond pour les neuf formats |
 | Mise à jour en un clic | Avant l'étape 41 : la nouvelle version se télécharge et s'installe depuis Rustudio, sans repasser par l'installateur, puis se rouvre sur le même projet. Empreinte vérifiée, annulation possible, ancienne version remise en cas d'échec. Essayé en entier sous Windows ; reste à valider : un vrai Mac et un vrai paquet Debian |
 | 41. Clips audio en détail | Lecture à l'envers. Attaques repérées au chargement, avec une sensibilité au choix : le clip se cale sur la grille, plus ou moins fort, se scinde ou devient un kit avec les notes qui refont son rythme. Points d'ancrage à poser et à tirer sur le clip : le son s'étire entre eux, les bords ne bougent pas. Une batterie jouée à la main, avec jusqu'à 35 ms d'écart, garde ses huit coups, chacun à moins d'une milliseconde de la grille |
+| 42. Voix | Double-clic sur un clip audio : ses notes chantées, leur hauteur et son mouvement. Une note se tire à la main ou va à la hauteur juste la plus proche, gamme du projet ou demi-ton, avec une force et une stabilité au choix ; elle se scinde, et reprend sa hauteur d'origine. Le timbre ne change pas. Sur une phrase parlée de synthèse, les notes corrigées arrivent presque toutes à moins de 5 centièmes de demi-ton, et les autres sont identiques échantillon par échantillon. Volume dessiné sur le clip. Accordeur sur l'entrée, de la basse à cinq cordes à la voix |
 
 ## À valider avec du vrai matériel
 
@@ -56,6 +57,7 @@
 - quelques plugins CLAP du commerce, instruments et effets (étape 13), avec leurs fenêtres,
   leurs préréglages et leurs sorties séparées (étape 30) ;
 - une prise micro d'une heure (étape 9) ;
+- l'accordeur avec un micro ou une guitare, et la correction d'une vraie voix chantée (étape 42) ;
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
@@ -75,7 +77,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
-| 42. Voix | Accordeur sur l'entrée ; hauteur d'une voix affichée note par note, corrigée à la main ou vers la gamme du projet ; volume dessiné sur le clip | Une phrase chantée se corrige note par note, et les notes intactes restent telles quelles |
 | 43. Plusieurs cœurs | Pistes et bus répartis entre plusieurs threads audio, sans verrou ni allocation ; charge affichée par piste | Un projet trop lourd pour un cœur joue sans coupure, avec le même son qu'à l'export |
 | **Version 0.8 : matériel et solidité** | | |
 | 44. Contrôleurs et synchronisation | Bouton d'un contrôleur lié à un réglage en le tournant ; automation enregistrée pendant la lecture ; pistes MIDI vers un synthétiseur extérieur ; horloge MIDI envoyée | Une prise de volume faite au contrôleur se relit à l'identique, et un appareil extérieur reste calé dix minutes |
@@ -326,6 +327,16 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 - Caler un clip fixe ses deux bords : ce qui l'entoure, et les autres clips du même fichier,
   ne bougent pas. Une seule attaque par trait de grille, sinon deux coups n'en feraient qu'un.
 - Une coupe sur une attaque passe 3 ms avant elle : le court fondu d'un bord l'adoucirait.
+- Une voix est corrigée avant tout le reste (`Shape`, `tuning.rs`) : ses notes se comptent dans le
+  fichier. Chaque période est déplacée, jamais étirée : le timbre reste. Un nombre entier de
+  périodes remplace la note, pour se raccorder aux voisines sans y toucher.
+- Seules les notes corrigées sont dans le projet. Les autres sont relues dans le fichier à
+  l'ouverture de l'éditeur (`voice.rs`) : améliorer le découpage ne change aucun ancien projet.
+- Le volume dessiné se compte comme le début du clip (`offset`) : rogner ou couper le laisse en
+  place. Ce qui déplace le contenu sans déplacer le son (`start_content_at`) décale aussi ses points.
+- `snapshot.rs` dessine l'interface sans carte graphique pendant les tests, si
+  `RUSTUDIO_IMAGES` donne un dossier : utile quand l'écran est en veille, où la vraie fenêtre
+  reste blanche.
 - L'écoute du volet de fichiers est une voix du moteur hors du projet (`daw-core/preview.rs`) :
   toujours en mémoire, après les effets du mixage général, avant son volume et le limiteur.
   L'export ne la connaît pas. Une boucle déduit sa place de l'instant du projet, à chaque bloc : elle

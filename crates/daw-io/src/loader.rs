@@ -23,6 +23,7 @@ use symphonia::core::meta::MetadataOptions;
 
 use crate::source::{CacheWriter, WavSource};
 use crate::stretch::{Shape, Stretcher};
+use crate::tuning::Corrector;
 
 const RESAMPLER_CHUNK: usize = 1024;
 /// Longueur du filtre qui change la hauteur.
@@ -366,12 +367,57 @@ impl<'a> Shaper<'a> {
     }
 }
 
+/// Corrige les notes d'une voix, si c'est demandé.
+struct Tuner<'a> {
+    sample_rate: u32,
+    /// Créé avec le premier bloc : il faut le nombre de canaux.
+    corrector: Option<Corrector>,
+    ready: Vec<Vec<f32>>,
+    shaper: Shaper<'a>,
+}
+
+impl Stage for Tuner<'_> {
+    fn push(&mut self, channels: &[&[f32]]) -> Result<(), LoadError> {
+        let tuning = self.shaper.shape.tuning();
+        if tuning.is_empty() {
+            return self.shaper.push(channels);
+        }
+        let (rate, count) = (self.sample_rate, channels.len());
+        let corrector = self
+            .corrector
+            .get_or_insert_with(|| Corrector::new(tuning, rate, count));
+        self.ready.resize(count, Vec::new());
+        corrector.push(channels, &mut self.ready);
+        self.pass_on()
+    }
+}
+
+impl<'a> Tuner<'a> {
+    fn pass_on(&mut self) -> Result<(), LoadError> {
+        let ready: Vec<&[f32]> = self.ready.iter().map(Vec::as_slice).collect();
+        if ready.first().is_none_or(|ready| ready.is_empty()) {
+            return self.shaper.turner.sink.check();
+        }
+        self.shaper.push(&ready)?;
+        self.ready.iter_mut().for_each(Vec::clear);
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Shaper<'a>, LoadError> {
+        if let Some(mut corrector) = self.corrector.take() {
+            corrector.finish(&mut self.ready);
+            self.pass_on()?;
+        }
+        Ok(self.shaper)
+    }
+}
+
 /// Amène l'audio décodé au taux du moteur, au fur et à mesure.
 struct Converter<'a> {
     target_rate: u32,
     /// `None` : pas encore d'audio, ou déjà au bon taux.
     resampler: Option<StreamResampler>,
-    shaper: Shaper<'a>,
+    tuner: Tuner<'a>,
 }
 
 impl<'a> Converter<'a> {
@@ -380,17 +426,22 @@ impl<'a> Converter<'a> {
         Self {
             target_rate,
             resampler: None,
-            shaper: Shaper {
-                shape: shape.clone(),
+            tuner: Tuner {
                 sample_rate: target_rate,
-                tools: None,
+                corrector: None,
                 ready: Vec::new(),
-                received: 0,
-                turner: Turner {
-                    store: shape.is_reversed().then(|| Store::new(limit)),
-                    sink: Sink {
-                        store: Store::new(limit),
-                        observe,
+                shaper: Shaper {
+                    shape: shape.clone(),
+                    sample_rate: target_rate,
+                    tools: None,
+                    ready: Vec::new(),
+                    received: 0,
+                    turner: Turner {
+                        store: shape.is_reversed().then(|| Store::new(limit)),
+                        sink: Sink {
+                            store: Store::new(limit),
+                            observe,
+                        },
                     },
                 },
             },
@@ -399,7 +450,7 @@ impl<'a> Converter<'a> {
 
     fn push(&mut self, channels: &[&[f32]], sample_rate: u32) -> Result<(), LoadError> {
         if sample_rate == self.target_rate {
-            return self.shaper.push(channels);
+            return self.tuner.push(channels);
         }
         let resampler = match &mut self.resampler {
             Some(resampler) => resampler,
@@ -409,15 +460,16 @@ impl<'a> Converter<'a> {
                 channels.len(),
             )?),
         };
-        resampler.push(channels, &mut self.shaper)
+        resampler.push(channels, &mut self.tuner)
     }
 
     fn finish(mut self) -> Result<AudioClip, LoadError> {
         if let Some(resampler) = self.resampler {
             let total = resampler.expected();
-            resampler.finish(total, &mut self.shaper)?;
+            resampler.finish(total, &mut self.tuner)?;
         }
-        self.shaper.finish()?.finish()?.store.finish()
+        let shaper = self.tuner.finish()?;
+        shaper.finish()?.finish()?.store.finish()
     }
 }
 

@@ -893,7 +893,11 @@ impl PianoRoll {
         });
         self.step_control(ui, project, playhead, request);
         self.velocity_control(ui, project, track, clip);
-        self.scale_control(ui, project);
+        scale_choice(ui, project);
+        if project.scale.is_some() {
+            ui.checkbox(&mut self.locked, "Rester dans la gamme")
+                .on_hover_text("Pose et déplace les notes sur la gamme ; Alt pour en sortir");
+        }
         self.chord_control(ui, project.scale);
         self.edit_control(ui, project);
         self.curve_control(ui, &mut project.tracks[track].clips[clip]);
@@ -1033,39 +1037,6 @@ impl PianoRoll {
                     .on_hover_text("Mesure et temps du curseur, et do de gauche des lettres");
             }
         });
-    }
-
-    fn scale_control(&mut self, ui: &mut Ui, project: &mut Project) {
-        ui.horizontal(|ui| {
-            ui.label("Gamme");
-            let mut root = project.scale.map(|scale| scale.root);
-            let mut mode = project.scale.map_or(Mode::Major, |scale| scale.mode);
-            ComboBox::from_id_salt("root")
-                .selected_text(root.map_or("Aucune", |root| NOTE_NAMES[usize::from(root)]))
-                .width(60.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut root, None, "Aucune");
-                    for (index, name) in (0..).zip(NOTE_NAMES) {
-                        ui.selectable_value(&mut root, Some(index), name);
-                    }
-                });
-            if root.is_some() {
-                ComboBox::from_id_salt("mode")
-                    .selected_text(mode.name())
-                    .width(90.0)
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for choice in Mode::ALL {
-                            ui.selectable_value(&mut mode, choice, choice.name());
-                        }
-                    });
-            }
-            project.scale = root.map(|root| Scale { root, mode });
-        });
-        if project.scale.is_some() {
-            ui.checkbox(&mut self.locked, "Rester dans la gamme")
-                .on_hover_text("Pose et déplace les notes sur la gamme ; Alt pour en sortir");
-        }
     }
 
     fn chord_control(&mut self, ui: &mut Ui, scale: Option<Scale>) {
@@ -2145,6 +2116,36 @@ fn first_start(notes: &[Note]) -> f64 {
 
 fn max_scroll(grid: Rect) -> f32 {
     ((f32::from(MAX_PITCH) + 1.0) * ROW_HEIGHT - grid.height()).max(0.0)
+}
+
+/// Choix de la gamme du projet.
+pub fn scale_choice(ui: &mut Ui, project: &mut Project) {
+    ui.horizontal(|ui| {
+        ui.label("Gamme");
+        let mut root = project.scale.map(|scale| scale.root);
+        let mut mode = project.scale.map_or(Mode::Major, |scale| scale.mode);
+        ComboBox::from_id_salt("root")
+            .selected_text(root.map_or("Aucune", |root| NOTE_NAMES[usize::from(root)]))
+            .width(60.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut root, None, "Aucune");
+                for (index, name) in (0..).zip(NOTE_NAMES) {
+                    ui.selectable_value(&mut root, Some(index), name);
+                }
+            });
+        if root.is_some() {
+            ComboBox::from_id_salt("mode")
+                .selected_text(mode.name())
+                .width(90.0)
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for choice in Mode::ALL {
+                        ui.selectable_value(&mut mode, choice, choice.name());
+                    }
+                });
+        }
+        project.scale = root.map(|root| Scale { root, mode });
+    });
 }
 
 fn is_black(pitch: u8) -> bool {

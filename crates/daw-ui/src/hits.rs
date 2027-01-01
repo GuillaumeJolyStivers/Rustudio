@@ -84,6 +84,9 @@ impl Clip {
     /// Change l'instant du son où commence le clip, sans déplacer les autres prises.
     fn start_content_at(&mut self, offset: f64) {
         let ahead = offset - self.offset;
+        for point in &mut self.volume {
+            point.time += ahead;
+        }
         self.offset = offset;
         if let Some(take) = self.takes.get_mut(self.take) {
             take.origin += ahead;
@@ -91,12 +94,12 @@ impl Clip {
     }
 
     /// Instant du son tel quel entendu à cet instant du projet.
-    fn source_at(&self, time: f64) -> f64 {
+    pub fn source_at(&self, time: f64) -> f64 {
         self.stretch.origin(time - self.start + self.offset)
     }
 
     /// Instant du projet où s'entend cet instant du son.
-    fn heard_at(&self, source: f64) -> f64 {
+    pub fn heard_at(&self, source: f64) -> f64 {
         self.stretch.place(source) + self.start - self.offset
     }
 
@@ -107,6 +110,12 @@ impl Clip {
         let length = turned.unwrap_or(length);
         self.stretch.reversed = turned.is_none().then_some(length);
         let offset = self.stretch.lasting(length) - self.offset - self.length;
+        // Le volume dessiné se retourne avec le clip.
+        let edges = 2.0 * self.offset + self.length;
+        for point in &mut self.volume {
+            point.time = edges - point.time;
+        }
+        self.volume.reverse();
         // Un clip sans prise ne commence pas avant son fichier.
         let earliest = if self.takes.is_empty() {
             0.0

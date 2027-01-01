@@ -4,10 +4,11 @@
 //! Dans un clip, toutes les durées sont celles du son étiré, donc de la timeline.
 
 use daw_core::{MAX_TEMPO, MIN_TEMPO, TempoMap};
-use daw_io::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape, Warp, WarpPoint};
+use daw_io::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape, TunedNote, Tuning, Warp, WarpPoint};
 use eframe::egui::{DragValue, Ui};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::curve::Point;
 use crate::project::{Clip, MIN_CLIP_SECONDS, Project, Selection};
 
 /// Ce qui change un son : points d'ancrage, durée, hauteur, puis sens.
@@ -33,6 +34,49 @@ pub struct Stretch {
         deserialize_with = "read_warp"
     )]
     pub warp: Warp,
+    /// Notes corrigées, datées dans le fichier.
+    #[serde(
+        default,
+        rename = "voice",
+        skip_serializing_if = "Tuning::is_empty",
+        serialize_with = "write_tuning",
+        deserialize_with = "read_tuning"
+    )]
+    pub tuning: Tuning,
+}
+
+/// Note corrigée, dans un projet.
+#[derive(Serialize, Deserialize)]
+struct SavedNote {
+    start: f64,
+    end: f64,
+    pitch: f32,
+    #[serde(default)]
+    shift: f32,
+    #[serde(default)]
+    steady: f32,
+}
+
+fn write_tuning<S: Serializer>(tuning: &Tuning, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(tuning.notes().map(|note| SavedNote {
+        start: note.start,
+        end: note.end,
+        pitch: note.pitch,
+        shift: note.shift,
+        steady: note.steady,
+    }))
+}
+
+fn read_tuning<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Tuning, D::Error> {
+    let notes = Vec::<SavedNote>::deserialize(deserializer)?;
+    let notes = notes.iter().map(|note| TunedNote {
+        start: note.start,
+        end: note.end,
+        pitch: note.pitch,
+        shift: note.shift,
+        steady: note.steady,
+    });
+    Ok(Tuning::new(&notes.collect::<Vec<_>>()))
 }
 
 fn write_warp<S: Serializer>(warp: &Warp, serializer: S) -> Result<S::Ok, S::Error> {
@@ -52,6 +96,7 @@ impl Default for Stretch {
             tempo: None,
             reversed: None,
             warp: Warp::default(),
+            tuning: Tuning::default(),
         }
     }
 }
@@ -66,6 +111,7 @@ impl Stretch {
         Shape::new(self.ratio, self.semitones)
             .reversed(self.reversed.is_some())
             .with_warp(self.warp.clone())
+            .with_tuning(self.tuning.clone())
     }
 
     /// Place d'un instant du fichier dans le son obtenu.
@@ -97,6 +143,7 @@ impl Stretch {
             tempo: tempo.map(|tempo| tempo.clamp(1.0, 10.0 * f64::from(MAX_TEMPO))),
             reversed: length.map(|length| length.max(0.0)),
             warp: self.warp,
+            tuning: self.tuning,
         }
     }
 
@@ -131,6 +178,12 @@ pub enum StretchEdit {
     Reset,
 }
 
+fn scale_points(points: &mut [Point], factor: f64) {
+    for point in points {
+        point.time *= factor;
+    }
+}
+
 fn tempo_at(map: &TempoMap, time: f64) -> f64 {
     f64::from(map.at(time).tempo)
 }
@@ -152,7 +205,9 @@ impl Clip {
             let factor = fresh.ratio / take.stretch.ratio;
             take.origin = (base + take.origin) * factor - start;
             take.stretch = fresh;
+            scale_points(&mut take.volume, factor);
         }
+        scale_points(&mut self.volume, factor);
         self.start = start;
         self.offset *= factor;
         self.length = (self.length * factor).max(MIN_CLIP_SECONDS);
@@ -202,6 +257,7 @@ impl Clip {
             StretchEdit::Reset => Stretch {
                 reversed: stretch.reversed,
                 warp: stretch.warp,
+                tuning: stretch.tuning,
                 ..Stretch::default()
             },
         });
@@ -215,6 +271,9 @@ impl Clip {
         }
         if !self.stretch.warp.is_empty() {
             label.push_str("  ancré");
+        }
+        if !self.stretch.tuning.is_empty() {
+            label.push_str("  corrigé");
         }
         let percent = (self.stretch.ratio * 100.0).round();
         if percent != 100.0 {
@@ -519,6 +578,19 @@ pub mod tests {
         let all = Selection::from([1]);
         project.edit_stretch(&all, StretchEdit::Tempo(90.0));
         project.edit_stretch(&all, StretchEdit::Shift(3.0));
+        let clip = &mut project.tracks[0].clips[0];
+        clip.tune(&[TunedNote {
+            start: 0.25,
+            end: 0.5,
+            pitch: 57.25,
+            shift: -0.25,
+            steady: 0.5,
+        }]);
+        clip.set_volume_points(&[Point {
+            time: 0.5,
+            value: -6.0,
+        }]);
+        let volume = clip.volume.clone();
         let file = folder.join(format!("rustudio-etire-{}.rustudio", std::process::id()));
         project.save(&file).unwrap();
         let opened = Project::load(&file).unwrap();
@@ -527,6 +599,7 @@ pub mod tests {
             opened.tracks[0].clips[0].stretch,
             project.tracks[0].clips[0].stretch
         );
+        assert_eq!(opened.tracks[0].clips[0].volume, volume);
         let mut media = Media::default();
         load(&mut media, &project);
         let old = project.tracks[0].clips[0].clone();

@@ -59,7 +59,11 @@ mod taps;
 mod templates;
 mod tempo;
 mod timeline;
+mod tuner;
 mod updates;
+mod voice;
+mod voice_editor;
+mod volume;
 mod waveform;
 
 use std::path::PathBuf;

@@ -28,6 +28,7 @@ use crate::project::{
 use crate::stretch::{self, StretchEdit};
 use crate::strip::{self, Panel, TrackAction};
 use crate::tempo;
+use crate::volume;
 
 const STRIP_WIDTH: f32 = 230.0;
 /// Bande de la boucle, au-dessus des graduations.
@@ -102,6 +103,14 @@ enum DragKind {
     FadeOut,
     /// Point d'ancrage de ce rang.
     Anchor(usize),
+}
+
+/// Courbe dont un point est tenu.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Held {
+    Strip(Strip),
+    /// Volume dessiné sur ce clip.
+    Clip(u64),
 }
 
 struct ClipDrag {
@@ -330,7 +339,10 @@ pub struct Timeline {
     /// Position musicale que règle le menu de la règle, en noires.
     mark: f64,
     /// Point de courbe tenu : tranche et rang.
-    point_drag: Option<(Strip, usize)>,
+    point_drag: Option<(Held, usize)>,
+    /// Le volume se dessine sur les clips audio.
+    draws_volume: bool,
+    volume_edit: Option<(u64, Vec<Point>)>,
     /// Courbe montrée sur chaque tranche.
     pub curves: Curves,
     /// Haut de la première piste à l'image précédente, défilement compris.
@@ -352,6 +364,8 @@ pub struct Timeline {
     take_edit: Option<(u64, TakeEdit)>,
     /// Clip MIDI à ouvrir dans l'éditeur de notes.
     pub opened: Option<u64>,
+    /// Clip audio dont on veut voir les notes chantées.
+    pub sung: Option<u64>,
     /// Double-clic dans le vide : piste et instant.
     blank: Option<(usize, f64)>,
     /// Piste ou dossier tiré par son nom.
@@ -394,6 +408,8 @@ impl Timeline {
             loop_drag: None,
             mark: 0.0,
             point_drag: None,
+            draws_volume: false,
+            volume_edit: None,
             curves: Curves::new(),
             rows_top: 0.0,
             rows: Vec::new(),
@@ -405,6 +421,7 @@ impl Timeline {
             picked: None,
             take_edit: None,
             opened: None,
+            sung: None,
             blank: None,
             moving: None,
             marker_drag: None,
@@ -764,6 +781,11 @@ impl Timeline {
         }
         if let Some(edit) = self.stretch_edit.take() {
             project.edit_stretch(&self.selected, edit);
+        }
+        if let Some((id, points)) = self.volume_edit.take()
+            && let Some(clip) = project.clip_mut(id)
+        {
+            clip.set_volume_points(&points);
         }
         match self.hit_edit.take() {
             Some((id, HitEdit::Slice)) => self.slice = Some(id),
@@ -1508,7 +1530,7 @@ impl Timeline {
             ui,
             lane,
             &response,
-            strip,
+            Held::Strip(strip),
             &shown,
             &mut points,
             &project.tempo_map(),
@@ -1536,11 +1558,7 @@ impl Timeline {
             line.push(pos2(lane.right().max(last.x), last.y));
             painter.line(line, Stroke::new(2.0, CURVE));
         }
-        let held = self.point_drag.filter(|(held, _)| *held == strip);
-        let pointer = response.hover_pos();
-        let near = held
-            .map(|(_, rank)| rank)
-            .or_else(|| self.point_at(lane, &shown, &points, pointer?));
+        let near = self.near(lane, &response, Held::Strip(strip), &shown, &points);
         for (rank, point) in points.iter().enumerate() {
             let center = place(point);
             if (lane.left() - 6.0..=lane.right() + 6.0).contains(&center.x) {
@@ -1556,21 +1574,7 @@ impl Timeline {
             ui.visuals().strong_text_color(),
         );
         if let Some(point) = near.and_then(|rank| points.get(rank)) {
-            let at = place(point);
-            // Jamais hors du couloir.
-            let below = at.y < lane.top() + 24.0;
-            let (offset, anchor) = if below {
-                (8.0, Align2::LEFT_TOP)
-            } else {
-                (-6.0, Align2::LEFT_BOTTOM)
-            };
-            painter.text(
-                at + vec2(8.0, offset),
-                anchor,
-                automation::format(&shown, point.value),
-                FontId::proportional(12.0),
-                ui.visuals().strong_text_color(),
-            );
+            self.paint_value(ui, &painter, lane, &shown, point);
         } else if response.hovered() {
             response
                 .on_hover_cursor(CursorIcon::Crosshair)
@@ -1578,6 +1582,109 @@ impl Timeline {
         }
         if changed {
             automation::set_points(project, strip, &shown, points);
+        }
+    }
+
+    /// Rang du point tenu, sinon du point sous la souris.
+    fn near(
+        &self,
+        lane: Rect,
+        response: &Response,
+        held: Held,
+        shown: &Shown,
+        points: &[Point],
+    ) -> Option<usize> {
+        let dragged = self.point_drag.filter(|(other, _)| *other == held);
+        dragged
+            .map(|(_, rank)| rank)
+            .or_else(|| self.point_at(lane, shown, points, response.hover_pos()?))
+    }
+
+    /// Valeur d'un point, écrite à côté de lui sans sortir du couloir.
+    fn paint_value(&self, ui: &Ui, painter: &Painter, lane: Rect, shown: &Shown, point: &Point) {
+        let at = self.place(lane, shown, point);
+        let (offset, anchor) = if at.y < lane.top() + 24.0 {
+            (8.0, Align2::LEFT_TOP)
+        } else {
+            (-6.0, Align2::LEFT_BOTTOM)
+        };
+        painter.text(
+            at + vec2(8.0, offset),
+            anchor,
+            automation::format(shown, point.value),
+            FontId::proportional(12.0),
+            ui.visuals().strong_text_color(),
+        );
+    }
+
+    /// Dessine le volume d'un clip audio, et le modifie à la souris si on l'a demandé.
+    fn clip_volume(&mut self, ui: &Ui, lane: Rect, rect: Rect, clip: &Clip, project: &Project) {
+        if clip.is_midi() || !(self.draws_volume || !clip.volume.is_empty()) {
+            return;
+        }
+        let shown = volume::shown();
+        let body = rect.with_min_y(rect.top() + CLIP_HEADER);
+        // Mêmes instants que le couloir, à la hauteur du clip.
+        let space = Rect::from_x_y_ranges(lane.x_range(), body.y_range());
+        let painter = ui.painter_at(body.intersect(lane));
+        let mut points = clip.volume_points();
+        let mut near = None;
+        if self.draws_volume {
+            // Les bords du clip restent attrapables.
+            let hit = body.shrink2(vec2(EDGE_WIDTH, 0.0)).intersect(lane);
+            if !hit.is_positive() {
+                return;
+            }
+            let id = ui.scope_id().with(("volume", clip.id));
+            let response = ui.interact(hit, id, Sense::click_and_drag());
+            if response.dragged_by(PointerButton::Middle) {
+                self.pan(f64::from(response.drag_delta().x));
+            }
+            let held = Held::Clip(clip.id);
+            let before = points.clone();
+            self.edit_curve(
+                ui,
+                space,
+                &response,
+                held,
+                &shown,
+                &mut points,
+                &project.tempo_map(),
+            );
+            near = self.near(space, &response, held, &shown, &points);
+            if points != before {
+                self.volume_edit = Some((clip.id, points.clone()));
+            } else if near.is_none() {
+                response
+                    .on_hover_cursor(CursorIcon::Crosshair)
+                    .on_hover_text("Cliquer : poser un point. Glisser : le déplacer. Clic droit sur un point : l'effacer. Alt : sans grille. Le clip se déplace par son nom.");
+            }
+        }
+        let strength = if self.draws_volume { 1.0 } else { 0.7 };
+        let stroke = Stroke::new(1.5, CURVE.gamma_multiply(strength));
+        let place = |point: &Point| self.place(space, &shown, point);
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            let point = Point {
+                time: clip.start,
+                value: shown.rest,
+            };
+            let line = [place(&point), pos2(rect.right(), place(&point).y)];
+            painter.extend(Shape::dashed_line(&line, stroke, 6.0, 4.0));
+            return;
+        };
+        let (first, last) = (place(first), place(last));
+        let mut line = vec![pos2(rect.left().min(first.x), first.y)];
+        line.extend(points.iter().map(place));
+        line.push(pos2(rect.right().max(last.x), last.y));
+        painter.line(line, stroke);
+        if self.draws_volume {
+            for (rank, point) in points.iter().enumerate() {
+                let radius = if near == Some(rank) { 5.0 } else { 3.5 };
+                painter.circle_filled(place(point), radius, CURVE);
+            }
+            if let Some(point) = near.and_then(|rank| points.get(rank)) {
+                self.paint_value(ui, &ui.painter_at(lane), space, &shown, point);
+            }
         }
     }
 
@@ -1606,7 +1713,7 @@ impl Timeline {
         ui: &Ui,
         lane: Rect,
         response: &Response,
-        strip: Strip,
+        held: Held,
         shown: &Shown,
         points: &mut Vec<Point>,
         map: &TempoMap,
@@ -1643,12 +1750,12 @@ impl Timeline {
                     rank
                 });
                 // Un point attrapé ne bouge que si la souris bouge.
-                self.point_drag = Some((strip, rank));
+                self.point_drag = Some((held, rank));
                 return;
             }
         }
-        if let Some((held, rank)) = self.point_drag
-            && held == strip
+        if let Some((other, rank)) = self.point_drag
+            && other == held
         {
             let moved = ui.input(|input| input.pointer.delta() != vec2(0.0, 0.0));
             if down && moved && rank < points.len() {
@@ -1705,6 +1812,7 @@ impl Timeline {
                 let name = clip.pattern.and_then(|id| track.pattern(id));
                 let name = name.map(|pattern| pattern.name.as_str());
                 self.paint_clip(ui, &painter, lane, rect, (clip, name), media, color);
+                self.clip_volume(ui, lane, rect, clip, project);
             }
         }
         if track.frozen.is_some() {
@@ -1936,6 +2044,16 @@ impl Timeline {
                         self.level_edit = level_menu(ui, clip).or(self.level_edit);
                         self.stretch_edit = stretch::menu(ui, clip).or(self.stretch_edit);
                         ui.separator();
+                        if ui
+                            .button("Corriger la voix…")
+                            .on_hover_text("Double-clic - montre les notes chantées et leur hauteur")
+                            .clicked()
+                        {
+                            self.sung = Some(clip.id);
+                            ui.close();
+                        }
+                        ui.checkbox(&mut self.draws_volume, "Dessiner le volume sur les clips")
+                            .on_hover_text("Cliquer sur un clip y pose un point du volume");
                         ui.menu_button("Attaques, ancrage, à l'envers", |ui| {
                             let settings = &mut self.hit_settings;
                             let edit = hits::menu(ui, clip, self.menu_time, settings);
@@ -1982,8 +2100,13 @@ impl Timeline {
                 grabbed: self.raw_time(lane, origin.x),
             });
         }
-        if response.double_clicked() && clip.is_midi() {
-            self.opened = Some(clip.id);
+        if response.double_clicked() {
+            let editor = if clip.is_midi() {
+                &mut self.opened
+            } else {
+                &mut self.sung
+            };
+            *editor = Some(clip.id);
         }
         if response.clicked() {
             if extend && self.selected.remove(&clip.id) {
@@ -2225,7 +2348,8 @@ impl Timeline {
             let column = frames(x, x + 1.0);
             let column = column.start..column.end.max(column.start + 1);
             if let Some(extent) = view.extent(column) {
-                let gain = clip.fade_gain(time_at(x + 0.5)) * clip.gain();
+                let time = time_at(x + 0.5);
+                let gain = clip.fade_gain(time) * clip.volume_gain(time) * clip.gain();
                 let (high, low) = (y(extent.max * gain), y(extent.min * gain));
                 let (top, bottom) = (high.min(low), high.max(low));
                 let bar = Rect::from_x_y_ranges(x..=x + 1.0, top..=bottom.max(top + 1.0));
@@ -2734,6 +2858,30 @@ mod tests {
         let (_, clip) = harness.clip(1);
         close(clip.anchors().next().unwrap().1, 0.75);
         assert_eq!((clip.start, clip.length), (0.0, 2.0));
+    }
+
+    #[test]
+    fn a_volume_is_drawn_on_a_clip() {
+        let mut harness = Harness::new();
+        harness.timeline.draws_volume = true;
+        harness.frame(Vec::new(), Modifiers::NONE);
+        let free = Modifiers::ALT;
+        harness.gesture((0.5, 40.0), (0.5, 40.0), free);
+        harness.gesture((1.0, 40.0), (1.5, 80.0), free);
+        harness.picture("volume");
+        let (_, clip) = harness.clip(1);
+        // Le clip n'a pas bougé, et le premier point non plus.
+        assert_eq!((clip.start, clip.length, clip.volume.len()), (0.0, 2.0, 2));
+        close(clip.volume[0].time, 0.5);
+        close(clip.volume[1].time, 1.5);
+        assert!(clip.volume[1].value < clip.volume[0].value - 10.0);
+        let at = harness.lanes.min + vec2(150.0, 80.0);
+        harness.click(at, PointerButton::Secondary);
+        assert_eq!(harness.clip(1).1.volume.len(), 1);
+        // Par son nom, le clip se déplace toujours.
+        harness.gesture((1.0, 8.0), (2.0, 8.0), Modifiers::NONE);
+        assert_eq!(harness.clip(1).1.start, 1.0);
+        close(harness.clip(1).1.volume_points()[0].time, 1.5);
     }
 
     #[test]

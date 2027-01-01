@@ -18,6 +18,10 @@ mixage, effets, plugins CLAP et enregistrement.
   Rustudio repère les coups et les débuts de notes, puis les cale sur la grille, scinde le
   clip ou l'envoie en morceaux dans un kit. Un point d'ancrage, tiré en bas du clip, étire le
   son autour de lui seulement.
+- **Voix** : double-clic sur un clip audio pour voir ses notes chantées. Tirez une note, ou amenez-les
+  toutes vers la gamme, plus ou moins fort ; le vibrato reste, ou s'efface. Les notes que vous ne
+  touchez pas restent telles quelles. Le même menu dessine le volume sur le clip. L'accordeur
+  est dans le menu Fichier.
 - **Organisation** : clic droit sur le nom d'une piste pour choisir sa couleur, la dupliquer
   avec ses effets et ses plugins, ou la ranger dans un dossier. Un dossier se replie, se
   déplace d'un bloc, et a son muet et son solo.
@@ -159,7 +163,7 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Maj+M | Poser un repère à la tête de lecture |
 | Ctrl+← / Ctrl+→ | Repère précédent / suivant |
 | Q | Quantifier les notes sur la grille |
-| ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj |
+| ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj. Voix : d'un demi-ton, ou de 5 centièmes avec Alt |
 | → / ← / Retour arrière | Pas à pas : silence ou note plus longue / reculer / effacer le dernier pas |
 | S | Scinder à la tête de lecture |
 | X | Fondu enchaîné entre les clips audio voisins |

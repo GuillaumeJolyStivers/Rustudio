@@ -46,7 +46,9 @@ use crate::taps::Taps;
 use crate::templates::{Kind, Templates};
 use crate::tempo;
 use crate::timeline::{self, Place, Playback, Timeline};
+use crate::tuner::Tuner;
 use crate::updates::Updates;
+use crate::voice_editor::VoiceEditor;
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
 const IDLE_REFRESH: Duration = Duration::from_millis(200);
@@ -210,6 +212,7 @@ enum Action {
     SaveTemplate,
     ManageTemplates,
     AudioDevices,
+    Tuner,
     About,
     OpenRecent(usize),
     ForgetRecent,
@@ -293,6 +296,8 @@ pub struct App {
     browser: Browser,
     timeline: Timeline,
     piano: PianoRoll,
+    voice: VoiceEditor,
+    tuner: Tuner,
     clipboard: Clipboard,
     /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
     metronome: bool,
@@ -360,6 +365,8 @@ impl App {
             browser: Browser::default(),
             timeline: Timeline::new(),
             piano: PianoRoll::new(),
+            voice: VoiceEditor::new(),
+            tuner: Tuner::default(),
             clipboard: Clipboard::default(),
             metronome: false,
             count_in: false,
@@ -1111,7 +1118,7 @@ impl App {
         let count = self.document.project.tracks.len();
         self.timeline.armed.retain(|track| *track < count);
         // Une piste MIDI n'a pas besoin du micro.
-        if self.listening_track().is_none() {
+        if self.listening_track().is_none() && !self.tuner.open {
             self.input = None;
         } else if self.input.is_none()
             && let Some(session) = &mut self.session
@@ -1127,9 +1134,37 @@ impl App {
                 Err(error) => {
                     let tracks = &self.document.project.tracks;
                     self.timeline.armed.retain(|track| tracks[*track].is_midi());
-                    self.fail(format!("Enregistrement impossible : {error}."));
+                    let what = if self.tuner.open {
+                        "Accordeur"
+                    } else {
+                        "Enregistrement"
+                    };
+                    self.tuner.open = false;
+                    self.fail(format!("{what} impossible : {error}."));
                 }
             }
+        }
+    }
+
+    /// L'accordeur ouvre l'entrée tant que sa fenêtre est là.
+    fn show_tuner(&mut self, ctx: &Context) {
+        let open = self.tuner.open;
+        let Some(input) = &mut self.input else {
+            self.tuner.silence();
+            if open {
+                self.tuner.show(ctx, None);
+            }
+            return;
+        };
+        let rate = input.info().sample_rate;
+        let heard = input.tuned(open);
+        if open {
+            self.tuner.listen(rate, heard);
+            let name = input.info().device.to_string();
+            self.tuner.show(ctx, Some(&name));
+        } else {
+            heard.for_each(drop);
+            self.tuner.silence();
         }
     }
 
@@ -2132,6 +2167,13 @@ impl App {
                 _ => {}
             }
         }
+        if self.voice.is_active() {
+            match action {
+                Action::Delete => return self.voice.reset(project),
+                Action::SelectAll => return self.voice.select_all(project),
+                _ => {}
+            }
+        }
         let selected = &mut self.timeline.selected;
         match action {
             Action::New => self.leave(ctx, Leave::New),
@@ -2218,6 +2260,7 @@ impl App {
             }
             Action::Delete => project.remove_clips(selected),
             Action::AudioDevices => self.audio_panel.open(ctx),
+            Action::Tuner => self.tuner.open = !self.tuner.open,
             Action::About => self.about = true,
             Action::OpenRecent(index) => {
                 if let Some(path) = self.settings.recent.get(index).cloned() {
@@ -2375,6 +2418,7 @@ impl App {
             item(ui, files, "Rassembler les fichiers", "", Action::Collect);
             ui.separator();
             item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
+            item(ui, self.session.is_some(), "Accordeur…", "", Action::Tuner);
             ui.separator();
             item(ui, true, "À propos de Rustudio…", "", Action::About);
         });
@@ -3243,6 +3287,20 @@ impl eframe::App for App {
                 })
                 .inner;
         }
+        if self.voice.is_open() {
+            let editable = self.recording.is_none();
+            Panel::bottom("voice")
+                .resizable(true)
+                .default_size(280.0)
+                .min_size(140.0)
+                .show(ui, |ui| {
+                    if !editable {
+                        ui.disable();
+                    }
+                    let project = &mut self.document.project;
+                    self.voice.show(ui, project, &self.media, status.playhead);
+                });
+        }
         self.show_browser(ui, status.playhead);
         let mut started = None;
         let central = ui.available_rect_before_wrap();
@@ -3283,7 +3341,12 @@ impl eframe::App for App {
             .inner;
         self.drag_sound(ui, central);
         if let Some(clip) = self.timeline.opened.take() {
+            self.voice.close();
             self.piano.open(clip);
+        }
+        if let Some(clip) = self.timeline.sung.take() {
+            self.piano.close();
+            self.voice.open(clip);
         }
         if let Some(clip) = self.timeline.slice.take()
             && let Err(error) = self.start_slicing(&ctx, clip)
@@ -3371,6 +3434,7 @@ impl eframe::App for App {
             self.fail(format!("Favoris non mémorisés : {error}."));
         }
         self.show_audio_panel(&ctx);
+        self.show_tuner(&ctx);
         self.show_about(&ctx);
         self.show_export(&ctx);
         if let Some(told) = self.templates.show(&ctx) {

@@ -224,6 +224,7 @@ fn offline_render_is_identical_and_leaves_the_player_alone() {
             fade_in,
             fade_out: 0,
             gain: 1.0,
+            volume: None,
         };
         // Régions superposées, coupées et prises loin les unes des autres.
         let regions = vec![

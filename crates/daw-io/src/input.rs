@@ -21,6 +21,9 @@ use crate::take::{Take, TakeSource};
 const BUFFER_SECONDS: usize = 5;
 const PACKET_CAPACITY: usize = 16_384;
 
+/// Son gardé pour l'accordeur. Pleine, la file en perd : il mesurera la suite.
+const TUNER_SAMPLES: usize = 16_384;
+
 /// Tampon reçu du pilote.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Packet {
@@ -43,6 +46,8 @@ struct Shared {
     peaks: Box<[AtomicU32]>,
     /// Canaux écoutés : le premier, et le dernier dans les 16 bits du haut.
     monitored: AtomicU32,
+    /// L'accordeur est ouvert.
+    tuning: AtomicBool,
 }
 
 impl Shared {
@@ -51,6 +56,7 @@ impl Shared {
             capturing: Arc::default(),
             peaks: (0..channels).map(|_| AtomicU32::new(0)).collect(),
             monitored: AtomicU32::new(0),
+            tuning: AtomicBool::new(false),
         }
     }
 
@@ -74,6 +80,8 @@ pub struct AudioInput {
     shared: Arc<Shared>,
     /// Jamais verrouillé par le callback, qui n'a que l'autre bout des files.
     feed: Arc<Mutex<Feed>>,
+    /// Ce que l'accordeur écoute.
+    tuned: Consumer<f32>,
 }
 
 impl AudioInput {
@@ -95,7 +103,7 @@ impl AudioInput {
         let shared = Arc::new(Shared::new(config.channels.max(1)));
         shared.monitor(channel_range(choice.channels, config.channels));
         let (listener, source) = monitor(config.sample_rate, engine_rate);
-        let (capture, feed) = Capture::new(&config, listener, Arc::clone(&shared));
+        let (capture, feed, tuned) = Capture::new(&config, listener, Arc::clone(&shared));
         let build = for_format!(format, build_stream);
         let stream = build(&device, config, capture, Arc::clone(&status))?;
         stream.play()?;
@@ -105,6 +113,7 @@ impl AudioInput {
             status,
             shared,
             feed: Arc::new(Mutex::new(feed)),
+            tuned,
         };
         Ok((input, source))
     }
@@ -121,6 +130,13 @@ impl AudioInput {
     /// Canaux à faire entendre.
     pub fn monitor(&self, choice: Option<InputChannels>) {
         self.shared.monitor(self.channels(choice));
+    }
+
+    /// Son des canaux écoutés, réunis, depuis le dernier appel. Le premier appel met
+    /// l'accordeur en marche, `listen` à faux l'arrête.
+    pub fn tuned(&mut self, listen: bool) -> impl Iterator<Item = f32> {
+        self.shared.tuning.store(listen, Ordering::Relaxed);
+        std::iter::from_fn(|| self.tuned.pop().ok())
     }
 
     pub fn fault(&self) -> Option<StreamFault> {
@@ -186,20 +202,27 @@ where
 struct Capture {
     packets: Producer<Packet>,
     samples: Producer<f32>,
+    tuned: Producer<f32>,
     listener: MonitorInput,
     shared: Arc<Shared>,
     channels: usize,
 }
 
 impl Capture {
-    fn new(config: &StreamConfig, listener: MonitorInput, shared: Arc<Shared>) -> (Self, Feed) {
+    fn new(
+        config: &StreamConfig,
+        listener: MonitorInput,
+        shared: Arc<Shared>,
+    ) -> (Self, Feed, Consumer<f32>) {
         let channels = usize::from(config.channels.max(1));
         let capacity = config.sample_rate as usize * channels * BUFFER_SECONDS;
         let (sample_tx, sample_rx) = RingBuffer::new(capacity);
         let (packet_tx, packet_rx) = RingBuffer::new(PACKET_CAPACITY);
+        let (tuned_tx, tuned_rx) = RingBuffer::new(TUNER_SAMPLES);
         let capture = Self {
             packets: packet_tx,
             samples: sample_tx,
+            tuned: tuned_tx,
             listener,
             shared,
             channels,
@@ -208,7 +231,7 @@ impl Capture {
             packets: packet_rx,
             samples: sample_rx,
         };
-        (capture, feed)
+        (capture, feed, tuned_rx)
     }
 
     /// Corps du callback audio.
@@ -235,6 +258,18 @@ impl Capture {
                 })
             }));
 
+        if self.shared.tuning.load(Ordering::Relaxed) {
+            for frame in data.chunks_exact(self.channels) {
+                let heard = monitored.map(|index| {
+                    let sample = frame.get(index);
+                    sample.map_or(0.0, |sample| f32::from_sample_(*sample))
+                });
+                if self.tuned.push(0.5 * (heard[0] + heard[1])).is_err() {
+                    break;
+                }
+            }
+        }
+
         if !self.shared.capturing.load(Ordering::Acquire) || self.packets.is_full() {
             return;
         }
@@ -259,7 +294,7 @@ mod tests {
         };
         let shared = Arc::new(Shared::new(channels));
         let (listener, _) = monitor(100, 100);
-        let (capture, feed) = Capture::new(&config, listener, Arc::clone(&shared));
+        let (capture, feed, _) = Capture::new(&config, listener, Arc::clone(&shared));
         (capture, feed, shared)
     }
 
@@ -292,6 +327,23 @@ mod tests {
         assert_eq!(shared.monitored(), [3, 3]);
         shared.monitor(30..32);
         assert_eq!(shared.monitored(), [30, 31]);
+    }
+
+    #[test]
+    fn the_tuner_hears_the_listened_channels_only_when_open() {
+        let (mut capture, _feed, shared) = capture(3);
+        let (tuned, mut heard) = RingBuffer::new(3);
+        capture.tuned = tuned;
+        shared.monitor(1..3);
+        let data = [0.9_f32, 0.5, 0.25, 0.9, -0.5, 0.5];
+        capture.receive(&data, 0);
+        assert!(heard.pop().is_err());
+        shared.tuning.store(true, Ordering::Relaxed);
+        // File pleine : le reste est perdu, sans attente.
+        capture.receive(&data, 1);
+        capture.receive(&data, 2);
+        let heard: Vec<f32> = std::iter::from_fn(|| heard.pop().ok()).collect();
+        assert_eq!(heard, [0.375, 0.0, 0.375]);
     }
 
     #[test]
