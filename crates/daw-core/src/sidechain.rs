@@ -9,6 +9,7 @@ use crate::effects::Delay;
 use crate::engine::{INTERNAL_BLOCK, MAX_BUSES, MAX_TRACKS};
 use crate::plugin::is_audible;
 use crate::scope::Scope;
+use crate::team::Cells;
 
 /// Rang du mixage général après les bus.
 pub(crate) const MASTER: usize = MAX_BUSES;
@@ -77,8 +78,8 @@ struct Late {
 }
 
 pub(crate) struct Sidechains {
-    /// Rangs des pistes, chacune après son pilote.
-    order: Box<[u8]>,
+    /// Nombre de pilotes à la suite avant chaque piste.
+    depths: Box<[u8]>,
     drivers: Box<[Option<u8>]>,
     /// Pistes dont le son sert à une autre tranche.
     driving: Box<[bool]>,
@@ -97,7 +98,7 @@ impl Sidechains {
             delayed: Tap::SILENCE,
         });
         Self {
-            order: (0..MAX_TRACKS).map(|track| track as u8).collect(),
+            depths: vec![0; MAX_TRACKS].into_boxed_slice(),
             drivers: vec![None; MAX_TRACKS].into_boxed_slice(),
             driving: vec![false; MAX_TRACKS].into_boxed_slice(),
             taps: (0..MAX_TRACKS).map(|_| Tap::SILENCE).collect(),
@@ -118,7 +119,6 @@ impl Sidechains {
         }
         let (mut placed, mut climbed) = ([false; MAX_TRACKS], [false; MAX_TRACKS]);
         let mut chain = [0_u8; MAX_TRACKS];
-        let mut count = 0;
         for start in 0..MAX_TRACKS {
             // Remonte de pilote en pilote, puis range dans l'autre sens.
             let mut depth = 0;
@@ -134,9 +134,10 @@ impl Sidechains {
                 next = self.drivers[at];
             }
             for track in chain[..depth].iter().rev() {
-                placed[usize::from(*track)] = true;
-                self.order[count] = *track;
-                count += 1;
+                let track = usize::from(*track);
+                placed[track] = true;
+                let driver = self.drivers[track].map(usize::from);
+                self.depths[track] = driver.map_or(0, |driver| self.depths[driver] + 1);
             }
         }
         for (rank, slot) in self.late.iter_mut().enumerate() {
@@ -171,49 +172,67 @@ impl Sidechains {
         }
     }
 
-    /// Piste à calculer en `rank`-ième.
-    pub fn at(&self, rank: usize) -> usize {
-        usize::from(self.order[rank])
+    /// Une piste se calcule après toutes celles d'une profondeur moindre.
+    pub fn depths(&self) -> &[u8] {
+        &self.depths
     }
 
-    /// Son du pilote de cette piste, déjà calculé, et place où laisser le sien.
-    pub fn track(&mut self, track: usize, frames: usize) -> Links<'_> {
-        let driving = self.driving[track];
-        match self.drivers[track].map(usize::from) {
-            Some(driver) => {
-                let Ok([own, driver]) = self.taps.get_disjoint_mut([track, driver]) else {
-                    return Links::default();
-                };
-                Links {
-                    key: Some(driver.key(frames)),
-                    tap: driving.then_some(own),
-                    scope: None,
-                }
-            }
-            None => Links {
-                key: None,
-                tap: driving.then(|| &mut self.taps[track]),
-                scope: None,
-            },
+    /// Liens des pistes, à donner à des threads différents.
+    pub fn tracks(&mut self) -> TrackLinks<'_> {
+        TrackLinks {
+            drivers: &self.drivers,
+            driving: &self.driving,
+            taps: Cells::new(&mut self.taps),
         }
     }
 
-    /// Son du pilote d'un bus ou du mixage général, à son retard. À appeler une fois
-    /// par morceau.
-    pub fn late(&mut self, rank: usize, frames: usize) -> Links<'_> {
-        let slot = &mut self.late[rank];
-        let Some(driver) = slot.driver else {
-            return Links::default();
-        };
-        let source = self.taps[driver].key(frames);
-        slot.delayed.record(Some((source.left, source.right)));
-        let (left, right) = (&mut slot.delayed.left, &mut slot.delayed.right);
-        let (left, right) = (&mut left[..frames], &mut right[..frames]);
-        slot.delay.process(left, right);
-        slot.delayed.sounding = is_audible(left, right);
+    /// Retarde le son des pilotes des bus et du mixage général. À appeler une fois par
+    /// morceau, après les pistes.
+    pub fn delay(&mut self, frames: usize) {
+        for slot in &mut self.late {
+            let Some(driver) = slot.driver else {
+                continue;
+            };
+            let source = self.taps[driver].key(frames);
+            slot.delayed.record(Some((source.left, source.right)));
+            let (left, right) = (&mut slot.delayed.left, &mut slot.delayed.right);
+            let (left, right) = (&mut left[..frames], &mut right[..frames]);
+            slot.delay.process(left, right);
+            slot.delayed.sounding = is_audible(left, right);
+        }
+    }
+
+    /// Son du pilote d'un bus ou du mixage général, à son retard.
+    pub fn late(&self, rank: usize, frames: usize) -> Links<'_> {
+        let slot = &self.late[rank];
         Links {
-            key: Some(slot.delayed.key(frames)),
+            key: slot.driver.map(|_| slot.delayed.key(frames)),
             tap: None,
+            scope: None,
+        }
+    }
+}
+
+/// Ce que les pistes s'échangent pendant qu'elles se calculent.
+pub(crate) struct TrackLinks<'a> {
+    drivers: &'a [Option<u8>],
+    driving: &'a [bool],
+    taps: Cells<'a, Tap>,
+}
+
+impl TrackLinks<'_> {
+    /// Son du pilote de cette piste, déjà calculé, et place où laisser le sien.
+    ///
+    /// # Safety
+    /// Un seul appelant par piste à la fois, et toutes les pistes moins profondes sont
+    /// finies.
+    pub unsafe fn of(&self, track: usize, frames: usize) -> Links<'_> {
+        let driver = self.drivers[track].map(usize::from);
+        Links {
+            // SAFETY: le pilote est moins profond, donc fini : plus personne n'y écrit.
+            key: driver.map(|driver| unsafe { self.taps.read(driver) }.key(frames)),
+            // SAFETY: seule cette piste écrit ici, et qui la suit attend qu'elle ait fini.
+            tap: self.driving[track].then(|| unsafe { self.taps.get(track) }),
             scope: None,
         }
     }
@@ -237,24 +256,20 @@ mod tests {
             _ => None,
         };
         chains.connect(drivers, |rank| (rank == MASTER).then_some(6));
-        let place = |track: u8| chains.order.iter().position(|t| *t == track).unwrap();
-        assert!(place(5) < place(3) && place(3) < place(0));
+        assert_eq!([5, 3, 0].map(|track| chains.depths[track]), [0, 1, 2]);
         assert_eq!(chains.drivers[0], Some(3));
         assert_eq!(
             (chains.drivers[7], chains.drivers[8]),
             (Some(8), None),
             "le cercle est coupé à un seul endroit"
         );
-        assert!(place(8) < place(7));
+        assert_eq!([8, 7].map(|track| chains.depths[track]), [0, 1]);
         assert_eq!((chains.drivers[9], chains.drivers[10]), (None, None));
-        let mut order = chains.order.to_vec();
-        order.sort_unstable();
-        assert!(order.iter().copied().eq(0..MAX_TRACKS as u8));
         let driving: Vec<_> = (0..MAX_TRACKS).filter(|t| chains.driving[*t]).collect();
         assert_eq!(driving, [3, 5, 6, 8]);
 
-        // Sans pilote, l'ordre des pistes revient.
+        // Sans pilote, toutes se calculent ensemble.
         chains.connect(|_| None, |_| None);
-        assert!(chains.order.iter().copied().eq(0..MAX_TRACKS as u8));
+        assert!(chains.depths.iter().all(|depth| *depth == 0));
     }
 }

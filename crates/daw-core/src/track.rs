@@ -61,6 +61,14 @@ pub(crate) struct Outputs {
     pub buses: [Mix; MAX_BUSES],
 }
 
+/// Ce qu'une piste vient de calculer, avant d'être mélangé.
+struct Rendered {
+    left: [f32; INTERNAL_BLOCK],
+    right: [f32; INTERNAL_BLOCK],
+    /// `None` : rien à ajouter.
+    activity: Option<Activity>,
+}
+
 /// Piste audio : un contenu, une tranche, une sortie et des départs.
 pub(crate) struct Track {
     playlist: Option<Arc<Playlist>>,
@@ -99,6 +107,7 @@ pub(crate) struct Track {
     automated_sends: [Option<f32>; MAX_BUSES],
     to_master: Smoother,
     to_buses: [Smoother; MAX_BUSES],
+    rendered: Rendered,
 }
 
 impl Track {
@@ -128,6 +137,11 @@ impl Track {
             automated_sends: [None; MAX_BUSES],
             to_master: level(1.0),
             to_buses: std::array::from_fn(|_| level(0.0)),
+            rendered: Rendered {
+                left: [0.0; INTERNAL_BLOCK],
+                right: [0.0; INTERNAL_BLOCK],
+                activity: None,
+            },
         }
     }
 
@@ -452,18 +466,17 @@ impl Track {
         self.end
     }
 
-    /// Ajoute `frames` échantillons (au plus `INTERNAL_BLOCK`) au mixage général et
-    /// aux bus. Sans `source`, seules les notes jouées à la main, l'entrée écoutée
-    /// (`input`) et la fin des effets s'entendent.
-    pub fn mix_into(
+    /// Calcule `frames` échantillons (au plus `INTERNAL_BLOCK`), à ajouter ensuite avec
+    /// [`mix`](Self::mix). Sans `source`, seules les notes jouées à la main, l'entrée
+    /// écoutée (`input`) et la fin des effets s'entendent.
+    pub fn render(
         &mut self,
         state: &PlayState,
         source: Option<Source>,
         input: Option<[&[f32]; 2]>,
         frames: usize,
         links: Links,
-        outputs: &mut Outputs,
-    ) -> Activity {
+    ) {
         if self.arp.is_busy() {
             self.arp.advance(state, frames);
             for index in 0..self.arp.events().len() {
@@ -474,8 +487,11 @@ impl Track {
                 }
             }
         }
-        let (mut left, mut right) = ([0.0; INTERNAL_BLOCK], [0.0; INTERNAL_BLOCK]);
-        let (left, right) = (&mut left[..frames], &mut right[..frames]);
+        let rendered = &mut self.rendered;
+        let left = &mut rendered.left[..frames];
+        let right = &mut rendered.right[..frames];
+        left.fill(0.0);
+        right.fill(0.0);
         let mut fed = match (source, &self.playlist) {
             (Some(source), Some(playlist)) => read(playlist, source, left, right),
             _ => false,
@@ -496,14 +512,7 @@ impl Track {
                 params: self.channel.instrument_params(),
             };
             instrument.process(state, events, in_left, in_right);
-            let apart = distribute(
-                &**instrument,
-                self.side.as_deref_mut(),
-                &mut self.side_level,
-                &mut outputs.buses,
-                in_left,
-                in_right,
-            );
+            let apart = distribute(&**instrument, self.side.as_deref_mut(), in_left, in_right);
             let played = is_audible(in_left, in_right);
             self.sounding = played || apart;
             played
@@ -547,10 +556,22 @@ impl Track {
                 *right += *in_right;
             }
         }
-        let Some(activity) = self.channel.process(state, fed, links, left, right) else {
+        rendered.activity = self.channel.process(state, fed, links, left, right);
+    }
+
+    /// Ajoute au mixage général et aux bus ce qui vient d'être calculé. Toujours dans le
+    /// même ordre de pistes : une somme d'arrondis en dépend.
+    pub fn mix(&mut self, frames: usize, outputs: &mut Outputs) -> Activity {
+        let side = self.side.as_deref_mut();
+        if !side.is_some_and(|side| side.mix(frames, &mut self.side_level, &mut outputs.buses)) {
+            self.side_level.snap();
+        }
+        let Some(activity) = self.rendered.activity else {
             self.settle();
             return Activity::default();
         };
+        let left = &self.rendered.left[..frames];
+        let right = &self.rendered.right[..frames];
         outputs.master.add(left, right, &mut self.to_master);
         for (bus, level) in outputs.buses.iter_mut().zip(&mut self.to_buses) {
             bus.add(left, right, level);

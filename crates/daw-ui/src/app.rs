@@ -21,6 +21,7 @@ use crate::analyzer::{self, Analyzer, Compared};
 use crate::audio_panel::AudioPanel;
 use crate::audition;
 use crate::browser::{self, Browser, Dragged};
+use crate::charge::LoadPanel;
 use crate::collect;
 use crate::creator::{Creator, Sending};
 use crate::cursor;
@@ -298,6 +299,7 @@ pub struct App {
     piano: PianoRoll,
     voice: VoiceEditor,
     tuner: Tuner,
+    load: LoadPanel,
     clipboard: Clipboard,
     /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
     metronome: bool,
@@ -367,6 +369,7 @@ impl App {
             piano: PianoRoll::new(),
             voice: VoiceEditor::new(),
             tuner: Tuner::default(),
+            load: LoadPanel::default(),
             clipboard: Clipboard::default(),
             metronome: false,
             count_in: false,
@@ -2757,8 +2760,10 @@ impl App {
                     info.sample_rate,
                     info.channels,
                     info.format,
-                    session.output.xruns()
+                    // Windows ne signale pas toujours les siennes.
+                    session.output.xruns().max(session.engine.late_blocks())
                 ));
+                self.load.status(ui, session.engine.load());
                 let waits = session.engine.disk_waits();
                 if waits > 0 {
                     ui.colored_label(
@@ -3435,6 +3440,10 @@ impl eframe::App for App {
         }
         self.show_audio_panel(&ctx);
         self.show_tuner(&ctx);
+        if let Some(session) = &self.session {
+            let project = &self.document.project;
+            self.load.show(&ctx, project, &session.engine);
+        }
         self.show_about(&ctx);
         self.show_export(&ctx);
         if let Some(told) = self.templates.show(&ctx) {

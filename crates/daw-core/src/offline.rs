@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use crate::engine::{AudioProcessor, Command, build};
+use crate::team::Helpers;
 
 const BLOCK_FRAMES: usize = 1024;
 /// Prolongement maximal après le contenu, pour la fin d'une réverbération. Un écho
@@ -41,7 +42,7 @@ pub fn render_range<E: From<io::Error>>(
     (start, end): (u64, Option<u64>),
     mut sink: impl FnMut(&[f32], &[f32]) -> Result<(), E>,
 ) -> Result<(), E> {
-    let (handle, mut processor) = build(sample_rate, 1, 0);
+    let (handle, mut processor) = build(sample_rate, 1, 0, Helpers::available(|work| work()));
     handle.set_master_gain(master_gain);
     // Sans quoi le début glisserait de 0 dB vers le volume voulu.
     processor.settle_master_gain();

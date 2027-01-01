@@ -23,6 +23,7 @@ mod equalizer;
 mod gate;
 mod limiter;
 mod live;
+mod load;
 mod loudness;
 mod meter;
 mod metronome;
@@ -43,6 +44,7 @@ pub mod sound;
 mod space;
 mod streaming;
 pub mod synth;
+mod team;
 mod tempo;
 mod track;
 mod transport;
@@ -62,7 +64,7 @@ pub use disk::SampleSource;
 pub use drums::Drum;
 pub use engine::{
     AudioProcessor, Command, CommandQueueFull, EngineHandle, MAX_BUSES, MAX_TRACKS,
-    MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine,
+    MIN_LOOP_FRAMES, Strip, TransportSnapshot, create_engine, create_engine_with,
 };
 pub use limiter::{CEILING_RANGE, Limiter, LimiterSettings};
 pub use live::LiveInput;
@@ -78,6 +80,7 @@ pub use preview::Preview;
 pub use sampler::{Bank, Envelope, SampleLoop, Zone};
 pub use side::SideOutputs;
 pub use space::Space;
+pub use team::Helpers;
 pub use tempo::{
     DEFAULT_TEMPO, GridLine, LineKind, MAX_TEMPO, MAX_TEMPO_MARKS, MIN_TEMPO, MusicalPosition,
     Section, Signature, TempoMap, TempoMark,

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SizedSample, Stream, StreamConfig};
-use daw_core::{AudioProcessor, EngineHandle, create_engine};
+use daw_core::{AudioProcessor, EngineHandle, Helpers, create_engine_with};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::devices::{DeviceRef, buffer_size, output_device};
@@ -19,6 +19,17 @@ use crate::take::Anchor;
 const SCRATCH_FRAMES: usize = 1024;
 /// Plusieurs secondes de callbacks, le temps qu'un disque lent réponde.
 const ANCHOR_CAPACITY: usize = 8192;
+
+/// Travail d'un thread qui aide celui du son, à la même priorité que lui.
+fn help(work: &mut dyn FnMut()) {
+    // Durée habituelle d'un tampon ; elle règle la priorité sous macOS et Linux.
+    let priority = audio_thread_priority::promote_current_thread_to_real_time(480, 48_000);
+    assert_no_alloc(work);
+    if let Ok(priority) = priority {
+        // Le thread se termine : un échec est sans effet.
+        let _ = audio_thread_priority::demote_current_thread_from_real_time(priority);
+    }
+}
 
 /// Flux de sortie actif. Le détruire arrête le son.
 pub struct AudioOutput {
@@ -48,7 +59,7 @@ impl AudioOutput {
         };
         let info = StreamInfo::new(&device, &config, format);
 
-        let (handle, processor) = create_engine(config.sample_rate);
+        let (handle, processor) = create_engine_with(config.sample_rate, Helpers::available(help));
         let status = Arc::new(Status::default());
         let (anchor_tx, anchor_rx) = RingBuffer::new(ANCHOR_CAPACITY);
         let (note_tx, note_rx) = RingBuffer::new(ANCHOR_CAPACITY);
@@ -174,6 +185,7 @@ fn to_device<T: FromSample<f32>>(sample: f32) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use daw_core::create_engine;
     use daw_core::{AudioClip, Command, Playlist};
 
     fn playing_renderer(channels: usize) -> (EngineHandle, Renderer) {

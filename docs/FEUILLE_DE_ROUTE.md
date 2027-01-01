@@ -47,6 +47,7 @@
 | Mise à jour en un clic | Avant l'étape 41 : la nouvelle version se télécharge et s'installe depuis Rustudio, sans repasser par l'installateur, puis se rouvre sur le même projet. Empreinte vérifiée, annulation possible, ancienne version remise en cas d'échec. Essayé en entier sous Windows ; reste à valider : un vrai Mac et un vrai paquet Debian |
 | 41. Clips audio en détail | Lecture à l'envers. Attaques repérées au chargement, avec une sensibilité au choix : le clip se cale sur la grille, plus ou moins fort, se scinde ou devient un kit avec les notes qui refont son rythme. Points d'ancrage à poser et à tirer sur le clip : le son s'étire entre eux, les bords ne bougent pas. Une batterie jouée à la main, avec jusqu'à 35 ms d'écart, garde ses huit coups, chacun à moins d'une milliseconde de la grille |
 | 42. Voix | Double-clic sur un clip audio : ses notes chantées, leur hauteur et son mouvement. Une note se tire à la main ou va à la hauteur juste la plus proche, gamme du projet ou demi-ton, avec une force et une stabilité au choix ; elle se scinde, et reprend sa hauteur d'origine. Le timbre ne change pas. Sur une phrase parlée de synthèse, les notes corrigées arrivent presque toutes à moins de 5 centièmes de demi-ton, et les autres sont identiques échantillon par échantillon. Volume dessiné sur le clip. Accordeur sur l'entrée, de la basse à cinq cordes à la voix |
+| 43. Plusieurs cœurs | Un projet de 128 pistes, avec 40 instruments chargés et autant de réverbérations, demandait 171 % du temps disponible sur un cœur ; réparti sur huit threads, il en prend 29 %. Sur une vraie sortie son, la lecture avance de 21 s en 21 s, contre 11 s sur un seul cœur. Même son à l'échantillon près quel que soit le nombre de threads, et l'export en profite. Charge totale en bas de la fenêtre ; un clic montre celle de chaque piste |
 
 ## À valider avec du vrai matériel
 
@@ -77,7 +78,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
-| 43. Plusieurs cœurs | Pistes et bus répartis entre plusieurs threads audio, sans verrou ni allocation ; charge affichée par piste | Un projet trop lourd pour un cœur joue sans coupure, avec le même son qu'à l'export |
 | **Version 0.8 : matériel et solidité** | | |
 | 44. Contrôleurs et synchronisation | Bouton d'un contrôleur lié à un réglage en le tournant ; automation enregistrée pendant la lecture ; pistes MIDI vers un synthétiseur extérieur ; horloge MIDI envoyée | Une prise de volume faite au contrôleur se relit à l'identique, et un appareil extérieur reste calé dix minutes |
 | 45. Interface pour tous | Anglais en plus du français ; thème et taille de l'interface au choix ; raccourcis modifiables ; aide intégrée ; parcours complet au clavier et au lecteur d'écran | Une personne qui ne parle pas français enregistre et exporte un morceau sans aide |
@@ -97,8 +97,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
   mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
   callback, avec une version par octave pour ne pas siffler dans l'aigu.
-- **Étape 43** : la plus risquée. Elle commence par une mesure : si les grands projets tiennent
-  déjà sur un cœur, elle passe après la version 0.8.
 - **Étape 44** : une bonne part ne se valide qu'avec un vrai contrôleur et un vrai synthétiseur.
 - **Étape 47** : l'agent passe par `Project`, comme l'interface, jamais par le moteur : l'annulation
   et la copie de secours suivent seules. Écraser un fichier, enregistrer du son ou sortir du
@@ -337,6 +335,17 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 - `snapshot.rs` dessine l'interface sans carte graphique pendant les tests, si
   `RUSTUDIO_IMAGES` donne un dossier : utile quand l'écran est en veille, où la vraie fenêtre
   reste blanche.
+- Une piste se calcule en deux temps : `render`, sur n'importe quel thread et dans son propre
+  tampon, puis `mix`, sur le thread audio et toujours dans le même ordre. Une somme d'arrondis
+  dépend de l'ordre : c'est ce qui garde le son identique.
+- `team.rs` tient tout le partage entre threads. Le thread audio prend des tâches lui aussi, et
+  n'attend que celles déjà commencées, jamais un réveil. Les pilotes de compresseurs passent
+  dans une vague précédente ; les bus, étage par étage.
+- Un petit projet reste sur un thread : réveiller les autres coûterait plus. `load.rs` en décide
+  d'après le travail récent.
+- Windows ne signale pas un calcul trop lent comme une coupure : le moteur compte lui-même ses
+  blocs en retard (`late_blocks`). `cargo run --release -p daw-core --example charge` mesure des
+  projets types.
 - L'écoute du volet de fichiers est une voix du moteur hors du projet (`daw-core/preview.rs`) :
   toujours en mémoire, après les effets du mixage général, avant son volume et le limiteur.
   L'export ne la connaît pas. Une boucle déduit sa place de l'instant du projet, à chaque bloc : elle

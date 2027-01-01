@@ -133,6 +133,7 @@ La liste réunit tous les systèmes : chaque paquet n'en contient qu'une partie.
   litrs 1.1.0 — MIT OR Apache-2.0
   lock_api 0.4.14 — MIT OR Apache-2.0
   log 0.4.35 — MIT OR Apache-2.0
+  mach2 0.4.3 — BSD-2-Clause OR MIT OR Apache-2.0
   mach2 0.6.0 — BSD-2-Clause OR MIT OR Apache-2.0
   memchr 2.8.4 — Unlicense OR MIT
   memmap2 0.9.12 — MIT OR Apache-2.0
@@ -701,7 +702,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-alsa 0.11.0, async-trait 0.1.95, audio-codec-algorithms 0.8.1, color 0.3.3, fdeflate 0.3.7, fearless_simd 1.4.0, fearless_simd_macros 0.1.0, image 0.25.10, itoa 1.0.19, libc 0.2.192, linebender_resource_handle 0.1.1, litrs 1.1.0, mach2 0.6.0, miniz_oxide 0.8.9, miniz_oxide 0.9.1, pin-project-lite 0.2.19, proc-macro2 1.0.112, quote 1.0.47, raw-window-handle 0.6.2, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, syn 2.0.119, syn 3.0.11, thiserror-impl 1.0.69, thiserror-impl 2.0.24, thiserror 1.0.69, thiserror 2.0.24, unicode-ident 1.0.27, vello_common 0.4.0, vello_cpu 0.4.0, Bibliothèque standard de Rust
+alsa 0.11.0, async-trait 0.1.95, audio-codec-algorithms 0.8.1, color 0.3.3, fdeflate 0.3.7, fearless_simd 1.4.0, fearless_simd_macros 0.1.0, image 0.25.10, itoa 1.0.19, libc 0.2.192, linebender_resource_handle 0.1.1, litrs 1.1.0, mach2 0.4.3, mach2 0.6.0, miniz_oxide 0.8.9, miniz_oxide 0.9.1, pin-project-lite 0.2.19, proc-macro2 1.0.112, quote 1.0.47, raw-window-handle 0.6.2, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_json 1.0.157, serde_repr 0.1.21, syn 2.0.119, syn 3.0.11, thiserror-impl 1.0.69, thiserror-impl 2.0.24, thiserror 1.0.69, thiserror 2.0.24, unicode-ident 1.0.27, vello_common 0.4.0, vello_cpu 0.4.0, Bibliothèque standard de Rust
 ================================================================================
 
 
@@ -4895,7 +4896,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-mach2 0.6.0
+mach2 0.4.3, mach2 0.6.0
 ================================================================================
 
 Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
@@ -4923,7 +4924,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
-mach2 0.6.0
+mach2 0.4.3, mach2 0.6.0
 ================================================================================
 
 Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi

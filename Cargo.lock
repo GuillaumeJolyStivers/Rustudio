@@ -833,6 +833,7 @@ name = "daw-io"
 version = "0.6.0"
 dependencies = [
  "assert_no_alloc",
+ "audio_thread_priority",
  "cpal",
  "daw-core",
  "hound",

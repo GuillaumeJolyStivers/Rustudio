@@ -184,7 +184,9 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | `daw-ui` | Interface et application `rustudio` |
 | `clap-essai` | Plugins de test, non livrés |
 
-Le thread audio n'alloue rien, ne libère rien et ne prend aucun verrou. L'interface lui
+Le thread audio n'alloue rien, ne libère rien et ne prend aucun verrou. Quand un projet est
+lourd, jusqu'à sept autres threads calculent des pistes et des bus avec lui, sous les mêmes
+règles ; le son est identique, à l'échantillon près, quel que soit leur nombre. L'interface lui
 parle par des files sans verrou et des atomiques. Dans les versions de développement, une
 allocation dans le callback arrête aussitôt le programme.
 

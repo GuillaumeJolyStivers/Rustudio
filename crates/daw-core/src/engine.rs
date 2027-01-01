@@ -3,6 +3,7 @@ use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
@@ -16,6 +17,7 @@ use crate::dsp::{DenormalGuard, Smoother, sanitize};
 use crate::effects::{Delay, EffectSettings, lookahead_frames};
 use crate::limiter::{Limiter, LimiterSettings};
 use crate::live::{LiveEvent, LiveInput, LiveOutput, live};
+use crate::load::{Loads, Stopwatch};
 use crate::loudness::Weighting;
 use crate::meter::{MeterFrame, MeterTap};
 use crate::metronome::Metronome;
@@ -32,6 +34,7 @@ use crate::sound::{Sound, SoundPlayer};
 use crate::space::Space;
 use crate::streaming::Streamer;
 use crate::synth::SynthSettings;
+use crate::team::{Cells, Helpers, Team};
 use crate::tempo::{DEFAULT_TEMPO, TempoMap};
 use crate::track::{Mix, Outputs, Source, Track};
 use crate::transport::Transport;
@@ -290,6 +293,7 @@ pub(crate) struct Shared {
     counting: AtomicU64,
     disk_waits: AtomicU32,
     reference: AtomicU64,
+    loads: Loads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -315,12 +319,20 @@ impl fmt::Display for CommandQueueFull {
 
 impl std::error::Error for CommandQueueFull {}
 
+/// Moteur sur un seul thread.
 pub fn create_engine(sample_rate: u32) -> (EngineHandle, AudioProcessor) {
+    create_engine_with(sample_rate, Helpers::NONE)
+}
+
+/// Moteur dont le thread audio se fait aider quand le projet est lourd. Le son est le même,
+/// à l'échantillon près.
+pub fn create_engine_with(sample_rate: u32, helpers: Helpers) -> (EngineHandle, AudioProcessor) {
     let fade_frames = (sample_rate as f32 * FADE_SECONDS) as usize;
     build(
         sample_rate,
         fade_frames,
         sample_rate as usize / HEAD_START_DIVISOR,
+        helpers,
     )
 }
 
@@ -328,6 +340,7 @@ pub(crate) fn build(
     sample_rate: u32,
     fade_frames: usize,
     head_start: usize,
+    helpers: Helpers,
 ) -> (EngineHandle, AudioProcessor) {
     let (command_tx, command_rx) = RingBuffer::new(COMMAND_CAPACITY);
     let (garbage_tx, garbage_rx) = RingBuffer::new(GARBAGE_CAPACITY);
@@ -343,6 +356,7 @@ pub(crate) fn build(
         counting: AtomicU64::new(0),
         disk_waits: AtomicU32::new(0),
         reference: AtomicU64::new(0),
+        loads: Loads::new(),
     });
     let rate = sample_rate as f32;
     let stage = lookahead_frames(rate) + MAX_PLUGIN_LATENCY;
@@ -400,6 +414,8 @@ pub(crate) fn build(
         meter: MeterTap::new(meter_tx, sample_rate as usize / METER_RATE_HZ),
         weighting: Weighting::new(sample_rate),
         loudness: loudness_tx,
+        team: Team::new(helpers),
+        stopwatch: Stopwatch::new(),
     };
     (handle, processor)
 }
@@ -457,6 +473,21 @@ impl EngineHandle {
             tempo: f32::from_bits(self.shared.tempo.load(Ordering::Relaxed)),
             counting: self.shared.counting.load(Ordering::Relaxed),
         }
+    }
+
+    /// Part du temps disponible que prend le calcul du son. À 1, le son se coupe.
+    pub fn load(&self) -> f32 {
+        self.shared.loads.total()
+    }
+
+    /// Nombre de blocs calculés trop tard pour être joués à temps.
+    pub fn late_blocks(&self) -> u32 {
+        self.shared.loads.late()
+    }
+
+    /// Part du temps réel que cette tranche demande à un cœur.
+    pub fn strip_load(&self, strip: Strip) -> f32 {
+        self.shared.loads.strip(strip)
     }
 
     /// Nombre de fois où le disque n'a pas suivi la lecture.
@@ -591,6 +622,8 @@ pub struct AudioProcessor {
     meter: MeterTap,
     weighting: Weighting,
     loudness: Producer<f64>,
+    team: Team,
+    stopwatch: Stopwatch,
 }
 
 impl AudioProcessor {
@@ -644,18 +677,27 @@ impl AudioProcessor {
         self.content_end.max(self.transport.loop_end())
     }
 
-    /// Remplit les deux canaux. Temps réel : ni allocation, ni libération, ni
-    /// verrou, ni appel système. Traite la longueur du canal le plus court.
+    /// Remplit les deux canaux. Temps réel : ni allocation, ni libération, ni verrou, ni
+    /// appel système qui bloque. Traite la longueur du canal le plus court.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let start = Instant::now();
         let _denormals = DenormalGuard::new();
+        self.stopwatch.arrange(self.sidechains.depths());
         let frames = left.len().min(right.len());
         let blocks = left[..frames]
             .chunks_mut(INTERNAL_BLOCK)
             .zip(right[..frames].chunks_mut(INTERNAL_BLOCK));
+        let rate = self.sample_rate as f32;
+        let mut done = 0;
         for (left, right) in blocks {
+            self.stopwatch.update(done as f32 / rate);
             self.process_block(left, right);
+            done += left.len();
         }
         self.publish_transport();
+        let seconds = frames as f32 / rate;
+        let loads = &self.shared.loads;
+        self.stopwatch.publish(seconds, start.elapsed(), loads);
     }
 
     /// Suspend la lecture si le disque n'a pas encore livré la suite.
@@ -748,6 +790,9 @@ impl AudioProcessor {
         }
         // Une boucle peut couper le bloc en plusieurs morceaux.
         let mut audible = self.transport.audible_frames(rest.0.len());
+        if audible > 0 && self.quiet_frames > 0 {
+            self.stopwatch.expect_work();
+        }
         while audible > 0 {
             let (mut frames, seam) = self.transport.next_segment(audible);
             if self.automated {
@@ -880,37 +925,81 @@ impl AudioProcessor {
             master: Mix::SILENCE,
             buses: [Mix::SILENCE; MAX_BUSES],
         };
-        for rank in 0..self.tracks.len() {
+        let threads = self.stopwatch.threads();
+        let (watch, monitored) = (&self.stopwatch, self.monitor_track);
+        let scoped = self.scope.strip;
+        {
+            let tracks = Cells::new(&mut self.tracks);
+            let links = self.sidechains.tracks();
+            let scope = Cells::new(std::slice::from_mut(&mut self.scope));
             // Un pilote passe avant ce qu'il pilote.
-            let index = self.sidechains.at(rank);
-            let input = input.filter(|_| index == self.monitor_track);
-            let mut links = self.sidechains.track(index, frames);
-            let scoped = self.scope.strip == Some(Strip::Track(index));
-            links.scope = scoped.then_some(&mut self.scope);
-            let track = &mut self.tracks[index];
-            let activity = track.mix_into(&state, source, input, frames, links, &mut outputs);
+            for wave in watch.waves() {
+                self.team.run(threads, wave.len(), &|task| {
+                    let index = usize::from(wave[task]);
+                    // SAFETY: chaque piste figure une fois dans une seule vague, chaque
+                    // tâche est faite une fois, et la vague précédente est finie.
+                    let (track, mut links) =
+                        unsafe { (tracks.get(index), links.of(index, frames)) };
+                    if scoped == Some(Strip::Track(index)) {
+                        // SAFETY: une seule piste est celle que l'on regarde.
+                        links.scope = Some(unsafe { scope.get(0) });
+                    }
+                    let input = input.filter(|_| index == monitored);
+                    watch.measure(Strip::Track(index), || {
+                        track.render(&state, source, input, frames, links);
+                    });
+                });
+            }
+        }
+        for (index, track) in self.tracks.iter_mut().enumerate() {
+            let activity = track.mix(frames, &mut outputs);
             self.meter.observe(Strip::Track(index), activity);
         }
+        self.sidechains.delay(frames);
         let master = &mut outputs.master;
         self.direct_delay
             .process(&mut master.left[..frames], &mut master.right[..frames]);
         self.routes.delay_tracks(&mut outputs.buses, frames);
-        for rank in 0..MAX_BUSES {
-            let index = self.routes.plan().at(rank);
-            let channel = &mut self.buses[index];
-            let mut bus = outputs.buses[index];
-            self.routes.collect(index, frames, &mut bus);
-            let (bus_left, bus_right) = (&mut bus.left[..frames], &mut bus.right[..frames]);
-            let mut links = self.sidechains.late(index, frames);
-            let scoped = self.scope.strip == Some(Strip::Bus(index));
-            links.scope = scoped.then_some(&mut self.scope);
-            let Some(activity) = channel.process(&state, bus.fed, links, bus_left, bus_right)
-            else {
-                self.routes.settle(index);
-                continue;
-            };
-            self.meter.observe(Strip::Bus(index), activity);
-            self.routes.send(index, bus_left, bus_right, &mut outputs);
+        let plan = *self.routes.plan();
+        for stage in plan.stages() {
+            for index in stage.iter().copied().map(usize::from) {
+                self.routes
+                    .collect(index, frames, &mut outputs.buses[index]);
+            }
+            let mut activities = [None; MAX_BUSES];
+            {
+                let channels = Cells::new(&mut self.buses);
+                let mixes = Cells::new(&mut outputs.buses);
+                let results = Cells::new(&mut activities);
+                let scope = Cells::new(std::slice::from_mut(&mut self.scope));
+                let (watch, sidechains) = (&self.stopwatch, &self.sidechains);
+                self.team.run(threads, stage.len(), &|task| {
+                    let index = usize::from(stage[task]);
+                    // SAFETY: chaque bus figure une fois dans un seul étage, et chaque
+                    // tâche est faite une fois.
+                    let (channel, mix, result) =
+                        unsafe { (channels.get(index), mixes.get(index), results.get(index)) };
+                    let mut links = sidechains.late(index, frames);
+                    if scoped == Some(Strip::Bus(index)) {
+                        // SAFETY: un seul bus est celui que l'on regarde.
+                        links.scope = Some(unsafe { scope.get(0) });
+                    }
+                    let (left, right) = (&mut mix.left[..frames], &mut mix.right[..frames]);
+                    *result = watch.measure(Strip::Bus(index), || {
+                        channel.process(&state, mix.fed, links, left, right)
+                    });
+                });
+            }
+            for index in stage.iter().copied().map(usize::from) {
+                let Some(activity) = activities[index] else {
+                    self.routes.settle(index);
+                    continue;
+                };
+                self.meter.observe(Strip::Bus(index), activity);
+                let bus = outputs.buses[index];
+                let (left, right) = (&bus.left[..frames], &bus.right[..frames]);
+                self.routes.send(index, left, right, &mut outputs);
+            }
         }
         self.routes.collect_master(frames, &mut outputs.master);
         let master = &mut outputs.master;
@@ -919,9 +1008,12 @@ impl AudioProcessor {
         // L'attente des pistes directes a pu déplacer le son : lui seul compte ici.
         let fed = is_audible(mix_left, mix_right);
         let mut links = self.sidechains.late(MASTER, frames);
-        let scoped = self.scope.strip == Some(Strip::Master);
-        links.scope = scoped.then_some(&mut self.scope);
-        if let Some(activity) = self.master.process(&state, fed, links, mix_left, mix_right) {
+        links.scope = (scoped == Some(Strip::Master)).then_some(&mut self.scope);
+        let master = &mut self.master;
+        let activity = self.stopwatch.measure(Strip::Master, || {
+            master.process(&state, fed, links, mix_left, mix_right)
+        });
+        if let Some(activity) = activity {
             self.meter.observe(Strip::Master, activity);
         }
 
@@ -1413,6 +1505,7 @@ impl AudioProcessor {
             |track| tracks[track].channel.effects().driver(),
             |rank| buses.get(rank).unwrap_or(master).effects().driver(),
         );
+        self.stopwatch.arrange(self.sidechains.depths());
         self.update_latencies(before);
     }
 

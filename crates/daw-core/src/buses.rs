@@ -70,9 +70,16 @@ impl Plan {
         usize::from(self.levels[bus])
     }
 
-    /// Bus à calculer en `rank`-ième.
-    pub fn at(&self, rank: usize) -> usize {
+    #[cfg(test)]
+    fn at(&self, rank: usize) -> usize {
         usize::from(self.order[rank])
+    }
+
+    /// Bus de chaque étage, dans l'ordre : ceux d'un étage ne dépendent pas l'un de
+    /// l'autre.
+    pub fn stages(&self) -> impl Iterator<Item = &[u8]> {
+        let level = |bus: &u8| self.levels[usize::from(*bus)];
+        self.order.chunk_by(move |a, b| level(a) == level(b))
     }
 
     pub fn same_levels(&self, other: &Self) -> bool {

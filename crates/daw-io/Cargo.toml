@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 daw-core.workspace = true
 assert_no_alloc.workspace = true
+audio_thread_priority.workspace = true
 cpal.workspace = true
 hound.workspace = true
 midir.workspace = true

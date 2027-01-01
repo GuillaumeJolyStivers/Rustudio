@@ -8,6 +8,7 @@ mod audio_panel;
 mod audition;
 mod automation;
 mod browser;
+mod charge;
 mod collect;
 mod creator;
 mod creator_detail;

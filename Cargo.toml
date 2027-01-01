@@ -18,6 +18,8 @@ daw-plugins = { path = "crates/daw-plugins" }
 
 # File SPSC wait-free, sans dépendance.
 rtrb = "0.3.6"
+# Déjà là pour cpal : la même priorité pour les threads qui aident le sien.
+audio_thread_priority = { version = "0.35.1", default-features = false }
 # Abandonne le processus si le callback alloue (builds debug uniquement).
 assert_no_alloc = "1.1.2"
 
