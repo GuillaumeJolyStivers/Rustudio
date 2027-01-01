@@ -148,11 +148,20 @@ fn a_long_file_at_another_rate_goes_through_the_cache() {
     // Rien ne reste sur le disque une fois le clip libéré.
     drop(clip);
     let prefix = format!("rustudio-{}-", std::process::id());
-    let left_over = fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
-        .find(|name| name.starts_with(&prefix) && name.ends_with(".cache"));
-    assert_eq!(left_over, None);
+    let left_over = || {
+        fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .find(|name| name.starts_with(&prefix) && name.ends_with(".cache"))
+    };
+    // Un essai voisin, dans ce même programme, peut avoir le sien pour un instant.
+    for _ in 0..200 {
+        if left_over().is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(left_over(), None);
 }
 
 #[test]

@@ -464,7 +464,10 @@ mod tests {
         for index in 0..100 {
             let position = f64::from(index + 1) * 0.01;
             feed.push(tick(1.05 + position, position)).unwrap();
-            std::thread::sleep(Duration::from_millis(9));
+            // Un pilote rattrape son retard : sur un ordinateur chargé, des sommeils mis bout
+            // à bout dureraient plus que la lecture.
+            let next = origin + Duration::from_millis(9) * (index + 1);
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         drop(orders);
         thread.join().unwrap();

@@ -94,10 +94,22 @@ fn entry(device: &Device, input: bool) -> Option<DeviceEntry> {
     })
 }
 
+/// Le même appareil, demandé par son identifiant. Windows ouvre « la sortie du système » sur un
+/// de ses threads de service, et refuse si un pilote ou un plugin y a changé le mode de COM ;
+/// un appareil nommé s'ouvre sur le nôtre.
+fn named(host: &cpal::Host, device: Device) -> Device {
+    let found = device.id().ok().and_then(|id| host.device_by_id(&id));
+    found.unwrap_or(device)
+}
+
 pub(crate) fn output_device(wanted: Option<&DeviceRef>) -> Result<Device, StreamError> {
     let host = cpal::default_host();
     match wanted {
-        None => host.default_output_device().ok_or(StreamError::NoOutput),
+        None => {
+            let device = host.default_output_device().ok_or(StreamError::NoOutput)?;
+            let works = device.default_output_config().is_ok();
+            Ok(if works { device } else { named(&host, device) })
+        }
         Some(wanted) => find(wanted, host.output_devices()?),
     }
 }
@@ -105,7 +117,11 @@ pub(crate) fn output_device(wanted: Option<&DeviceRef>) -> Result<Device, Stream
 pub(crate) fn input_device(wanted: Option<&DeviceRef>) -> Result<Device, StreamError> {
     let host = cpal::default_host();
     match wanted {
-        None => host.default_input_device().ok_or(StreamError::NoInput),
+        None => {
+            let device = host.default_input_device().ok_or(StreamError::NoInput)?;
+            let works = device.default_input_config().is_ok();
+            Ok(if works { device } else { named(&host, device) })
+        }
         Some(wanted) => find(wanted, host.input_devices()?),
     }
 }
