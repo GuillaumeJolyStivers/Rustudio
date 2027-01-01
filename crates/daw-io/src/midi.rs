@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use daw_core::{ControlValues, Controller, LiveInput, controls_at_rest};
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use rtrb::Consumer;
+use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyEvent, Keys};
+use crate::midi_out::{MidiOutputs, Order, stable_name};
 use crate::output::AudioOutput;
 use crate::take::{Anchor, unroll};
 
@@ -25,12 +27,43 @@ const REACH_SECONDS: f64 = 0.5;
 /// Une note jouée un peu avant le départ compte comme jouée au départ.
 const EARLY_SECONDS: f64 = 0.15;
 
+/// Bouton ou curseur d'un contrôleur MIDI.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Knob {
+    /// Nom de l'appareil.
+    pub device: String,
+    /// De 0 à 15.
+    pub channel: u8,
+    /// Numéro du contrôleur MIDI.
+    pub number: u8,
+}
+
+/// Bouton tourné, de 0 à 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub knob: Knob,
+    pub value: f32,
+    pub at: Instant,
+}
+
+/// Boutons liés à des réglages : ils ne jouent plus l'instrument.
+#[derive(Default)]
+struct Knobs {
+    linked: Vec<Knob>,
+    /// Tous les boutons sont relevés, pour en lier un.
+    learning: bool,
+    turns: Option<Sender<Turn>>,
+}
+
 /// Destination de tous les claviers.
 struct Router {
     live: LiveInput,
     take: Option<Sender<(Instant, KeyEvent)>>,
     /// Saisie pas à pas, qui n'attend que les notes.
     steps: Option<Sender<PlayedKey>>,
+    knobs: Knobs,
+    /// Appareil et canal qui jouent la piste à la place du moteur.
+    outside: Option<(Sender<Order>, String, u8)>,
     /// Dernière position des molettes.
     controls: ControlValues,
 }
@@ -41,6 +74,8 @@ impl Router {
             live,
             take: None,
             steps: None,
+            knobs: Knobs::default(),
+            outside: None,
             controls: controls_at_rest(),
         }
     }
@@ -59,6 +94,7 @@ fn lock(router: &SharedRouter) -> MutexGuard<'_, Router> {
 
 /// Clavier ouvert, vu du thread du pilote.
 struct Keyboard {
+    name: String,
     keys: Keys,
     router: SharedRouter,
     wake: Waker,
@@ -66,6 +102,10 @@ struct Keyboard {
 
 impl Keyboard {
     fn receive(&mut self, message: &[u8], at: Instant) {
+        if self.turn(message, at) {
+            (self.wake)();
+            return;
+        }
         let router = &self.router;
         let mut played = false;
         self.keys.receive(message, |event| {
@@ -75,6 +115,43 @@ impl Keyboard {
         if played {
             (self.wake)();
         }
+    }
+
+    /// Vrai si c'est un bouton lié à un réglage, ou qui va l'être.
+    fn turn(&self, message: &[u8], at: Instant) -> bool {
+        let [status, number, value] = *message else {
+            return false;
+        };
+        // Les contrôleurs à partir de 120 sont des ordres, et 64 est la pédale.
+        if status & 0xf0 != 0xb0 || number >= 120 || number == 64 {
+            return false;
+        }
+        let router = lock(&self.router);
+        let channel = status & 0x0f;
+        let same = |knob: &Knob| {
+            (knob.channel, knob.number) == (channel, number) && knob.device == self.name
+        };
+        let Knobs {
+            linked,
+            learning,
+            turns: Some(turns),
+        } = &router.knobs
+        else {
+            return false;
+        };
+        if !learning && !linked.iter().any(same) {
+            return false;
+        }
+        let turn = Turn {
+            knob: Knob {
+                device: self.name.clone(),
+                channel,
+                number,
+            },
+            value: f32::from(value & 0x7f) / 127.0,
+            at,
+        };
+        turns.send(turn).is_ok()
     }
 }
 
@@ -93,6 +170,10 @@ fn route(router: &SharedRouter, at: Instant, event: KeyEvent) {
             router.controls[controller.index()] = value;
             router.live.control(controller, value);
         }
+    }
+    if let Some((orders, port, channel)) = &router.outside {
+        // Le thread d'envoi ne s'arrête qu'avec la sortie audio.
+        let _ = orders.send(Order::Live(port.clone(), *channel, event));
     }
     if let Some(take) = &router.take {
         // La prise vient de se terminer : ses notes sont déjà comptées.
@@ -128,18 +209,23 @@ pub struct MidiInputs {
     ports: Vec<Port>,
     searched: Option<Instant>,
     steps: Option<Receiver<PlayedKey>>,
+    turns: Receiver<Turn>,
 }
 
 impl MidiInputs {
     /// `wake` est appelé à chaque note, depuis le thread du pilote. Aucun clavier
     /// n'est ouvert avant [`Self::search`].
     pub fn new(live: LiveInput, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let (sender, turns) = channel();
+        let mut router = Router::new(live);
+        router.knobs.turns = Some(sender);
         Self {
-            router: Arc::new(Mutex::new(Router::new(live))),
+            router: Arc::new(Mutex::new(router)),
             wake: Arc::new(wake),
             ports: Vec::new(),
             searched: None,
             steps: None,
+            turns,
         }
     }
 
@@ -163,12 +249,13 @@ impl MidiInputs {
                 continue;
             }
             // Débranché entre-temps.
-            let Ok(name) = system.port_name(&port) else {
+            let Ok(name) = system.port_name(&port).map(stable_name) else {
                 continue;
             };
             let mut input = MidiInput::new(CLIENT).map_err(|error| error.to_string())?;
             input.ignore(Ignore::All);
             let keyboard = Keyboard {
+                name: name.clone(),
                 keys: Keys::new(),
                 router: Arc::clone(&self.router),
                 wake: Arc::clone(&self.wake),
@@ -208,6 +295,31 @@ impl MidiInputs {
             lock(&self.router).steps = sender;
             self.steps = receiver;
         }
+    }
+
+    /// Boutons liés à des réglages. `learning` : relève tous les boutons.
+    pub fn set_knobs(&self, linked: Vec<Knob>, learning: bool) {
+        let mut router = lock(&self.router);
+        router.knobs.linked = linked;
+        router.knobs.learning = learning;
+    }
+
+    /// Boutons tournés depuis le dernier appel.
+    pub fn turns(&self) -> impl Iterator<Item = Turn> {
+        self.turns.try_iter()
+    }
+
+    /// Envoie aussi ce qui est joué à cet appareil, sur ce canal.
+    pub fn play_outside(&self, outputs: &MidiOutputs, outside: Option<(&str, u8)>) {
+        let mut router = lock(&self.router);
+        let known = router.outside.as_ref();
+        if known.map(|(_, port, channel)| (port.as_str(), *channel)) == outside {
+            return;
+        }
+        let orders = outputs.live_orders();
+        // Les touches encore enfoncées jouaient l'ancien appareil.
+        let _ = orders.send(Order::Silence);
+        router.outside = outside.map(|(port, channel)| (orders, port.to_owned(), channel));
     }
 
     /// Notes jouées depuis le dernier appel.
@@ -463,6 +575,7 @@ mod tests {
                 handle,
                 processor,
                 keyboard: Keyboard {
+                    name: "clavier".to_owned(),
                     keys: Keys::new(),
                     router: Arc::clone(&router),
                     wake: Arc::new(|| {}),
@@ -631,6 +744,7 @@ mod tests {
             ports: Vec::new(),
             searched: None,
             steps: None,
+            turns: channel().1,
         };
         let now = studio.origin;
         studio.keyboard.receive(&[0x90, 60, 127], now);
@@ -646,6 +760,41 @@ mod tests {
         inputs.listen(false);
         studio.keyboard.receive(&[0x90, 64, 127], now);
         assert_eq!(inputs.played().count(), 0);
+    }
+
+    #[test]
+    fn a_linked_knob_moves_its_setting_instead_of_the_instrument() {
+        let mut studio = Studio::new();
+        let (sender, turns) = channel();
+        lock(&studio.router).knobs.turns = Some(sender);
+        let inputs = MidiInputs {
+            router: Arc::clone(&studio.router),
+            wake: Arc::new(|| {}),
+            ports: Vec::new(),
+            searched: None,
+            steps: None,
+            turns,
+        };
+        let now = studio.origin;
+        let take = studio.take();
+        studio.keyboard.receive(&[0xb3, 21, 127], now);
+        assert_eq!(inputs.turns().count(), 0);
+        // En apprentissage, tout bouton compte, sauf la pédale et les ordres.
+        inputs.set_knobs(Vec::new(), true);
+        for message in [[0xb3, 21, 127], [0xb3, 64, 127], [0xb3, 123, 0]] {
+            studio.keyboard.receive(&message, now);
+        }
+        let turned: Vec<_> = inputs.turns().collect();
+        assert_eq!(turned.len(), 1);
+        assert_eq!((turned[0].knob.channel, turned[0].knob.number), (3, 21));
+        inputs.set_knobs(vec![turned[0].knob.clone()], false);
+        studio.keyboard.receive(&[0xb3, 21, 0], now);
+        // Un autre canal n'est pas lié.
+        studio.keyboard.receive(&[0xb4, 21, 0], now);
+        let values: Vec<_> = inputs.turns().map(|turn| turn.value).collect();
+        assert_eq!(values, [0.0]);
+        // Seuls les deux messages non liés ont joué l'instrument.
+        assert_eq!(take.events.try_iter().count(), 2);
     }
 
     #[test]
@@ -738,6 +887,7 @@ mod tests {
         assert!(peak(&studio.output[100_000..]) > 0.05);
         let router = Arc::clone(&studio.router);
         studio.keyboard = Keyboard {
+            name: "clavier".to_owned(),
             keys: Keys::new(),
             router,
             wake: Arc::new(|| {}),

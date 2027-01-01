@@ -10,6 +10,7 @@ use daw_core::{MAX_BUSES, MAX_TRACKS};
 use eframe::egui::{Align2, Button, Context, Id, Modal, ScrollArea, TextEdit, Ui, Window, vec2};
 
 use crate::export::feeds;
+use crate::links;
 use crate::media::safe_name;
 use crate::project::{Bus, LoopRange, Project, Track};
 
@@ -324,6 +325,8 @@ impl Project {
         track.automation.clear();
         let slots = track.instrument_plugin.iter_mut().chain(&mut track.plugins);
         slots.for_each(|slot| slot.automation.clear());
+        let slots = track.instrument_plugin.iter_mut().chain(&mut track.plugins);
+        links::forget(&mut track.links, slots);
         track.effects.compressor.key = None;
         (track.muted, track.soloed) = (false, false);
         (track.frozen, track.folder, track.input) = (None, None, None);
@@ -343,6 +346,7 @@ impl Project {
             bus.plugins
                 .iter_mut()
                 .for_each(|slot| slot.automation.clear());
+            links::forget(&mut bus.links, bus.plugins.iter_mut());
             bus.effects.compressor.key = None;
             bus.muted = false;
         }

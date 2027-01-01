@@ -182,9 +182,8 @@ impl Creator {
     /// Piste dont le son est ouvert.
     pub fn track(&self, project: &Project) -> Option<usize> {
         let (rank, name) = self.open.as_ref()?;
-        let plays = |track: &Track| {
-            track.sound.is_some() && track.kit.is_none() && track.instrument_plugin.is_none()
-        };
+        let plays =
+            |track: &Track| track.sound.is_some() && track.kit.is_none() && !track.is_external();
         let here = project.tracks.get(*rank).filter(|track| plays(track));
         if here.is_some_and(|track| track.name == *name) {
             return Some(*rank);
@@ -1021,7 +1020,7 @@ struct KitChoice {
 
 fn kits(project: &Project) -> Vec<KitChoice> {
     let tracks = project.tracks.iter().enumerate();
-    let kits = tracks.filter(|(_, track)| track.instrument_plugin.is_none());
+    let kits = tracks.filter(|(_, track)| !track.is_external());
     kits.filter_map(|(track, content)| {
         Some(KitChoice {
             track,

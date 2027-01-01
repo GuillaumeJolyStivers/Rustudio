@@ -1,6 +1,7 @@
 //! Sortie audio, via cpal.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use assert_no_alloc::assert_no_alloc;
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -9,6 +10,8 @@ use daw_core::{AudioProcessor, EngineHandle, Helpers, create_engine_with};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::devices::{DeviceRef, buffer_size, output_device};
+use crate::midi_out::Hearing;
+use crate::play_clock::{PlayClock, Tick};
 use crate::stream::{
     Status, StreamError, StreamFault, StreamInfo, for_format, frames_to_nanos, nanos,
 };
@@ -41,6 +44,8 @@ pub struct AudioOutput {
     pub(crate) anchors: Arc<Mutex<Consumer<Anchor>>>,
     /// Les mêmes repères, pour les claviers : les deux peuvent enregistrer ensemble.
     pub(crate) note_anchors: Arc<Mutex<Consumer<Anchor>>>,
+    /// Pour les sorties MIDI et l'automation enregistrée.
+    hearings: Vec<PlayClock>,
 }
 
 impl AudioOutput {
@@ -63,7 +68,16 @@ impl AudioOutput {
         let status = Arc::new(Status::default());
         let (anchor_tx, anchor_rx) = RingBuffer::new(ANCHOR_CAPACITY);
         let (note_tx, note_rx) = RingBuffer::new(ANCHOR_CAPACITY);
-        let feeds = [anchor_tx, note_tx];
+        let (ticks, hearings) = (0..2)
+            .map(|_| {
+                let (feed, ticks) = RingBuffer::new(ANCHOR_CAPACITY);
+                (feed, PlayClock::new(ticks, config.sample_rate))
+            })
+            .unzip::<_, _, Vec<_>, Vec<_>>();
+        let feeds = Feeds {
+            anchors: [anchor_tx, note_tx],
+            ticks: ticks.into_boxed_slice(),
+        };
         let build = for_format!(format, build_stream);
         let stream = build(&device, config, processor, feeds, Arc::clone(&status))?;
         stream.play()?;
@@ -75,6 +89,7 @@ impl AudioOutput {
                 status,
                 anchors: Arc::new(Mutex::new(anchor_rx)),
                 note_anchors: Arc::new(Mutex::new(note_rx)),
+                hearings,
             },
             handle,
         ))
@@ -89,6 +104,12 @@ impl AudioOutput {
         nanos(self.stream.now())
     }
 
+    /// De quoi savoir quelle position s'entend. Il y en a deux.
+    pub fn take_hearing(&mut self) -> Option<Hearing> {
+        let clock = (Instant::now(), self.now());
+        self.hearings.pop().map(|play| Hearing::new(play, clock))
+    }
+
     pub fn fault(&self) -> Option<StreamFault> {
         self.status.fault()
     }
@@ -99,11 +120,17 @@ impl AudioOutput {
     }
 }
 
+/// Files où le callback date ses tampons.
+struct Feeds {
+    anchors: [Producer<Anchor>; 2],
+    ticks: Box<[Producer<Tick>]>,
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: StreamConfig,
     processor: AudioProcessor,
-    mut anchors: [Producer<Anchor>; 2],
+    mut feeds: Feeds,
     status: Arc<Status>,
 ) -> Result<Stream, cpal::Error>
 where
@@ -123,8 +150,15 @@ where
                     let heard =
                         nanos(info.timestamp().playback) + frames_to_nanos(frames, sample_rate);
                     // File pleine : aucune prise en cours ne la lit.
-                    for feed in &mut anchors {
+                    for feed in &mut feeds.anchors {
                         let _ = feed.push(Anchor { heard, position });
+                    }
+                    for feed in &mut feeds.ticks {
+                        let _ = feed.push(Tick {
+                            heard,
+                            position,
+                            frames,
+                        });
                     }
                 }
             });

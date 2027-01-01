@@ -221,7 +221,7 @@ impl EqView {
     ) {
         let driven = |band: usize, param| {
             let target = Target::Effect(EffectParam::Band(band as u8, param));
-            curves.iter().any(|curve| curve.target == target)
+            crate::automation::is_driven(curves, target)
         };
         self.canvas(ui, eq, &driven, sample_rate);
         self.band = self.band.min(BANDS - 1);

@@ -956,6 +956,9 @@ impl PianoRoll {
         let rank = track;
         let track = &mut project.tracks[track];
         let mut heard = None;
+        if track.outside.is_some() {
+            return heard;
+        }
         match (&track.instrument_plugin, &mut track.kit, &mut track.sound) {
             (Some(_), _, _) => {}
             (None, Some(kit), _) => heard = kit::editor(ui, kit, &mut self.pad, media),
@@ -1129,7 +1132,7 @@ impl PianoRoll {
     pub fn drop_target(&self, project: &Project, at: Option<Pos2>) -> Option<(usize, Option<u8>)> {
         let track = self.track(project)?;
         let shown = &project.tracks[track];
-        if shown.kit.is_none() || shown.instrument_plugin.is_some() {
+        if shown.kit.is_none() || shown.is_external() {
             return None;
         }
         let Some(at) = at else {
@@ -1182,11 +1185,7 @@ impl PianoRoll {
 
     /// Noms des sons au début des rangées.
     fn paint_pads(&self, ui: &Ui, grid: Rect, track: &Track) {
-        let Some(kit) = track
-            .kit
-            .as_ref()
-            .filter(|_| track.instrument_plugin.is_none())
-        else {
+        let Some(kit) = track.kit.as_ref().filter(|_| !track.is_external()) else {
             return;
         };
         let painter = ui.painter_at(grid);

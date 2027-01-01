@@ -29,8 +29,10 @@ mod installation;
 mod joints;
 mod kit;
 mod knob;
+mod links;
 mod loudness_meter;
 mod media;
+mod midi_panel;
 mod mixer;
 #[cfg(target_os = "macos")]
 mod opened;
@@ -66,6 +68,7 @@ mod voice;
 mod voice_editor;
 mod volume;
 mod waveform;
+mod writer;
 
 use std::path::PathBuf;
 

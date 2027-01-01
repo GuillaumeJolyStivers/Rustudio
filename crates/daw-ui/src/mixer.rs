@@ -11,6 +11,7 @@ use crate::automation::{self, Target};
 use crate::effect_presets::EffectPresets;
 use crate::effects::{self, Around, REDUCTION_COLOR};
 use crate::equalizer::EqView;
+use crate::links;
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_FLOOR_DB, PluginSlot, Project};
@@ -88,13 +89,15 @@ fn show_bus(
     ui.spacing_mut().slider_width = 118.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
-        strip::volume(ui, &mut bus.gain_db, driven_gain);
+        let response = strip::volume(ui, &mut project.buses[index].gain_db, driven_gain);
+        links::offer(&response, project, strip, Target::Volume);
     });
     ui.horizontal(|ui| {
         ui.weak("Pan");
         // La place d'un bouton à droite.
         ui.spacing_mut().slider_width = 92.0;
-        strip::pan_slider(ui, &mut project.buses[index].pan, driven_pan);
+        let response = strip::pan_slider(ui, &mut project.buses[index].pan, driven_pan);
+        links::offer(&response, project, strip, Target::Pan);
         automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
     meter.show_compact(ui);
@@ -385,7 +388,7 @@ fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
             let driven = curves.iter().any(|curve| curve.target == target);
             let mut wanted = level;
             let row = ui.add_enabled_ui(*allowed && !driven, |ui| {
-                if gain_slider(ui, &mut wanted) {
+                if gain_slider(ui, &mut wanted).double_clicked() {
                     wanted = GAIN_FLOOR_DB;
                 }
             });

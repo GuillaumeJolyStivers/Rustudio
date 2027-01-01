@@ -181,7 +181,7 @@ pub fn effect_slider(
 ) -> Response {
     ui.label(effect_name(param));
     let target = Target::Effect(param);
-    let driven = curves.iter().any(|curve| curve.target == target);
+    let driven = crate::automation::is_driven(curves, target);
     ui.add_enabled(!driven, slider)
         .on_disabled_hover_text(DRIVEN)
 }

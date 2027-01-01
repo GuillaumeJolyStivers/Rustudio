@@ -14,7 +14,7 @@ use crate::curve::Point;
 use crate::effects;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project};
-use crate::sound_params;
+use crate::{links, sound_params, writer};
 
 pub const ACTIVE_COLOR: Color32 = Color32::from_rgb(150, 85, 200);
 const MENU_ROW_HEIGHT: f32 = 20.0;
@@ -223,8 +223,17 @@ pub fn remove_bus(curves: &mut Vec<Automation>, removed: usize) {
 
 /// Valeur que la courbe d'un réglage impose à cet instant.
 pub fn driven(curves: &[Automation], target: Target, time: f64) -> Option<f32> {
+    if writer::is_writing() {
+        return None;
+    }
     let curve = curves.iter().find(|curve| curve.target == target)?;
     target.scale().at(&curve.points, time)
+}
+
+/// Vrai si une courbe conduit ce réglage, qui ne se règle alors plus à la main, sauf
+/// pour écrire cette courbe.
+pub fn is_driven(curves: &[Automation], target: Target) -> bool {
+    !writer::is_writing() && curves.iter().any(|curve| curve.target == target)
 }
 
 /// Courbes d'une tranche pour le moteur.
@@ -425,6 +434,7 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
             set_points(project, strip, &shown, Vec::new());
             ui.close();
         }
+        links::menu(ui, project, strip, &shown);
         ui.separator();
     }
     let mut own = |ui: &mut Ui, target: Target, label: &str, name: String| {

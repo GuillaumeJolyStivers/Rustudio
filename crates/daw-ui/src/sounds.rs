@@ -264,8 +264,7 @@ pub fn play_choice(ui: &mut Ui, play: &mut Play) {
 
 /// Vrai si une courbe conduit ce réglage.
 pub fn is_driven(curves: &[Automation], param: Param) -> bool {
-    let target = Target::Sound(param);
-    curves.iter().any(|curve| curve.target == target)
+    crate::automation::is_driven(curves, Target::Sound(param))
 }
 
 /// Un réglage. Sa course va de 0 à 1, comme dans le moteur ; seul ce qui est affiché est

@@ -25,6 +25,7 @@ use crate::curve::{Curve, Point};
 use crate::folders::Folder;
 use crate::harmony::Scale;
 use crate::kit::Kit;
+use crate::links::{self, Link, PluginLink};
 use crate::media::{LoadedAudio, Media, file_name};
 use crate::rhythm::{MAX_PATTERNS, Pattern, swung_steps};
 use crate::sounds::SoundSlot;
@@ -61,10 +62,20 @@ pub const MAX_START_SECONDS: f64 = 86_400.0;
 /// 23 : couches, boucles et enveloppes de l'échantillonneur, arpégiateur. 24 : bus envoyés
 /// dans d'autres bus, limiteur en crête vraie et morceau de référence. 25 : clips à l'envers et
 /// points d'ancrage. 26 : notes d'une voix corrigées et volume dessiné sur un clip.
-const FILE_VERSION: u32 = 26;
+/// 27 : boutons d'un contrôleur liés à des réglages, pistes vers un appareil extérieur.
+const FILE_VERSION: u32 = 27;
 
 /// Identifiants des clips choisis.
 pub type Selection = BTreeSet<u64>;
+
+/// Appareil qui joue les notes d'une piste.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outside {
+    /// Nom de la sortie MIDI.
+    pub port: String,
+    /// De 0 à 15.
+    pub channel: u8,
+}
 
 /// Plugin placé sur une tranche.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +92,9 @@ pub struct PluginSlot {
     /// Réglages conduits par une courbe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<PluginAutomation>,
+    /// Boutons d'un contrôleur liés à ses réglages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<PluginLink>,
     /// Bus qui reçoit chaque sortie séparée d'un instrument, par rang sans compter la
     /// principale. Les autres restent avec la piste.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -467,6 +481,9 @@ pub struct Track {
     /// Moteur de sons, à la place du synthétiseur intégré.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<SoundSlot>,
+    /// Appareil MIDI qui joue les notes, à la place de tout instrument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<Outside>,
     /// Égrène les notes jouées et celles des clips, sauf les motifs.
     #[serde(default, skip_serializing_if = "is_plain_arp")]
     pub arp: ArpSettings,
@@ -482,6 +499,9 @@ pub struct Track {
     /// Réglages conduits par une courbe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    /// Boutons d'un contrôleur liés à ses réglages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     /// Rendu audio joué à la place des clips, de l'instrument et des effets. Volume,
     /// panoramique, sortie et départs agissent toujours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -571,16 +591,19 @@ impl Track {
             instrument: self.instrument,
             kit: self.kit.clone(),
             sound: self.sound.clone(),
+            outside: self.outside.clone(),
             arp: self.arp,
             patterns: Vec::new(),
             instrument_plugin: self.instrument_plugin.as_ref().map(|slot| PluginSlot {
                 automation: Vec::new(),
+                links: Vec::new(),
                 state: None,
                 outputs: BTreeMap::new(),
                 ..slot.clone()
             }),
             plugins: Vec::new(),
             automation: curves.cloned().collect(),
+            links: Vec::new(),
             frozen: None,
             input: None,
             clips: vec![audio],
@@ -642,6 +665,11 @@ impl Track {
     }
 
     /// Vrai si un même rendu vaut pour les deux pistes, à tempo égal et à pilotes égaux.
+    /// Vrai si le moteur ne joue pas les notes lui-même.
+    pub fn is_external(&self) -> bool {
+        self.instrument_plugin.is_some() || self.outside.is_some()
+    }
+
     fn renders_like(&self, other: &Self) -> bool {
         fn same_slot(a: &PluginSlot, b: &PluginSlot) -> bool {
             // Le fichier d'un plugin peut changer de place.
@@ -661,6 +689,7 @@ impl Track {
             _ => false,
         };
         instruments
+            && self.outside == other.outside
             && self.written_arp() == other.written_arp()
             && same_clips(&self.clips, &other.clips)
             && without_key(self.effects) == without_key(other.effects)
@@ -789,6 +818,8 @@ pub struct Bus {
     pub plugins: Vec<PluginSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
     /// Bus de sortie ; `None` : le mixage général.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<usize>,
@@ -822,6 +853,8 @@ pub struct MasterStrip {
     /// Seulement des réglages d'effets.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
 }
 
 impl MasterStrip {
@@ -1457,7 +1490,7 @@ impl Project {
         };
         let track = self.tracks.get(index)?;
         let slot = track.sound.as_ref();
-        slot.filter(|_| track.instrument_plugin.is_none() && track.kit.is_none())
+        slot.filter(|_| !track.is_external() && track.kit.is_none())
     }
 
     /// Valeur d'un réglage quand aucune courbe ne le conduit.
@@ -1487,6 +1520,44 @@ impl Project {
             Target::Sound(param) => self
                 .sound(strip)
                 .map_or(param.spec().default, |slot| slot.settings.get(param)),
+        }
+    }
+
+    /// Change la valeur propre d'un réglage. Sans effet s'il n'existe pas.
+    pub fn set_setting(&mut self, strip: Strip, target: Target, value: f32) {
+        let value = target.scale().limit(value);
+        if let Target::Sound(param) = target {
+            if self.sound(strip).is_some()
+                && let Strip::Track(index) = strip
+                && let Some(slot) = &mut self.tracks[index].sound
+            {
+                slot.settings.set(param, value);
+            }
+            return;
+        }
+        let (gain_db, pan, effects) = match strip {
+            Strip::Track(index) => {
+                let Some(track) = self.tracks.get_mut(index) else {
+                    return;
+                };
+                if let Target::Send(bus) = target {
+                    return track.set_send(bus, value);
+                }
+                (&mut track.gain_db, Some(&mut track.pan), &mut track.effects)
+            }
+            Strip::Bus(index) => {
+                let Some(bus) = self.buses.get_mut(index) else {
+                    return;
+                };
+                (&mut bus.gain_db, Some(&mut bus.pan), &mut bus.effects)
+            }
+            Strip::Master => (&mut self.master_db, None, &mut self.master.effects),
+        };
+        match (target, pan) {
+            (Target::Volume, _) => *gain_db = value,
+            (Target::Pan, Some(pan)) => *pan = value,
+            (Target::Effect(param), _) => param.set(effects, value),
+            _ => {}
         }
     }
 
@@ -2025,6 +2096,7 @@ impl Project {
         for track in &mut self.tracks {
             forget_bus(&mut track.output, &mut track.sends, index);
             automation::remove_bus(&mut track.automation, index);
+            links::remove_bus(&mut track.links, index);
             if let Some(slot) = &mut track.instrument_plugin {
                 slot.outputs.retain(|_, bus| *bus != index);
                 for bus in slot.outputs.values_mut().filter(|bus| **bus > index) {
@@ -2170,6 +2242,7 @@ impl Project {
             track.instrument = track.instrument.map(SynthSettings::sanitized);
             if track.instrument.is_none() {
                 track.instrument_plugin = None;
+                track.outside = None;
                 track.kit = None;
                 track.sound = None;
                 track.patterns.clear();
@@ -2197,6 +2270,12 @@ impl Project {
             }
             sanitize_routes(&mut track.output, &mut track.sends, bus_count);
             automation::sanitize(&mut track.automation, bus_count, MAX_START_SECONDS);
+            let exists =
+                |link: &Link| !matches!(link.target, Target::Send(bus) if bus >= bus_count);
+            track.links.retain(exists);
+            if let Some(outside) = &mut track.outside {
+                outside.channel &= 0x0f;
+            }
             for clip in &mut track.clips {
                 id += 1;
                 clip.id = id;
@@ -2227,6 +2306,7 @@ impl Project {
         for (slot, id) in self.plugins_mut().zip(1..) {
             slot.id = id;
             automation::sanitize_plugin(&mut slot.automation, MAX_START_SECONDS);
+            slot.links.retain(PluginLink::is_valid);
         }
         self.follow_patterns();
     }

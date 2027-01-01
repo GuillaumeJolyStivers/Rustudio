@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 use daw_core::effects::Reduction;
 use daw_core::{Command, EngineHandle, MAX_BUSES, MAX_TEMPO, MAX_TRACKS, MIN_TEMPO, Strip};
 use daw_io::{
-    AudioChoice, AudioInput, AudioOutput, DeviceRef, InputChannels, MidiInputs, NoteTake,
-    Performance, RecordedTake, StreamError, Take, bounce_wav, load_midi, measure_latency,
-    save_midi,
+    AudioChoice, AudioInput, AudioOutput, DeviceRef, Hearing, InputChannels, MidiInputs,
+    MidiOutputs, NoteTake, Performance, RecordedTake, StreamError, Take, bounce_wav, load_midi,
+    measure_latency, save_midi,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -17,9 +17,12 @@ use eframe::egui::{
     Window, vec2,
 };
 
+mod midi;
+
 use crate::analyzer::{self, Analyzer, Compared};
 use crate::audio_panel::AudioPanel;
 use crate::audition;
+use crate::automation::Target;
 use crate::browser::{self, Browser, Dragged};
 use crate::charge::LoadPanel;
 use crate::collect;
@@ -29,8 +32,10 @@ use crate::document::Document;
 use crate::effect_presets::EffectPresets;
 use crate::equalizer::EqView;
 use crate::export::{self, Division, Exporting, Span};
+use crate::links::{self, Pickup, Waiting};
 use crate::loudness_meter::LoudnessMeter;
 use crate::media::{Media, file_name, safe_name};
+use crate::midi_panel::MidiPanel;
 use crate::mixer::{self, EffectsView, Live};
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
@@ -50,6 +55,7 @@ use crate::timeline::{self, Place, Playback, Timeline};
 use crate::tuner::Tuner;
 use crate::updates::Updates;
 use crate::voice_editor::VoiceEditor;
+use crate::writer::Writer;
 
 /// Cadence de surveillance quand rien ne bouge à l'écran.
 const IDLE_REFRESH: Duration = Duration::from_millis(200);
@@ -69,6 +75,12 @@ pub const MIDI_EXTENSIONS: [&str; 2] = ["mid", "midi"];
 
 /// Flux audio ouvert et accès à son moteur.
 struct Session {
+    /// Position entendue, pour dater l'automation écrite.
+    hearing: Option<Hearing>,
+    /// Appareils MIDI extérieurs.
+    outside: Option<MidiOutputs>,
+    /// Dernier recalage de leurs horloges.
+    synced: Instant,
     output: AudioOutput,
     engine: EngineHandle,
     sync: EngineSync,
@@ -196,6 +208,8 @@ enum Action {
     TogglePunch,
     LoopSelection,
     ToggleMetronome,
+    /// Écrit ou non l'automation pendant la lecture.
+    ToggleWriting,
     ToggleBrowser,
     Quantize,
     Record,
@@ -213,6 +227,7 @@ enum Action {
     SaveTemplate,
     ManageTemplates,
     AudioDevices,
+    MidiDevices,
     Tuner,
     About,
     OpenRecent(usize),
@@ -225,7 +240,7 @@ enum Action {
 
 /// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
 /// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 23] = [
+const SHORTCUTS: [(Modifiers, Key, Action); 24] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::S,
@@ -249,6 +264,7 @@ const SHORTCUTS: [(Modifiers, Key, Action); 23] = [
     (Modifiers::NONE, Key::L, Action::ToggleLoop),
     (Modifiers::NONE, Key::P, Action::TogglePunch),
     (Modifiers::NONE, Key::M, Action::ToggleMetronome),
+    (Modifiers::NONE, Key::W, Action::ToggleWriting),
     (Modifiers::NONE, Key::F, Action::ToggleBrowser),
     (Modifiers::NONE, Key::Q, Action::Quantize),
     (Modifiers::NONE, Key::R, Action::Record),
@@ -300,6 +316,16 @@ pub struct App {
     voice: VoiceEditor,
     tuner: Tuner,
     load: LoadPanel,
+    midi_panel: MidiPanel,
+    /// Automation écrite pendant la lecture.
+    writer: Writer,
+    /// Position entendue au début de l'image.
+    writing_at: Option<f64>,
+    pickup: Pickup,
+    /// Réglage qui attend un bouton de contrôleur.
+    linking: Option<Waiting>,
+    /// Dernier mouvement d'un bouton de contrôleur.
+    turned: Option<Instant>,
     clipboard: Clipboard,
     /// Réglage d'écoute : ni enregistré, ni exporté, ni annulable.
     metronome: bool,
@@ -370,6 +396,12 @@ impl App {
             voice: VoiceEditor::new(),
             tuner: Tuner::default(),
             load: LoadPanel::default(),
+            midi_panel: MidiPanel::default(),
+            writer: Writer::default(),
+            writing_at: None,
+            pickup: Pickup::default(),
+            linking: None,
+            turned: None,
             clipboard: Clipboard::default(),
             metronome: false,
             count_in: false,
@@ -534,10 +566,16 @@ impl App {
             self.fail(warning);
         }
         match opened {
-            Ok((output, mut engine)) => {
+            Ok((mut output, mut engine)) => {
                 let Some(live) = engine.take_live_input() else {
                     return;
                 };
+                let hearing = output.take_hearing();
+                let outside = output.take_hearing().map(MidiOutputs::new).transpose();
+                let outside = outside.unwrap_or_else(|error| {
+                    self.fail(format!("Sorties MIDI inaccessibles : {error}."));
+                    None
+                });
                 let ctx = ctx.clone();
                 let keyboards = MidiInputs::new(live, move || ctx.request_repaint());
                 let sample_rate = engine.sample_rate();
@@ -545,6 +583,9 @@ impl App {
                 self.browser.audition.forget_engine();
                 self.reference.forget_engine();
                 self.session = Some(Session {
+                    hearing,
+                    outside,
+                    synced: Instant::now(),
                     output,
                     engine,
                     sync: EngineSync::new(sample_rate),
@@ -561,6 +602,10 @@ impl App {
     }
 
     fn send(&mut self, commands: impl IntoIterator<Item = Command>) {
+        let commands: Vec<_> = commands
+            .into_iter()
+            .filter_map(|command| self.divert(command))
+            .collect();
         let Some(session) = &mut self.session else {
             return;
         };
@@ -1091,11 +1136,12 @@ impl App {
     /// pilotes n'acceptent qu'un logiciel à la fois : ils ne sont pris qu'au besoin.
     fn update_keyboards(&mut self) {
         let live = self.live_track();
+        let wanted = live.is_some() || self.wants_controllers();
         let Some(session) = &mut self.session else {
             return;
         };
         let mut searched = Ok(());
-        if live.is_some() {
+        if wanted {
             searched = session.keyboards.search();
         } else {
             session.keyboards.close();
@@ -2211,8 +2257,14 @@ impl App {
             }
             Action::Export => self.export_open = true,
             Action::ExportMidi => self.export_midi(),
-            Action::Undo => self.document.undo(),
-            Action::Redo => self.document.redo(),
+            Action::Undo | Action::Redo => {
+                self.writer.finish(project);
+                if matches!(action, Action::Undo) {
+                    self.document.undo();
+                } else {
+                    self.document.redo();
+                }
+            }
             Action::Split => project.split_at(playhead, selected),
             Action::Crossfade => {
                 let media = &self.media;
@@ -2244,6 +2296,8 @@ impl App {
             Action::TogglePunch => project.toggle_punch(selected),
             Action::LoopSelection => project.loop_selection(selected),
             Action::ToggleMetronome => self.metronome = !self.metronome,
+            Action::ToggleWriting => self.writer.enabled = !self.writer.enabled,
+            Action::MidiDevices => self.midi_panel.open = !self.midi_panel.open,
             Action::ToggleBrowser => self.browser.open = !self.browser.open,
             Action::Quantize => {
                 let (map, step) = (project.tempo_map(), self.piano.step());
@@ -2310,7 +2364,7 @@ impl App {
                 let edited = self.piano.track(project);
                 let plays = |track: &usize| {
                     let track = &project.tracks[*track];
-                    track.sound.is_some() && track.instrument_plugin.is_none()
+                    track.sound.is_some() && !track.is_external()
                 };
                 let track = edited
                     .filter(plays)
@@ -2421,6 +2475,7 @@ impl App {
             item(ui, files, "Rassembler les fichiers", "", Action::Collect);
             ui.separator();
             item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
+            item(ui, true, "Appareils MIDI…", "", Action::MidiDevices);
             item(ui, self.session.is_some(), "Accordeur…", "", Action::Tuner);
             ui.separator();
             item(ui, true, "À propos de Rustudio…", "", Action::About);
@@ -2659,6 +2714,13 @@ impl App {
                 action = Some(Action::ToggleMetronome);
             }
             if ui
+                .add_enabled(!recording, Button::selectable(self.writer.enabled, "Écrire"))
+                .on_hover_text("W - pendant la lecture, chaque réglage bougé, à la souris ou au contrôleur, dessine sa courbe d'automation. Il tient sa valeur jusqu'à l'arrêt.")
+                .clicked()
+            {
+                action = Some(Action::ToggleWriting);
+            }
+            if ui
                 .add_enabled(!recording, Button::selectable(self.count_in, "Décompte"))
                 .on_hover_text("Bat une mesure avant chaque prise, même métronome coupé")
                 .clicked()
@@ -2728,7 +2790,8 @@ impl App {
             });
             // La place du limiteur, à droite.
             ui.spacing_mut().slider_width = (ui.available_width() - 320.0).clamp(80.0, 400.0);
-            volume(ui, &mut project.master_db, None);
+            let response = volume(ui, &mut project.master_db, None);
+            links::offer(&response, project, Strip::Master, Target::Volume);
             ui.add_enabled_ui(editable, |ui| {
                 mixer::limiter(ui, &mut project.limiter, self.limiter_reduction);
             });
@@ -3111,6 +3174,8 @@ impl App {
     fn settle(&mut self, ctx: &Context) {
         self.document.follow_patterns();
         let busy = ctx.input(|input| input.pointer.any_down())
+            || self.writer.is_active()
+            || self.is_turning()
             || ctx.text_edit_focused()
             // Une série de coups ne s'annule qu'en une fois.
             || ctx.input(|input| self.taps.is_running(input.time))
@@ -3255,6 +3320,7 @@ impl eframe::App for App {
         self.follow_recording(status.playhead);
         self.resume_position(status.has_content);
         let shortcut = self.shortcuts(&ctx, status);
+        self.follow_controllers(&ctx);
 
         let clicked = Panel::top("transport")
             .show(ui, |ui| {
@@ -3344,6 +3410,8 @@ impl eframe::App for App {
                 )
             })
             .inner;
+        // Ce qui suit peut changer l'ordre des pistes.
+        self.writer.end(&mut self.document.project);
         self.drag_sound(ui, central);
         if let Some(clip) = self.timeline.opened.take() {
             self.voice.close();
@@ -3402,6 +3470,7 @@ impl eframe::App for App {
                 self.templates.ask(Kind::Track, &name, content);
             }
         }
+        self.resume_writing();
         let reduction = match self.editing {
             Some(Strip::Track(index)) => self.track_reductions.get(index).copied(),
             Some(Strip::Bus(index)) => self.bus_reductions.get(index).copied(),
@@ -3440,6 +3509,8 @@ impl eframe::App for App {
         }
         self.show_audio_panel(&ctx);
         self.show_tuner(&ctx);
+        self.writer.end(&mut self.document.project);
+        self.show_midi(&ctx);
         if let Some(session) = &self.session {
             let project = &self.document.project;
             self.load.show(&ctx, project, &session.engine);
@@ -3456,6 +3527,7 @@ impl eframe::App for App {
         self.recovery_dialog(&ctx);
 
         self.settle(&ctx);
+        self.update_outside();
         self.update_title(&ctx);
 
         let meters_moving = self.master_meter.is_moving()

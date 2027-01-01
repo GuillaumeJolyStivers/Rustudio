@@ -165,7 +165,7 @@ impl EngineSync {
                 })?;
                 sent.live_arp = track.arp;
             }
-            let external = track.instrument_plugin.is_some();
+            let external = track.is_external();
             if (track.instrument, external) != (sent.settings.instrument, sent.external) {
                 send(instrument_command(index, track))?;
                 sent.settings.instrument = track.instrument;
@@ -421,10 +421,7 @@ fn playlist_command(
 fn instrument_command(track: usize, settings: &Track) -> Command {
     Command::SetInstrument {
         track,
-        settings: settings
-            .instrument_plugin
-            .is_none()
-            .then(|| settings.instrument.unwrap_or_default()),
+        settings: (!settings.is_external()).then(|| settings.instrument.unwrap_or_default()),
     }
 }
 
@@ -438,7 +435,7 @@ fn side_outputs_command(track: usize, outputs: &[(usize, usize)]) -> Command {
 /// Un plugin, même absent, fait taire l'échantillonneur.
 fn bank_command(track: usize, settings: &Track, media: &Media) -> Command {
     let kit = settings.kit.as_ref();
-    let kit = kit.filter(|_| settings.instrument_plugin.is_none());
+    let kit = kit.filter(|_| !settings.is_external());
     Command::SetBank {
         track,
         bank: kit.map(|kit| kit.bank(media)),
@@ -455,7 +452,7 @@ fn sound_player_command(track: usize, sample_rate: u32) -> Command {
 /// Un plugin fait taire le moteur de sons aussi.
 fn sound_command(track: usize, settings: &Track, media: &Media) -> Command {
     let slot = settings.sound.as_ref();
-    let slot = slot.filter(|_| settings.instrument_plugin.is_none());
+    let slot = slot.filter(|_| !settings.is_external());
     Command::SetSound {
         track,
         sound: slot.map(|slot| {

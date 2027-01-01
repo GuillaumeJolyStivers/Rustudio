@@ -87,6 +87,10 @@ mixage, effets, plugins CLAP et enregistrement.
 - **Automation** : volume, panoramique, départs, effets et réglages de plugins suivent une
   courbe dessinée sur la timeline, avec le bouton A de la piste, du bus ou du
   mixage général.
+- **Contrôleurs** : clic droit sur un curseur, « Lier à un bouton du contrôleur », et tournez-le.
+  « Écrire », ou la touche W, enregistre en courbe tout réglage bougé pendant la lecture.
+- **Appareils MIDI** : une piste peut jouer un synthétiseur extérieur, et Fichier, « Appareils
+  MIDI… », envoie l'horloge à une boîte à rythme.
 - **Plugins** : instruments et effets au format CLAP, retard compensé. Le plugin
   s'ouvre avec sa fenêtre, ou une liste de réglages s'il n'en a pas. Préréglages, favoris,
   recherche par nom, et sorties d'un instrument envoyées chacune dans un bus.
@@ -101,7 +105,7 @@ mixage, effets, plugins CLAP et enregistrement.
 
 - Une prise micro d'une heure, et une interface audio à plus de deux entrées.
 - Des plugins CLAP du commerce : seuls des plugins de test ont été essayés.
-- Un vrai clavier MIDI : les tests utilisent un clavier simulé.
+- Un vrai clavier MIDI, un contrôleur et un synthétiseur extérieur : les tests les simulent.
 
 ## Installer
 

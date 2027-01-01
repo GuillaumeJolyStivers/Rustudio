@@ -18,7 +18,7 @@ use eframe::egui::{
     WidgetInfo, Window, vec2,
 };
 
-use crate::project::{PluginSlot, Project};
+use crate::project::{Outside, PluginSlot, Project};
 use crate::settings::{Settings, plugin_cache};
 
 const ROW_HEIGHT: f32 = 20.0;
@@ -45,6 +45,10 @@ pub struct Plugins {
     tried: Option<Preset>,
     /// Erreurs à montrer à la prochaine mise à jour.
     errors: Vec<String>,
+    /// Sorties MIDI branchées, pour les pistes jouées par un appareil extérieur.
+    pub midi_outputs: Vec<String>,
+    /// Vrai si une piste montrée en a besoin : il faut les chercher.
+    pub wants_outputs: bool,
 }
 
 /// Champ de recherche en tête d'une liste.
@@ -161,6 +165,8 @@ impl Plugins {
             preset_search: Arc::new(presets_in_child),
             tried: None,
             errors: Vec::new(),
+            midi_outputs: Vec::new(),
+            wants_outputs: false,
         }
     }
 
@@ -285,6 +291,10 @@ impl Plugins {
 
     pub fn parameter(&self, id: u64, index: usize) -> Option<Parameter> {
         self.rack.parameter(id, index)
+    }
+
+    pub fn set_parameter(&mut self, id: u64, parameter: u32, value: f64) {
+        self.rack.set_parameter(id, parameter, value);
     }
 
     fn is_open(&self, id: u64) -> bool {
@@ -497,6 +507,7 @@ impl Plugins {
             enabled: true,
             state: None,
             automation: Vec::new(),
+            links: Vec::new(),
             outputs: BTreeMap::new(),
         }
     }
@@ -542,17 +553,21 @@ impl Plugins {
         const SYNTH: &str = "Synthé intégré";
         const SAMPLER: &str = "Échantillonneur";
         const SOUNDS: &str = "Moteur de sons";
+        const OUTSIDE: &str = "Appareil extérieur";
         let next_id = project.next_plugin_id();
         let (track, buses) = (&mut project.tracks[track], &project.buses);
         let (slot, kit) = (&mut track.instrument_plugin, &mut track.kit);
         let sound = &mut track.sound;
-        let built_in = match (&kit, &sound) {
-            (Some(_), _) => SAMPLER,
-            (None, Some(_)) => SOUNDS,
-            (None, None) => SYNTH,
+        let outside = &mut track.outside;
+        let built_in = match (&outside, &kit, &sound) {
+            (Some(_), ..) => OUTSIDE,
+            (None, Some(_), _) => SAMPLER,
+            (None, None, Some(_)) => SOUNDS,
+            (None, None, None) => SYNTH,
         };
         let current = slot.as_ref().map_or(built_in, |slot| slot.name.as_str());
         let mut chosen = None;
+        let mut outward = false;
         let list = ComboBox::from_id_salt("instrument-plugin")
             .selected_text(current)
             .width(130.0)
@@ -576,6 +591,12 @@ impl Plugins {
                     chosen = Some(None);
                     ui.close();
                 }
+                let hint = "Un synthétiseur branché en MIDI joue les notes de la piste";
+                let button = ui.selectable_label(current == OUTSIDE, OUTSIDE);
+                if button.on_hover_text(hint).clicked() {
+                    outward = true;
+                    ui.close();
+                }
                 ui.separator();
                 if let Some(plugin) = self.choice(ui, true) {
                     chosen = Some(Some(plugin));
@@ -583,6 +604,19 @@ impl Plugins {
             });
         if list.response.clicked() {
             self.query.open();
+        }
+        if outward {
+            (*kit, *sound, *slot) = (None, None, None);
+            outside.get_or_insert_with(|| Outside {
+                port: self.midi_outputs.first().cloned().unwrap_or_default(),
+                channel: 0,
+            });
+        } else if chosen.is_some() {
+            *outside = None;
+        }
+        self.wants_outputs = outside.is_some() || list.inner.is_some();
+        if let Some(outside) = outside {
+            outside_controls(ui, outside, &self.midi_outputs);
         }
         match chosen {
             Some(Some(plugin)) => *slot = Some(self.add(next_id, plugin)),
@@ -772,6 +806,43 @@ fn parameters(ui: &mut Ui, rack: &mut Rack, id: u64) {
         });
 }
 
+/// Sortie et canal d'une piste jouée par un appareil extérieur.
+fn outside_controls(ui: &mut Ui, outside: &mut Outside, outputs: &[String]) {
+    ComboBox::from_id_salt("outside-port")
+        .selected_text(if outside.port.is_empty() {
+            "Choisir une sortie"
+        } else {
+            &outside.port
+        })
+        .width(150.0)
+        .truncate()
+        .show_ui(ui, |ui| {
+            if outputs.is_empty() {
+                ui.weak("Aucune sortie MIDI branchée");
+            }
+            for name in outputs {
+                ui.selectable_value(&mut outside.port, name.clone(), name);
+            }
+        });
+    ui.horizontal(|ui| {
+        ui.label("Canal");
+        let mut channel = outside.channel + 1;
+        if ui
+            .add(eframe::egui::DragValue::new(&mut channel).range(1..=16))
+            .changed()
+        {
+            outside.channel = channel - 1;
+        }
+    });
+    if !outside.port.is_empty() {
+        crate::midi_panel::state(ui, &outside.port, outputs, &[]);
+    }
+    ui.weak(
+        "Le son sort de l'appareil : il n'est ni dans le mixage ni dans l'export. Pour l'y \
+         mettre, enregistrez-le sur une piste audio.",
+    );
+}
+
 /// Clé d'un plugin absent, pour les tests.
 #[cfg(test)]
 pub fn missing(id: u64) -> PluginSlot {
@@ -785,6 +856,7 @@ pub fn missing(id: u64) -> PluginSlot {
         enabled: true,
         state: None,
         automation: Vec::new(),
+        links: Vec::new(),
         outputs: BTreeMap::new(),
     }
 }

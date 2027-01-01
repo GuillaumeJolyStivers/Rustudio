@@ -48,6 +48,7 @@
 | 41. Clips audio en détail | Lecture à l'envers. Attaques repérées au chargement, avec une sensibilité au choix : le clip se cale sur la grille, plus ou moins fort, se scinde ou devient un kit avec les notes qui refont son rythme. Points d'ancrage à poser et à tirer sur le clip : le son s'étire entre eux, les bords ne bougent pas. Une batterie jouée à la main, avec jusqu'à 35 ms d'écart, garde ses huit coups, chacun à moins d'une milliseconde de la grille |
 | 42. Voix | Double-clic sur un clip audio : ses notes chantées, leur hauteur et son mouvement. Une note se tire à la main ou va à la hauteur juste la plus proche, gamme du projet ou demi-ton, avec une force et une stabilité au choix ; elle se scinde, et reprend sa hauteur d'origine. Le timbre ne change pas. Sur une phrase parlée de synthèse, les notes corrigées arrivent presque toutes à moins de 5 centièmes de demi-ton, et les autres sont identiques échantillon par échantillon. Volume dessiné sur le clip. Accordeur sur l'entrée, de la basse à cinq cordes à la voix |
 | 43. Plusieurs cœurs | Un projet de 128 pistes, avec 40 instruments chargés et autant de réverbérations, demandait 171 % du temps disponible sur un cœur ; réparti sur huit threads, il en prend 29 %. Sur une vraie sortie son, la lecture avance de 21 s en 21 s, contre 11 s sur un seul cœur. Même son à l'échantillon près quel que soit le nombre de threads, et l'export en profite. Charge totale en bas de la fenêtre ; un clic montre celle de chaque piste |
+| 44. Contrôleurs et synchronisation | Clic droit sur un volume ou un panoramique, ou bouton A pour tout autre réglage, plugins compris : « Lier à un bouton du contrôleur », puis le tourner. Le réglage attend que le bouton passe par sa valeur, donc sans saut. « Écrire » (touche W) : pendant la lecture, chaque réglage bougé dessine sa courbe, datée par ce qui s'entendait ; une prise de volume se relit à moins de 0,15 dB, ou d'un cran de contrôleur. Une piste MIDI joue un appareil extérieur, au clavier comme dans les clips. Horloge MIDI envoyée, avec départ, arrêt et position : sur une vraie sortie son, 99 % des battements partent à moins de 2 ms de ce qui s'entend, et rien ne dérive en dix minutes, même avec une carte son qui va plus vite que l'ordinateur |
 
 ## À valider avec du vrai matériel
 
@@ -58,6 +59,8 @@
 - quelques plugins CLAP du commerce, instruments et effets (étape 13), avec leurs fenêtres,
   leurs préréglages et leurs sorties séparées (étape 30) ;
 - une prise micro d'une heure (étape 9) ;
+- un vrai contrôleur, ses boutons liés et une prise d'automation ; un synthétiseur et une
+  boîte à rythme extérieurs, calés dix minutes sur l'horloge (étape 44) ;
 - l'accordeur avec un micro ou une guitare, et la correction d'une vraie voix chantée (étape 42) ;
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
@@ -79,7 +82,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
 | **Version 0.8 : matériel et solidité** | | |
-| 44. Contrôleurs et synchronisation | Bouton d'un contrôleur lié à un réglage en le tournant ; automation enregistrée pendant la lecture ; pistes MIDI vers un synthétiseur extérieur ; horloge MIDI envoyée | Une prise de volume faite au contrôleur se relit à l'identique, et un appareil extérieur reste calé dix minutes |
 | 45. Interface pour tous | Anglais en plus du français ; thème et taille de l'interface au choix ; raccourcis modifiables ; aide intégrée ; parcours complet au clavier et au lecteur d'écran | Une personne qui ne parle pas français enregistre et exporte un morceau sans aide |
 | 46. Solidité | Projet rouvert sans le plugin qui l'a fait planter ; versions précédentes du projet gardées et comparables ; fichiers manquants à retrouver ; essai continu de plusieurs heures ; format du projet figé pour la version 1.0 | Aucun plantage de plugin ne fait perdre plus de quelques secondes, et tous les projets depuis la 0.1 s'ouvrent |
 | **Version 0.9 : intelligence artificielle** | | |
@@ -97,7 +99,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
   mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
   callback, avec une version par octave pour ne pas siffler dans l'aigu.
-- **Étape 44** : une bonne part ne se valide qu'avec un vrai contrôleur et un vrai synthétiseur.
 - **Étape 47** : l'agent passe par `Project`, comme l'interface, jamais par le moteur : l'annulation
   et la copie de secours suivent seules. Écraser un fichier, enregistrer du son ou sortir du
   dossier du projet demande toujours l'accord de la personne. Un texte lu dans un projet ou un nom
@@ -144,6 +145,12 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 
 ## Règles à conserver
 
+- Le thread audio n'envoie aucun message MIDI : il date ses tampons dans une file, et
+  `midi_out.rs` envoie quand la position s'entend. Un saut de lecture se reconnaît à la
+  position, jamais aux dates, que le pilote peut corriger.
+- L'automation écrite (`writer.rs`) compare les réglages au début et à la fin d'une image :
+  un nouveau réglage de `Target` s'écrit sans code de plus. Une action qui change l'ordre des
+  pistes passe après `Writer::end`.
 - Le callback audio n'alloue pas, ne libère pas et ne verrouille pas. En debug,
   `assert_no_alloc` arrête le programme si une règle est enfreinte.
 - L'interface modifie seulement `Project`. L'historique (`document.rs`) et le moteur

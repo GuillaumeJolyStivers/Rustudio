@@ -35,6 +35,9 @@ pub struct Settings {
     pub export: ExportChoice,
     #[serde(default)]
     pub updates: UpdateChoice,
+    /// Sorties MIDI qui reçoivent l'horloge.
+    #[serde(default)]
+    pub midi_clocks: Vec<String>,
     /// Projets ouverts ou enregistrés, du plus récent au plus ancien.
     #[serde(default)]
     pub recent: Vec<PathBuf>,

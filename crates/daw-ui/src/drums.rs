@@ -272,10 +272,7 @@ impl Drums {
         let start = shown.start;
         self.pattern_choice(ui, project, (track, clip));
         let content = &mut project.tracks[track];
-        let kit = content
-            .kit
-            .as_ref()
-            .filter(|_| content.instrument_plugin.is_none());
+        let kit = content.kit.as_ref().filter(|_| !content.is_external());
         let mut patterns = content.patterns.iter_mut();
         // Un motif supprimé ne se règle plus.
         let pattern = patterns.find(|pattern| pattern.id == link)?;
@@ -481,10 +478,7 @@ impl Drums {
         let map = project.tempo_map();
         let track = &mut project.tracks[track];
         let clip = &track.clips[clip];
-        let kit = track
-            .kit
-            .as_ref()
-            .filter(|_| track.instrument_plugin.is_none());
+        let kit = track.kit.as_ref().filter(|_| !track.is_external());
         let mut patterns = track.patterns.iter_mut();
         let pattern = patterns.find(|pattern| Some(pattern.id) == clip.pattern)?;
         // Pas joués depuis le début du motif, si la tête de lecture est dans le clip.

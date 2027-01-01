@@ -12,6 +12,7 @@ use eframe::egui::{
 use crate::audio_panel::{channel_options, channels_label};
 use crate::automation::{self, Curves, Target};
 use crate::folders::{Folder, PALETTE};
+use crate::links;
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project, Track};
@@ -122,15 +123,17 @@ pub fn show(
     ui.spacing_mut().slider_width = width - 100.0;
     ui.horizontal(|ui| {
         ui.weak("Vol");
-        volume(ui, &mut track.gain_db, driven_gain);
+        let response = volume(ui, &mut project.tracks[index].gain_db, driven_gain);
+        links::offer(&response, project, strip, Target::Volume);
     });
     ui.horizontal(|ui| {
         ui.weak("Pan");
         // La place de deux boutons à droite.
         ui.spacing_mut().slider_width = width - 156.0;
         let track = &mut project.tracks[index];
-        pan_slider(ui, &mut track.pan, driven_pan);
+        let response = pan_slider(ui, &mut track.pan, driven_pan);
         let active = has_effects(&track.effects, &track.plugins);
+        links::offer(&response, project, strip, Target::Pan);
         effects_button(ui, active, strip, panel.editing);
         automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
@@ -280,7 +283,7 @@ fn track_menu(ui: &mut Ui, track: &Track, menu: &TrackMenu) -> Option<TrackActio
 }
 
 /// `driven` : valeur imposée par une courbe. Le curseur la montre et ne se règle plus.
-pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) {
+pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) -> Response {
     let mut shown = driven.unwrap_or(*pan);
     let slider = Slider::new(&mut shown, -1.0..=1.0)
         .custom_formatter(|pan, _| format_pan(pan))
@@ -295,6 +298,7 @@ pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) {
             shown
         };
     }
+    response
 }
 
 pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
@@ -376,18 +380,23 @@ pub fn name(ui: &mut Ui, name: &mut String, more: &str) -> Option<Response> {
 
 /// Curseur de volume ; double-clic pour revenir à 0 dB. `driven` : valeur imposée
 /// par une courbe.
-pub fn volume(ui: &mut Ui, db: &mut f32, driven: Option<f32>) {
+pub fn volume(ui: &mut Ui, db: &mut f32, driven: Option<f32>) -> Response {
     let mut shown = driven.unwrap_or(*db);
-    let reset = ui
+    let response = ui
         .add_enabled_ui(driven.is_none(), |ui| gain_slider(ui, &mut shown))
         .inner;
     if driven.is_none() {
-        *db = if reset { 0.0 } else { shown };
+        *db = if response.double_clicked() {
+            0.0
+        } else {
+            shown
+        };
     }
+    response
 }
 
-/// Curseur en dB. Vrai s'il a reçu un double-clic.
-pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
+/// Curseur en dB.
+pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> Response {
     let slider = Slider::new(db, GAIN_FLOOR_DB..=GAIN_CEILING_DB).custom_formatter(|db, _| {
         if db <= f64::from(GAIN_FLOOR_DB) {
             "-∞ dB".to_owned()
@@ -395,9 +404,7 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> bool {
             format!("{db:+.1} dB")
         }
     });
-    ui.add(slider)
-        .on_disabled_hover_text(DRIVEN)
-        .double_clicked()
+    ui.add(slider).on_disabled_hover_text(DRIVEN)
 }
 
 pub fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) -> Response {

@@ -298,6 +298,8 @@ impl Project {
             *pattern = own;
         }
         self.renew_plugins(&mut copy);
+        let slots = copy.instrument_plugin.iter_mut().chain(&mut copy.plugins);
+        crate::links::forget(&mut copy.links, slots);
         self.insert_track(index + 1, copy);
         true
     }
