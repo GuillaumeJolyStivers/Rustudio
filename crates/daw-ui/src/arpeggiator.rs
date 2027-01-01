@@ -1,62 +1,71 @@
 //! Réglages de l'arpégiateur d'une piste.
 
+use daw_core::lang::percent_sign;
 use daw_core::{ARP_STEPS, ArpOrder, ArpRate, ArpSettings, MAX_ARP_OCTAVES};
+use daw_core::{lang::Text, tr};
 use eframe::egui::{
     Checkbox, ComboBox, DragValue, Grid, PointerButton, Rect, Sense, Slider, Ui, pos2, vec2,
 };
 
 use crate::drums::swing_slider;
+use crate::names::region;
 
 const HEIGHT: f32 = 44.0;
-const ORDERS: [(ArpOrder, &str); 7] = [
-    (ArpOrder::Up, "Montant"),
-    (ArpOrder::Down, "Descendant"),
-    (ArpOrder::UpDown, "Monte puis descend"),
-    (ArpOrder::DownUp, "Descend puis monte"),
-    (ArpOrder::Played, "Ordre joué"),
-    (ArpOrder::Random, "Au hasard"),
-    (ArpOrder::Chord, "Accord entier"),
+const ORDERS: [(ArpOrder, Text); 7] = [
+    (ArpOrder::Up, Text("Montant", "Up")),
+    (ArpOrder::Down, Text("Descendant", "Down")),
+    (ArpOrder::UpDown, Text("Monte puis descend", "Up then down")),
+    (ArpOrder::DownUp, Text("Descend puis monte", "Down then up")),
+    (ArpOrder::Played, Text("Ordre joué", "As played")),
+    (ArpOrder::Random, Text("Au hasard", "Random")),
+    (ArpOrder::Chord, Text("Accord entier", "Full chord")),
 ];
-const RATES: [(ArpRate, &str); 7] = [
-    (ArpRate::Half, "1/2"),
-    (ArpRate::Quarter, "1/4"),
-    (ArpRate::Eighth, "1/8"),
-    (ArpRate::EighthTriplet, "1/8 triolet"),
-    (ArpRate::Sixteenth, "1/16"),
-    (ArpRate::SixteenthTriplet, "1/16 triolet"),
-    (ArpRate::ThirtySecond, "1/32"),
+const RATES: [(ArpRate, Text); 7] = [
+    (ArpRate::Half, Text::same("1/2")),
+    (ArpRate::Quarter, Text::same("1/4")),
+    (ArpRate::Eighth, Text::same("1/8")),
+    (ArpRate::EighthTriplet, Text("1/8 triolet", "1/8 triplet")),
+    (ArpRate::Sixteenth, Text::same("1/16")),
+    (
+        ArpRate::SixteenthTriplet,
+        Text("1/16 triolet", "1/16 triplet"),
+    ),
+    (ArpRate::ThirtySecond, Text::same("1/32")),
 ];
 
-fn name_of<T: PartialEq>(names: &[(T, &'static str)], value: T) -> &'static str {
+fn name_of<T: PartialEq>(names: &[(T, Text)], value: T) -> &'static str {
     let found = names.iter().find(|(known, _)| *known == value);
-    found.map_or("", |(_, name)| name)
+    found.map_or("", |(_, name)| name.get())
 }
 
 /// Vrai si l'arpège est à écrire dans les clips. `writable` : la piste a des notes.
 pub fn editor(ui: &mut Ui, arp: &mut ArpSettings, writable: bool) -> bool {
-    ui.checkbox(&mut arp.enabled, "Arpégiateur")
-        .on_hover_text("Égrène les accords, joués au clavier ou posés dans les clips");
+    ui.checkbox(&mut arp.enabled, tr!("Arpégiateur", "Arpeggiator"))
+        .on_hover_text(tr!(
+            "Égrène les accords, joués au clavier ou posés dans les clips",
+            "Spreads chords out note by note, whether played on the keyboard or placed in clips"
+        ));
     if !arp.enabled {
         return false;
     }
     Grid::new("arp").num_columns(2).show(ui, |ui| {
-        ui.label("Ordre");
+        ui.label(tr!("Ordre", "Order"));
         ComboBox::from_id_salt("arp order")
             .selected_text(name_of(&ORDERS, arp.order))
             .width(130.0)
             .show_ui(ui, |ui| {
                 for (order, name) in ORDERS {
-                    ui.selectable_value(&mut arp.order, order, name);
+                    ui.selectable_value(&mut arp.order, order, name.get());
                 }
             });
         ui.end_row();
-        ui.label("Pas");
+        ui.label(tr!("Pas", "Step"));
         ComboBox::from_id_salt("arp rate")
             .selected_text(name_of(&RATES, arp.rate))
             .width(130.0)
             .show_ui(ui, |ui| {
                 for (rate, name) in RATES {
-                    ui.selectable_value(&mut arp.rate, rate, name);
+                    ui.selectable_value(&mut arp.rate, rate, name.get());
                 }
             });
         ui.end_row();
@@ -67,15 +76,18 @@ pub fn editor(ui: &mut Ui, arp: &mut ArpSettings, writable: bool) -> bool {
             }
         });
         ui.end_row();
-        ui.label("Durée");
+        ui.label(tr!("Durée", "Length"));
         ui.spacing_mut().slider_width = 80.0;
         let mut percent = arp.gate * 100.0;
         let slider = Slider::new(&mut percent, 5.0..=100.0)
             .fixed_decimals(0)
-            .suffix(" %");
+            .suffix(percent_sign());
         if ui
             .add(slider)
-            .on_hover_text("De chaque note, en part du pas")
+            .on_hover_text(tr!(
+                "De chaque note, en part du pas",
+                "Of each note, as a share of the step"
+            ))
             .changed()
         {
             arp.gate = percent / 100.0;
@@ -86,21 +98,41 @@ pub fn editor(ui: &mut Ui, arp: &mut ArpSettings, writable: bool) -> bool {
     ui.horizontal(|ui| {
         ui.label("Accents");
         ui.add(DragValue::new(&mut arp.length).range(1..=ARP_STEPS as u8))
-            .on_hover_text("Pas avant que les accents recommencent");
-        ui.label("pas");
+            .on_hover_text(tr!(
+                "Pas avant que les accents recommencent",
+                "Steps before the accents start again"
+            ));
+        ui.label(tr!("pas", "steps"));
     });
     accents(ui, arp);
-    ui.add(Checkbox::new(&mut arp.restart, "Repartir à chaque accord"))
-        .on_hover_text("Compte les pas depuis le début de l'accord, au lieu de la mesure");
-    ui.add(Checkbox::new(&mut arp.hold, "Retenir les touches"))
-        .on_hover_text("Au clavier : l'arpège continue jusqu'aux touches suivantes");
+    ui.add(Checkbox::new(
+        &mut arp.restart,
+        tr!("Repartir à chaque accord", "Restart on each chord"),
+    ))
+    .on_hover_text(tr!(
+        "Compte les pas depuis le début de l'accord, au lieu de la mesure",
+        "Counts steps from the start of the chord, instead of the bar"
+    ));
+    ui.add(Checkbox::new(
+        &mut arp.hold,
+        tr!("Retenir les touches", "Hold keys"),
+    ))
+    .on_hover_text(tr!(
+        "Au clavier : l'arpège continue jusqu'aux touches suivantes",
+        "On the keyboard: the arpeggio goes on until the next keys"
+    ));
     ui.add_enabled_ui(writable, |ui| {
-        ui.button("Écrire dans les clips")
-            .on_hover_text(
-                "Remplace les accords des clips de la piste par leur arpège, à retoucher \
-                 note par note, et éteint l'arpégiateur",
-            )
-            .on_disabled_hover_text("Aucun accord dans les clips de cette piste")
+        ui.button(tr!("Écrire dans les clips", "Write into clips"))
+            .on_hover_text(tr!(
+                "Remplace les accords des clips de la piste par leur arpège, à \
+                 retoucher note par note, et éteint l'arpégiateur",
+                "Replaces the chords in the track's clips with their arpeggio, to be \
+                 edited note by note, and turns the arpeggiator off"
+            ))
+            .on_disabled_hover_text(tr!(
+                "Aucun accord dans les clips de cette piste",
+                "No chords in this track's clips"
+            ))
             .clicked()
     })
     .inner
@@ -120,6 +152,11 @@ fn bar(rect: Rect, rank: usize, count: usize) -> Rect {
 fn accents(ui: &mut Ui, arp: &mut ArpSettings) {
     let size = vec2(ui.available_width(), HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    region(
+        &response,
+        tr!("Force de chaque pas", "Strength of each step"),
+        "",
+    );
     let count = usize::from(arp.length).clamp(1, ARP_STEPS);
     let (at, left, right) = ui.input(|input| {
         let pointer = &input.pointer;
@@ -150,8 +187,10 @@ fn accents(ui: &mut Ui, arp: &mut ArpSettings) {
         let color = ui.visuals().selection.bg_fill;
         painter.rect_filled(place.with_min_y(top.min(place.bottom() - 1.0)), 1.0, color);
     }
-    response
-        .on_hover_text("Force de chaque pas ; tout en bas, un silence. Clic droit : pleine force");
+    response.on_hover_text(tr!(
+        "Force de chaque pas ; tout en bas, un silence. Clic droit : pleine force",
+        "Strength of each step; at the very bottom, a rest. Right-click: full strength"
+    ));
 }
 
 #[cfg(test)]

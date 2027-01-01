@@ -1,5 +1,6 @@
 //! Boutons d'un contrôleur MIDI liés à des réglages du projet.
 
+use daw_core::{tr, trf};
 use std::collections::HashMap;
 
 use daw_core::Strip;
@@ -57,10 +58,10 @@ impl PluginLink {
 pub fn shown(project: &Project, strip: Strip, target: Target) -> Shown {
     let name = match target {
         Target::Volume => "Volume".to_owned(),
-        Target::Pan => "Panoramique".to_owned(),
+        Target::Pan => tr!("Panoramique", "Pan").to_owned(),
         Target::Send(bus) => {
             let bus = project.buses.get(bus).map_or("?", |bus| bus.name.as_str());
-            format!("Départ {bus}")
+            trf!("Départ {bus}", "Send {bus}")
         }
         Target::Effect(param) => {
             let title = crate::effects::title(param.kind());
@@ -237,7 +238,13 @@ pub fn offer(response: &Response, project: &mut Project, strip: Strip, target: T
 
 /// Entrées de menu d'un réglage.
 pub fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, shown: &Shown) {
-    if ui.button("Lier à un bouton du contrôleur…").clicked() {
+    if ui
+        .button(tr!(
+            "Lier à un bouton du contrôleur…",
+            "Link to a controller knob…"
+        ))
+        .clicked()
+    {
         ask(ui, strip, shown.clone());
         ui.close();
     }
@@ -247,7 +254,9 @@ pub fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, shown: &Shown) {
         .find(|(_, place, linked)| *place == strip && linked.key == shown.key)
         .map(|(knob, ..)| (*knob).clone());
     if let Some(knob) = known
-        && ui.button(format!("Délier ({})", name(&knob))).clicked()
+        && ui
+            .button(trf!("Délier ({})", "Unlink ({})"; name(&knob)))
+            .clicked()
     {
         project.unlink(&knob);
         ui.close();
@@ -260,7 +269,7 @@ pub fn name(knob: &Knob) -> String {
         channel,
         number,
     } = knob;
-    format!("{device}, bouton {number}, canal {}", channel + 1)
+    trf!("{device}, bouton {number}, canal {}", "{device}, knob {number}, channel {}"; channel + 1)
 }
 
 /// Fenêtre qui attend un bouton. Vrai si l'attente est abandonnée.
@@ -271,20 +280,26 @@ pub fn waiting_window(
     devices: &[String],
 ) -> bool {
     let mut abandoned = false;
-    Window::new("Lier un bouton")
+    Window::new(tr!("Lier un bouton", "Link a knob"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             let strip = project.strip_name(waiting.strip).unwrap_or("?");
-            ui.label(format!("Réglage : {strip}, {}", waiting.shown.name));
+            ui.label(trf!("Réglage : {strip}, {}", "Setting: {strip}, {}"; waiting.shown.name));
             if devices.is_empty() {
-                ui.label("Aucun contrôleur MIDI branché.");
+                ui.label(tr!(
+                    "Aucun contrôleur MIDI branché.",
+                    "No MIDI controller plugged in."
+                ));
             } else {
-                ui.strong("Tournez un bouton ou bougez un curseur du contrôleur.");
+                ui.strong(tr!(
+                    "Tournez un bouton ou bougez un curseur du contrôleur.",
+                    "Turn a knob or move a fader on the controller."
+                ));
                 ui.weak(devices.join(", "));
             }
-            abandoned = ui.button("Annuler").clicked();
+            abandoned = ui.button(tr!("Annuler", "Cancel")).clicked();
         });
     abandoned
 }
@@ -293,7 +308,10 @@ pub fn waiting_window(
 pub fn list(ui: &mut Ui, project: &mut Project) {
     let links = project.links();
     if links.is_empty() {
-        ui.weak("Aucun bouton lié. Clic droit sur un volume ou un panoramique, ou bouton A d'une tranche pour tous ses réglages.");
+        ui.weak(tr!("Aucun bouton lié. Clic droit sur un volume ou un panoramique, ou \
+                     bouton A d'une tranche pour tous ses réglages.", "No linked knob. Right-click a volume or \
+                                                                       a pan, or the A button of a strip for \
+                                                                       all its settings."));
         return;
     }
     let mut removed = None;
@@ -306,7 +324,7 @@ pub fn list(ui: &mut Ui, project: &mut Project) {
                     ui.label(name(knob));
                     let strip = project.strip_name(strip).unwrap_or("?");
                     ui.label(format!("{strip}, {}", shown.name));
-                    if ui.button("Délier").clicked() {
+                    if ui.button(tr!("Délier", "Unlink")).clicked() {
                         removed = Some(knob.clone());
                     }
                     ui.end_row();

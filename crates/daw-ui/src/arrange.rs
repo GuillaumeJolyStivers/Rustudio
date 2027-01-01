@@ -5,6 +5,7 @@
 //! tranche garde son tempo et sa mesure, donc sa durée : rien ne s'y étire.
 
 use daw_core::{TempoMap, TempoMark};
+use daw_core::{tr, trf};
 use eframe::egui::{DragValue, Ui};
 
 use crate::automation::Scale;
@@ -154,14 +155,16 @@ impl Arrange {
         let number = |at: f64| map.position(map.seconds(at)).bar;
         match self {
             Self::Insert { at, bars: 1 } => {
-                format!("Une mesure ajoutée avant la mesure {}.", number(at))
+                trf!("Une mesure ajoutée avant la mesure {}.", "One bar added before bar {}."; number(at))
             }
             Self::Insert { at, bars } => {
-                format!("{bars} mesures ajoutées avant la mesure {}.", number(at))
+                trf!("{bars} mesures ajoutées avant la mesure {}.", "{bars} bars added before bar {}."; number(at))
             }
-            Self::Remove { from, to } => format!("Retiré : {}.", bars(map, from, to)),
-            Self::Copy { from, to, .. } => format!("Répété : {}.", bars(map, from, to)),
-            Self::Move { from, to, .. } => format!("Déplacé : {}.", bars(map, from, to)),
+            Self::Remove { from, to } => trf!("Retiré : {}.", "Removed: {}."; bars(map, from, to)),
+            Self::Copy { from, to, .. } => {
+                trf!("Répété : {}.", "Repeated: {}."; bars(map, from, to))
+            }
+            Self::Move { from, to, .. } => trf!("Déplacé : {}.", "Moved: {}."; bars(map, from, to)),
         }
     }
 }
@@ -171,9 +174,9 @@ pub fn bars(map: &TempoMap, from: f64, to: f64) -> String {
     let first = map.position(map.seconds(from)).bar;
     let last = map.position(map.seconds(to)).bar.max(first + 1) - 1;
     if first == last {
-        format!("mesure {first}")
+        trf!("mesure {first}", "bar {first}")
     } else {
-        format!("mesures {first} à {last}")
+        trf!("mesures {first} à {last}", "bars {first} to {last}")
     }
 }
 
@@ -247,7 +250,11 @@ impl Project {
     /// Fait l'opération et dit ce qui a changé, ou pourquoi elle est impossible.
     pub fn arrange(&mut self, edit: Arrange) -> Result<String, String> {
         if !edit.is_useful() {
-            return Err("Cette partie est déjà à cette place.".to_owned());
+            return Err(tr!(
+                "Cette partie est déjà à cette place.",
+                "This section is already in that place."
+            )
+            .to_owned());
         }
         let old = self.tempo_map();
         let slices = edit.slices(&old);
@@ -273,7 +280,11 @@ impl Project {
         project.arrange_curves(&placed);
         project.arrange_marks(&placed);
         if project.end() > MAX_START_SECONDS {
-            return Err("Le morceau dépasserait la durée permise.".to_owned());
+            return Err(tr!(
+                "Le morceau dépasserait la durée permise.",
+                "The song would be longer than allowed."
+            )
+            .to_owned());
         }
         *self = project;
         Ok(edit.told(&old))
@@ -403,14 +414,17 @@ impl Project {
             .map(|marker| {
                 let at = nearest_bar(map, marker.time);
                 let bar = map.position(map.seconds(at)).bar;
-                (format!("Avant « {} », mesure {bar}", marker.name), at)
+                (
+                    trf!("Avant « {} », mesure {bar}", "Before “{}”, bar {bar}"; marker.name),
+                    at,
+                )
             })
             .collect();
         if places.iter().all(|(_, at)| *at > SAME) {
-            places.push(("Au début".to_owned(), 0.0));
+            places.push((tr!("Au début", "At the start").to_owned(), 0.0));
         }
         let end = map.quarters(map.bar_after(self.end()));
-        places.push(("À la fin".to_owned(), end));
+        places.push((tr!("À la fin", "At the end").to_owned(), end));
         places.sort_by(|a, b| a.1.total_cmp(&b.1));
         places
     }
@@ -423,14 +437,17 @@ pub fn part_menu(ui: &mut Ui, project: &Project, (from, to): (f64, f64)) -> Opti
     let name = bars(&map, from, to);
     ui.strong(format!("{}{}", name[..1].to_uppercase(), &name[1..]));
     if ui
-        .button("Répéter juste après")
-        .on_hover_text("Clips, courbes, tempo et repères ; la suite se décale")
+        .button(tr!("Répéter juste après", "Repeat right after"))
+        .on_hover_text(tr!(
+            "Clips, courbes, tempo et repères ; la suite se décale",
+            "Clips, curves, tempo and markers; what follows is shifted"
+        ))
         .clicked()
     {
         edit = Some(Arrange::Copy { from, to, at: to });
     }
     let places = project.destinations(&map);
-    ui.menu_button("Copier", |ui| {
+    ui.menu_button(tr!("Copier", "Copy"), |ui| {
         for (name, at) in &places {
             if ui.button(name).clicked() {
                 edit = Some(Arrange::Copy { from, to, at: *at });
@@ -440,7 +457,7 @@ pub fn part_menu(ui: &mut Ui, project: &Project, (from, to): (f64, f64)) -> Opti
     let elsewhere = |at: f64| Arrange::Move { from, to, at }.is_useful();
     let can_move = places.iter().any(|(_, at)| elsewhere(*at));
     ui.add_enabled_ui(can_move, |ui| {
-        ui.menu_button("Déplacer", |ui| {
+        ui.menu_button(tr!("Déplacer", "Move"), |ui| {
             for (name, at) in places.iter().filter(|(_, at)| elsewhere(*at)) {
                 if ui.button(name).clicked() {
                     edit = Some(Arrange::Move { from, to, at: *at });
@@ -449,8 +466,8 @@ pub fn part_menu(ui: &mut Ui, project: &Project, (from, to): (f64, f64)) -> Opti
         });
     });
     if ui
-        .button("Retirer ces mesures")
-        .on_hover_text("La suite se rapproche")
+        .button(tr!("Retirer ces mesures", "Remove these bars"))
+        .on_hover_text(tr!("La suite se rapproche", "What follows moves closer"))
         .clicked()
     {
         edit = Some(Arrange::Remove { from, to });
@@ -465,16 +482,19 @@ pub fn part_menu(ui: &mut Ui, project: &Project, (from, to): (f64, f64)) -> Opti
 pub fn bars_menu(ui: &mut Ui, map: &TempoMap, at: f64, count: &mut usize) -> Option<Arrange> {
     let mut edit = None;
     ui.horizontal(|ui| {
-        let unit = if *count == 1 { " mesure" } else { " mesures" };
+        let unit = if *count == 1 { tr!(" mesure", " bar") } else { tr!(" mesures", " bars") };
         let value = DragValue::new(count).range(1..=MAX_BARS);
         ui.add(value.speed(0.1).suffix(unit));
-        let hint = "Des mesures vides, sur toutes les pistes ; la suite se décale";
-        if ui.button("Insérer ici").on_hover_text(hint).clicked() {
+        let hint = tr!(
+            "Des mesures vides, sur toutes les pistes ; la suite se décale",
+            "Empty bars, on every track; what follows is shifted"
+        );
+        if ui.button(tr!("Insérer ici", "Insert here")).on_hover_text(hint).clicked() {
             edit = Some(Arrange::Insert { at, bars: *count });
         }
         let to = map.quarters(map.bars_later(map.seconds(at), *count));
-        let hint = format!("Retire : {}. La suite se rapproche", bars(map, at, to));
-        if ui.button("Retirer").on_hover_text(hint).clicked() {
+        let hint = trf!("Retire : {}. La suite se rapproche", "Removes: {}. What follows moves closer"; bars(map, at, to));
+        if ui.button(tr!("Retirer", "Remove")).on_hover_text(hint).clicked() {
             edit = Some(Arrange::Remove { from: at, to });
         }
     });

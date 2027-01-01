@@ -1,5 +1,7 @@
 //! Éditeur de notes d'un clip MIDI, et réglages de l'instrument de sa piste.
 
+use daw_core::lang::percent_sign;
+use daw_core::{lang::Text, tr, trf};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -7,8 +9,8 @@ use daw_core::synth::{CUTOFF_RANGE, ENVELOPE_RANGE, MAX_PITCH, SynthSettings, Wa
 use daw_core::{Command, Controller, LineKind, TempoMap};
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, Context, CornerRadius, CursorIcon, DragValue, Event, FontId,
-    Grid, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Slider, Stroke, StrokeKind,
-    Ui, pos2, vec2,
+    Grid, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Slider, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::arpeggiator;
@@ -19,6 +21,7 @@ use crate::harmony::{
 };
 use crate::kit::{self, key_name};
 use crate::media::Media;
+use crate::names::{Says, keep_arrows, named, region};
 use crate::plugins::Plugins;
 use crate::project::{Clip, MIN_NOTE_SECONDS, Note, Project, Track};
 use crate::rhythm::{MAX_PATTERNS, Pattern, can_swing};
@@ -48,26 +51,39 @@ const MIN_LINE_SPACING: f64 = 8.0;
 const MIN_SCALE: f64 = 5.0;
 const MAX_SCALE: f64 = 5_000.0;
 /// Pas de la grille, en temps.
-pub const GRIDS: [(f64, &str); 8] = [
-    (4.0, "1/1"),
-    (2.0, "1/2"),
-    (1.0, "1/4"),
-    (0.5, "1/8"),
-    (0.25, "1/16"),
-    (0.125, "1/32"),
-    (1.0 / 3.0, "1/8 triolet"),
-    (1.0 / 6.0, "1/16 triolet"),
+pub const GRIDS: [(f64, Text); 8] = [
+    (4.0, Text::same("1/1")),
+    (2.0, Text::same("1/2")),
+    (1.0, Text::same("1/4")),
+    (0.5, Text::same("1/8")),
+    (0.25, Text::same("1/16")),
+    (0.125, Text::same("1/32")),
+    (1.0 / 3.0, Text("1/8 triolet", "1/8 triplet")),
+    (1.0 / 6.0, Text("1/16 triolet", "1/16 triplet")),
 ];
-const HELP: &str = "Clic : poser ou déplacer une note. Bord droit : durée. \
-                    Clic droit : effacer. Maj + glisser : choisir. Alt : sans grille. \
-                    Flèches haut et bas : transposer les notes choisies, d'une octave avec Maj. \
-                    Courbe : glisser pour tracer, clic droit pour remettre au repos.";
-const STEP_HELP: &str = "Jouez une note ou un accord : il se pose au curseur quand tout est \
-                         relâché. Clavier MIDI, touches à gauche de la grille, ou les deux \
-                         rangées de lettres disposées comme un piano. \
-                         Flèche droite : silence, ou note plus longue si elle est tenue. \
-                         Flèche gauche : reculer. Retour arrière : effacer le dernier pas. \
-                         Page haut et bas : octave des lettres.";
+const HELP: Text = Text(
+    "Clic : poser ou déplacer une note. Bord droit : durée. Clic droit : \
+     effacer. Maj + glisser : choisir. Alt : sans grille. Flèches haut et \
+     bas : transposer les notes choisies, d'une octave avec Maj. Courbe : \
+     glisser pour tracer, clic droit pour remettre au repos.",
+    "Click: add or move a note. Right edge: length. Right-click: erase. \
+     Shift + drag: select. Alt: no grid. Up and down arrows: transpose \
+     the selected notes, by an octave with Shift. Curve: drag to draw, \
+     right-click to put back to rest.",
+);
+const STEP_HELP: Text = Text(
+    "Jouez une note ou un accord : il se pose au curseur quand tout est \
+     relâché. Clavier MIDI, touches à gauche de la grille, ou les deux \
+     rangées de lettres disposées comme un piano. Flèche droite : \
+     silence, ou note plus longue si elle est tenue. Flèche gauche : \
+     reculer. Retour arrière : effacer le dernier pas. Page haut et bas : \
+     octave des lettres.",
+    "Play a note or a chord: it lands at the cursor once everything is \
+     released. MIDI keyboard, keys left of the grid, or the two rows of \
+     letters laid out like a piano. Right arrow: rest, or longer note if \
+     it is held. Left arrow: go back. Backspace: erase the last step. \
+     Page up and down: octave of the letters.",
+);
 const NOTE_COLOR: Color32 = Color32::from_rgb(70, 130, 180);
 const PLAYHEAD: Color32 = Color32::from_rgb(235, 90, 70);
 const CURSOR: Color32 = Color32::from_rgb(60, 160, 90);
@@ -85,9 +101,9 @@ impl Around {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Nothing => "Rien",
-            Self::Track => "Cette piste",
-            Self::Everything => "Tout le projet",
+            Self::Nothing => tr!("Rien", "Nothing"),
+            Self::Track => tr!("Cette piste", "This track"),
+            Self::Everything => tr!("Tout le projet", "Whole project"),
         }
     }
 }
@@ -189,6 +205,9 @@ pub struct PianoRoll {
     steps: Option<Steps>,
     /// Hauteurs à garder visibles à la prochaine image, avec le curseur.
     reveal: Option<(u8, u8)>,
+    /// La grille prendra le focus dès qu'elle sera dessinée.
+    focus: bool,
+    grid_id: Option<Id>,
     /// À la place des notes, quand le clip suit un motif.
     drums: Drums,
 }
@@ -225,6 +244,8 @@ impl PianoRoll {
             random: Random::new(0),
             steps: None,
             reveal: None,
+            focus: false,
+            grid_id: None,
             drums: Drums::default(),
             area: None,
             rows: None,
@@ -240,6 +261,8 @@ impl PianoRoll {
             self.fit = true;
             self.pad = 0;
         }
+        self.focus = true;
+        self.drums.focus = true;
         self.active = true;
     }
 
@@ -354,6 +377,129 @@ impl PianoRoll {
             _ if octave => Shift::Semitones(12 * sign),
             Some(scale) => Shift::Degrees(sign, scale),
             None => Shift::Semitones(sign),
+        }
+    }
+
+    /// Flèches gauche et droite : note voisine ; avec Maj, la déplace ; avec Alt, change sa
+    /// durée. Entrée en ajoute une.
+    fn note_keys(&mut self, ctx: &Context, project: &mut Project) {
+        if self
+            .clip_mut(project)
+            .is_none_or(|clip| clip.pattern.is_some())
+        {
+            return;
+        }
+        for (key, forward) in [(Key::ArrowLeft, false), (Key::ArrowRight, true)] {
+            let asked = |modifiers| ctx.input_mut(|input| input.consume_key(modifiers, key));
+            if asked(Modifiers::SHIFT) {
+                self.reshape(project, |quarters, grid| {
+                    (quarters.0 + if forward { grid } else { -grid }, quarters.1)
+                });
+            } else if asked(Modifiers::ALT) {
+                self.reshape(project, |quarters, grid| {
+                    let length = quarters.1 + if forward { grid } else { -grid };
+                    (quarters.0, length.max(grid))
+                });
+            } else if asked(Modifiers::NONE) {
+                self.step_note(project, forward);
+            }
+        }
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+            self.add_note(project);
+        }
+    }
+
+    fn step_note(&mut self, project: &mut Project, forward: bool) {
+        let Some(notes) = self.notes_mut(project) else {
+            return;
+        };
+        let mut order: Vec<_> = (0..notes.len()).collect();
+        order.sort_by(|a, b| {
+            let (a, b) = (&notes[*a], &notes[*b]);
+            a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch))
+        });
+        let held = order.iter().position(|index| self.selected.contains(index));
+        let place = match held {
+            Some(held) if forward => (held + 1).min(order.len() - 1),
+            Some(held) => held.saturating_sub(1),
+            None => 0,
+        };
+        if let Some(index) = order.get(place) {
+            let pitch = notes[*index].pitch;
+            self.selected = [*index].into();
+            self.reveal = Some((pitch, pitch));
+        }
+    }
+
+    /// Change la place et la durée des notes choisies, en noires depuis le début du projet.
+    fn reshape(&mut self, project: &mut Project, change: impl Fn((f64, f64), f64) -> (f64, f64)) {
+        let map = project.tempo_map();
+        let (grid, selected) = (self.grid, &self.selected);
+        let Some(clip) = self.clip_mut(project) else {
+            return;
+        };
+        let shift = clip.start - clip.offset;
+        let first = map.quarters(clip.start);
+        let mut end = 0.0_f64;
+        for index in selected {
+            let notes = clip.notes.as_mut();
+            let Some(note) = notes.and_then(|notes| notes.get_mut(*index)) else {
+                continue;
+            };
+            let start = map.quarters(note.start + shift);
+            let length = map.quarters(note.end() + shift) - start;
+            let (start, length) = change((start, length), grid);
+            let start = start.max(first);
+            note.start = map.seconds(start) - shift;
+            note.length = map.seconds(start + length) - shift - note.start;
+            end = end.max(note.end());
+        }
+        clip.cover(end, &map);
+    }
+
+    /// Après la note choisie et à la même hauteur ; sinon, au début du clip.
+    fn add_note(&mut self, project: &mut Project) {
+        let map = project.tempo_map();
+        let after = self.chosen(project).into_iter();
+        let after = after.max_by(|a, b| a.end().total_cmp(&b.end()));
+        let (grid, velocity) = (self.grid, self.velocity);
+        let Some(clip) = self.clip_mut(project) else {
+            return;
+        };
+        let shift = clip.start - clip.offset;
+        let (pitch, start) = after.map_or((60, clip.offset), |note| (note.pitch, note.end()));
+        let end = map.quarters(start + shift) + grid;
+        let note = Note {
+            start,
+            length: map.seconds(end) - shift - start,
+            pitch,
+            velocity,
+        };
+        let Some(notes) = &mut clip.notes else {
+            return;
+        };
+        notes.push(note);
+        let index = notes.len() - 1;
+        clip.cover(note.end(), &map);
+        self.selected = [index].into();
+        self.reveal = Some((pitch, pitch));
+    }
+
+    /// Ce qu'un lecteur d'écran dit des notes choisies.
+    fn spoken(&self, clip: &Clip, map: &TempoMap) -> String {
+        let notes = clip.notes.as_deref().unwrap_or_default();
+        let mut chosen = self.selected.iter().filter_map(|index| notes.get(*index));
+        match (chosen.next(), self.selected.len()) {
+            (Some(note), 1) => {
+                let place = map.position(note.start + clip.start - clip.offset);
+                let (name, bar, beat) = (key_name(note.pitch), place.bar, place.beat);
+                trf!(
+                    "{name}, mesure {bar}, temps {beat}",
+                    "{name}, bar {bar}, beat {beat}"
+                )
+            }
+            (Some(_), count) => trf!("{count} notes choisies", "{count} notes selected"),
+            _ => trf!("{} notes", "{} notes"; notes.len()),
         }
     }
 
@@ -637,6 +783,14 @@ impl PianoRoll {
             self.finish_step(project);
             return request;
         }
+        // Un bouton ou un curseur qui a le focus garde ses flèches.
+        let focused = ctx.memory(|memory| memory.focused());
+        if focused.is_some() && focused != self.grid_id {
+            return request;
+        }
+        if self.steps.is_none() {
+            self.note_keys(ctx, project);
+        }
         if !self.selected.is_empty() {
             for (modifiers, octave) in [(Modifiers::SHIFT, true), (Modifiers::NONE, false)] {
                 for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
@@ -824,7 +978,7 @@ impl PianoRoll {
             self.clip_choice(ui, project, (track, clip));
             if ui
                 .small_button("×")
-                .on_hover_text("Fermer l'éditeur de notes")
+                .says(tr!("Fermer l'éditeur de notes", "Close the note editor"))
                 .clicked()
             {
                 self.release_steps(|_| true, request);
@@ -856,7 +1010,7 @@ impl PianoRoll {
         request: &mut Request,
     ) {
         ui.horizontal(|ui| {
-            ui.label("Autour");
+            ui.label(tr!("Autour", "Around"));
             ComboBox::from_id_salt("around")
                 .selected_text(self.around.name())
                 .width(110.0)
@@ -867,22 +1021,25 @@ impl PianoRoll {
                 });
         });
         ui.horizontal(|ui| {
-            ui.label("Grille");
+            ui.label(tr!("Grille", "Grid"));
             let name = GRIDS
                 .iter()
                 .find(|(grid, _)| *grid == self.grid)
-                .map_or("", |(_, name)| *name);
+                .map_or("", |(_, name)| name.get());
             ComboBox::from_id_salt("grid")
                 .selected_text(name)
                 .width(80.0)
                 .show_ui(ui, |ui| {
                     for (grid, name) in GRIDS {
-                        ui.selectable_value(&mut self.grid, grid, name);
+                        ui.selectable_value(&mut self.grid, grid, name.get());
                     }
                 });
             if ui
-                .small_button("Quantifier")
-                .on_hover_text("Q - cale les notes choisies, ou toutes, sur la grille")
+                .small_button(tr!("Quantifier", "Quantize"))
+                .on_hover_text(tr!(
+                    "Cale les notes choisies, ou toutes, sur la grille",
+                    "Snaps the selected notes, or all of them, to the grid"
+                ))
                 .clicked()
             {
                 self.quantize(project);
@@ -895,8 +1052,14 @@ impl PianoRoll {
         self.velocity_control(ui, project, track, clip);
         scale_choice(ui, project);
         if project.scale.is_some() {
-            ui.checkbox(&mut self.locked, "Rester dans la gamme")
-                .on_hover_text("Pose et déplace les notes sur la gamme ; Alt pour en sortir");
+            ui.checkbox(
+                &mut self.locked,
+                tr!("Rester dans la gamme", "Stay in the scale"),
+            )
+            .on_hover_text(tr!(
+                "Pose et déplace les notes sur la gamme ; Alt pour en sortir",
+                "Adds and moves notes on the scale; Alt to leave it"
+            ));
         }
         self.chord_control(ui, project.scale);
         self.edit_control(ui, project);
@@ -914,11 +1077,15 @@ impl PianoRoll {
         let has_room = project.tracks[track].patterns.len() < MAX_PATTERNS;
         let single = project.tracks[track].clips[clip].takes.is_empty();
         let button = ui
-            .add_enabled(has_room && single, Button::new("En boîte à rythme"))
-            .on_hover_text(
-                "Fait de ces notes un motif, calées sur les doubles croches : une ligne \
-                 par hauteur",
-            );
+            .add_enabled(
+                has_room && single,
+                Button::new(tr!("En boîte à rythme", "To drum machine")),
+            )
+            .on_hover_text(tr!(
+                "Fait de ces notes un motif, calées sur les doubles croches : une \
+                 ligne par hauteur",
+                "Turns these notes into a pattern, snapped to sixteenths: one line per pitch"
+            ));
         if button.clicked() {
             let map = project.tempo_map();
             let track = &mut project.tracks[track];
@@ -936,7 +1103,10 @@ impl PianoRoll {
         if self.unfit {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
-                "Trop long pour un motif : 64 pas et 32 hauteurs au plus. Scindez le clip.",
+                tr!(
+                    "Trop long pour un motif : 64 pas et 32 hauteurs au plus. Scindez le clip.",
+                    "Too long for a pattern: 64 steps and 32 pitches at most. Split the clip."
+                ),
             );
         }
     }
@@ -984,10 +1154,10 @@ impl PianoRoll {
             ui.separator();
         }
         if self.steps.is_some() {
-            ui.weak(STEP_HELP);
+            ui.weak(STEP_HELP.get());
             ui.add_space(6.0);
         }
-        ui.weak(if rhythm { crate::drums::HELP } else { HELP });
+        ui.weak(if rhythm { crate::drums::HELP } else { HELP }.get());
         heard
     }
 
@@ -996,11 +1166,11 @@ impl PianoRoll {
         let map = project.tempo_map();
         let name = |track: usize, clip: &Clip| {
             let bar = map.position(clip.start).bar;
-            format!("{} · mesure {bar}", project.tracks[track].name)
+            trf!("{} · mesure {bar}", "{} · bar {bar}"; project.tracks[track].name)
         };
         let shown = &project.tracks[track].clips[clip];
         let mut chosen = shown.id;
-        ComboBox::from_id_salt("clip")
+        let list = ComboBox::from_id_salt("clip")
             .selected_text(name(track, shown))
             .width(170.0)
             .truncate()
@@ -1013,6 +1183,7 @@ impl PianoRoll {
                     }
                 }
             });
+        named(&list.response, tr!("Clip montré", "Clip shown"));
         if chosen != shown.id {
             self.open(chosen);
         }
@@ -1027,8 +1198,8 @@ impl PianoRoll {
     ) {
         ui.horizontal(|ui| {
             let button = ui
-                .selectable_label(self.steps.is_some(), "Pas à pas")
-                .on_hover_text(STEP_HELP);
+                .selectable_label(self.steps.is_some(), tr!("Pas à pas", "Step by step"))
+                .on_hover_text(STEP_HELP.get());
             if button.clicked() {
                 self.toggle_steps(project, playhead, request);
             }
@@ -1037,7 +1208,10 @@ impl PianoRoll {
                 let place = map.position(map.seconds(steps.cursor));
                 let octave = key_name(steps.octave);
                 ui.weak(format!("{}.{} · {octave}", place.bar, place.beat))
-                    .on_hover_text("Mesure et temps du curseur, et do de gauche des lettres");
+                    .on_hover_text(tr!(
+                        "Mesure et temps du curseur, et do de gauche des lettres",
+                        "Bar and beat of the cursor, and leftmost C of the letters"
+                    ));
             }
         });
     }
@@ -1047,12 +1221,15 @@ impl PianoRoll {
             self.chord = self.chord.filter(|chord| !chord.follows_scale());
         }
         ui.horizontal(|ui| {
-            ui.label("Accord");
+            ui.label(tr!("Accord", "Chord"));
             ComboBox::from_id_salt("chord")
-                .selected_text(self.chord.map_or("Note seule", Chord::name))
+                .selected_text(
+                    self.chord
+                        .map_or(tr!("Note seule", "Single note"), Chord::name),
+                )
                 .width(130.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.chord, None, "Note seule");
+                    ui.selectable_value(&mut self.chord, None, tr!("Note seule", "Single note"));
                     for chord in Chord::ALL {
                         if scale.is_some() || !chord.follows_scale() {
                             ui.selectable_value(&mut self.chord, Some(chord), chord.name());
@@ -1064,18 +1241,28 @@ impl PianoRoll {
 
     /// Transformations des notes choisies, ou de toutes.
     fn edit_control(&mut self, ui: &mut Ui, project: &mut Project) {
-        ui.menu_button("Transformer", |ui| {
-            ui.weak("Les notes choisies, ou toutes");
+        ui.menu_button(tr!("Transformer", "Transform"), |ui| {
+            ui.weak(tr!(
+                "Les notes choisies, ou toutes",
+                "The selected notes, or all of them"
+            ));
             let step = if self.kept_scale(project).is_some() {
-                "d'un degré"
+                tr!("d'un degré", "by one degree")
             } else {
-                "d'un demi-ton"
+                tr!("d'un demi-ton", "by a semitone")
             };
             for (octave, by, keys) in [
-                (false, step, ["Haut", "Bas"]),
-                (true, "d'une octave", ["Maj+Haut", "Maj+Bas"]),
+                (false, step, [tr!("Haut", "Up"), tr!("Bas", "Down")]),
+                (
+                    true,
+                    tr!("d'une octave", "by an octave"),
+                    [tr!("Maj+Haut", "Shift+Up"), tr!("Maj+Bas", "Shift+Down")],
+                ),
             ] {
-                for (up, verb, keys) in [(true, "Monter", keys[0]), (false, "Descendre", keys[1])] {
+                for (up, verb, keys) in [
+                    (true, tr!("Monter", "Move up"), keys[0]),
+                    (false, tr!("Descendre", "Move down"), keys[1]),
+                ] {
                     let button = Button::new(format!("{verb} {by}")).shortcut_text(keys);
                     if ui.add(button).clicked() {
                         self.transpose(project, self.shift(project, up, octave));
@@ -1084,28 +1271,46 @@ impl PianoRoll {
             }
             ui.separator();
             for (up, name) in [
-                (true, "Renverser les accords vers le haut"),
-                (false, "Renverser les accords vers le bas"),
+                (
+                    true,
+                    tr!(
+                        "Renverser les accords vers le haut",
+                        "Invert chords upwards"
+                    ),
+                ),
+                (
+                    false,
+                    tr!(
+                        "Renverser les accords vers le bas",
+                        "Invert chords downwards"
+                    ),
+                ),
             ] {
                 if ui.button(name).clicked() {
                     self.invert(project, up);
                 }
             }
             if let Some(scale) = project.scale
-                && ui.button("Ramener dans la gamme").clicked()
+                && ui
+                    .button(tr!("Ramener dans la gamme", "Bring back into the scale"))
+                    .clicked()
             {
                 self.fit_scale(project, scale);
             }
         });
         ui.horizontal(|ui| {
             if ui
-                .button("Humaniser")
-                .on_hover_text("Décale un peu les notes choisies, ou toutes, et varie leur force")
+                .button(tr!("Humaniser", "Humanize"))
+                .on_hover_text(tr!(
+                    "Décale un peu les notes choisies, ou toutes, et varie leur force",
+                    "Shifts the selected notes, or all of them, slightly and varies their \
+                     velocity"
+                ))
                 .clicked()
             {
                 self.humanize(project);
             }
-            ui.add(
+            let timing = ui.add(
                 DragValue::new(&mut self.human.timing_ms)
                     .range(0.0..=MAX_TIMING_MS)
                     .speed(0.2)
@@ -1113,14 +1318,17 @@ impl PianoRoll {
                     .prefix("±")
                     .suffix(" ms"),
             );
+            named(&timing, tr!("Écart dans le temps", "Shift in time"));
             let mut percent = self.human.velocity * 100.0;
             let control = DragValue::new(&mut percent)
                 .range(0.0..=MAX_VELOCITY_SPREAD * 100.0)
                 .speed(0.2)
                 .max_decimals(0)
                 .prefix("±")
-                .suffix(" %");
-            if ui.add(control).changed() {
+                .suffix(percent_sign());
+            let control = ui.add(control);
+            named(&control, tr!("Écart de force", "Shift in velocity"));
+            if control.changed() {
                 self.human.velocity = percent / 100.0;
             }
         });
@@ -1218,11 +1426,11 @@ impl PianoRoll {
         let before = first.map_or(self.velocity, |note| note.velocity);
         let mut percent = before * 100.0;
         ui.horizontal(|ui| {
-            ui.label("Vélocité");
+            ui.label(tr!("Vélocité", "Velocity"));
             let control = DragValue::new(&mut percent)
                 .range(1.0..=100.0)
                 .max_decimals(0)
-                .suffix(" %");
+                .suffix(percent_sign());
             if ui.add(control).changed() {
                 self.velocity = percent / 100.0;
                 let shift = self.velocity - before;
@@ -1238,13 +1446,15 @@ impl PianoRoll {
     /// Choix du contrôleur affiché.
     fn curve_control(&mut self, ui: &mut Ui, clip: &mut Clip) {
         ui.horizontal(|ui| {
-            ui.label("Courbe");
-            let name = self.curve.map_or("Aucune".to_owned(), controller_name);
+            ui.label(tr!("Courbe", "Curve"));
+            let name = self
+                .curve
+                .map_or(tr!("Aucune", "None").to_owned(), controller_name);
             ComboBox::from_id_salt("curve")
                 .selected_text(name)
                 .width(110.0)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.curve, None, "Aucune");
+                    ui.selectable_value(&mut self.curve, None, tr!("Aucune", "None"));
                     let others = clip.curves.iter().map(|curve| curve.controller);
                     let others = others.filter(|other| !CONTROLLERS.contains(other));
                     for controller in CONTROLLERS.into_iter().chain(others) {
@@ -1258,7 +1468,7 @@ impl PianoRoll {
             let drawn = self.curve.is_some_and(|shown| clip.curve(shown).is_some());
             if ui
                 .add_enabled(drawn, Button::new("×").small())
-                .on_hover_text("Efface toute cette courbe")
+                .says(tr!("Efface toute cette courbe", "Clears this whole curve"))
                 .clicked()
             {
                 clip.curves
@@ -1303,6 +1513,18 @@ impl PianoRoll {
         self.navigate(ui, grid.union(keys), grid);
 
         let response = ui.interact(grid, ui.scope_id().with("notes"), Sense::click_and_drag());
+        region(
+            &response,
+            "Notes",
+            &self.spoken(&project.tracks[track].clips[clip], &map),
+        );
+        self.grid_id = Some(response.id);
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            keep_arrows(&response);
+        }
         if response.dragged_by(PointerButton::Middle) {
             let delta = response.drag_delta();
             self.origin = (self.origin - f64::from(delta.x) / self.scale).max(0.0);
@@ -1385,6 +1607,7 @@ impl PianoRoll {
             self.curve_lane(ui, lane, content, controller, &input);
         }
         let ruler_response = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click());
+        region(&ruler_response, tr!("Règle", "Ruler"), "");
         if ruler_response.clicked()
             && let Some(pointer) = ruler_response.interact_pointer_pos()
         {
@@ -1456,6 +1679,11 @@ impl PianoRoll {
         let (low, high) = controller.range().into_inner();
         let shift = clip.start - clip.offset;
         let response = ui.interact(lane, ui.scope_id().with("curve"), Sense::click_and_drag());
+        region(
+            &response,
+            tr!("Courbe du contrôleur", "Controller curve"),
+            "",
+        );
         let hovered = response.contains_pointer();
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
@@ -2047,6 +2275,7 @@ impl PianoRoll {
             self.paint_key(&painter, key, pitch, pressed);
         }
         let response = ui.interact(keys, ui.scope_id().with("keys"), Sense::click_and_drag());
+        region(&response, tr!("Clavier", "Keyboard"), "");
         if response.is_pointer_button_down_on()
             && ui.input(|input| input.pointer.primary_down())
             && let Some(at) = response.interact_pointer_pos()
@@ -2120,16 +2349,18 @@ fn max_scroll(grid: Rect) -> f32 {
 /// Choix de la gamme du projet.
 pub fn scale_choice(ui: &mut Ui, project: &mut Project) {
     ui.horizontal(|ui| {
-        ui.label("Gamme");
+        ui.label(tr!("Gamme", "Scale"));
         let mut root = project.scale.map(|scale| scale.root);
         let mut mode = project.scale.map_or(Mode::Major, |scale| scale.mode);
         ComboBox::from_id_salt("root")
-            .selected_text(root.map_or("Aucune", |root| NOTE_NAMES[usize::from(root)]))
+            .selected_text(root.map_or(tr!("Aucune", "None"), |root| {
+                NOTE_NAMES[usize::from(root)].get()
+            }))
             .width(60.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut root, None, "Aucune");
+                ui.selectable_value(&mut root, None, tr!("Aucune", "None"));
                 for (index, name) in (0..).zip(NOTE_NAMES) {
-                    ui.selectable_value(&mut root, Some(index), name);
+                    ui.selectable_value(&mut root, Some(index), name.get());
                 }
             });
         if root.is_some() {
@@ -2153,17 +2384,17 @@ fn is_black(pitch: u8) -> bool {
 
 fn wave_name(wave: Wave) -> &'static str {
     match wave {
-        Wave::Sine => "Sinus",
+        Wave::Sine => tr!("Sinus", "Sine"),
         Wave::Triangle => "Triangle",
-        Wave::Saw => "Dents de scie",
-        Wave::Square => "Carré",
+        Wave::Saw => tr!("Dents de scie", "Sawtooth"),
+        Wave::Square => tr!("Carré", "Square"),
     }
 }
 
 fn instrument(ui: &mut Ui, settings: &mut SynthSettings) {
     ui.spacing_mut().slider_width = 70.0;
     Grid::new("synth").num_columns(2).show(ui, |ui| {
-        ui.label("Onde");
+        ui.label(tr!("Onde", "Wave"));
         ComboBox::from_id_salt("wave")
             .selected_text(wave_name(settings.wave))
             .show_ui(ui, |ui| {
@@ -2174,7 +2405,7 @@ fn instrument(ui: &mut Ui, settings: &mut SynthSettings) {
         ui.end_row();
         let percent = |value| {
             Slider::new(value, 0.0..=1.0)
-                .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+                .custom_formatter(|value, _| format!("{:.0}{}", value * 100.0, percent_sign()))
                 .custom_parser(|text| {
                     let number = text.trim().trim_end_matches('%').trim_end();
                     Some(number.parse::<f64>().ok()? / 100.0)
@@ -2186,7 +2417,7 @@ fn instrument(ui: &mut Ui, settings: &mut SynthSettings) {
                 .fixed_decimals(0)
                 .suffix(" ms")
         };
-        ui.label("Coupure");
+        ui.label(tr!("Coupure", "Cutoff"));
         ui.add(
             Slider::new(&mut settings.cutoff_hz, CUTOFF_RANGE)
                 .logarithmic(true)
@@ -2194,19 +2425,19 @@ fn instrument(ui: &mut Ui, settings: &mut SynthSettings) {
                 .suffix(" Hz"),
         );
         ui.end_row();
-        ui.label("Résonance");
+        ui.label(tr!("Résonance", "Resonance"));
         ui.add(percent(&mut settings.resonance));
         ui.end_row();
-        ui.label("Attaque");
+        ui.label(tr!("Attaque", "Attack"));
         ui.add(time(&mut settings.attack_ms));
         ui.end_row();
-        ui.label("Déclin");
+        ui.label(tr!("Déclin", "Decay"));
         ui.add(time(&mut settings.decay_ms));
         ui.end_row();
-        ui.label("Maintien");
+        ui.label(tr!("Maintien", "Sustain"));
         ui.add(percent(&mut settings.sustain));
         ui.end_row();
-        ui.label("Extinction");
+        ui.label(tr!("Extinction", "Release"));
         ui.add(time(&mut settings.release_ms));
         ui.end_row();
     });

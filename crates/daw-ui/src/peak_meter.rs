@@ -1,5 +1,6 @@
 //! Vumètres de crête : balistique et dessin.
 
+use daw_core::tr;
 use std::time::{Duration, Instant};
 
 use daw_core::{StereoPeak, dsp};
@@ -72,7 +73,10 @@ impl PeakMeter {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        for (label, channel) in ["G", "D"].into_iter().zip(&self.channels) {
+        for (label, channel) in [tr!("G", "L"), tr!("D", "R")]
+            .into_iter()
+            .zip(&self.channels)
+        {
             ui.horizontal(|ui| {
                 ui.monospace(label);
                 let width = (ui.available_width() - 80.0).max(80.0);
@@ -86,12 +90,18 @@ impl PeakMeter {
         }
         ui.horizontal(|ui| {
             if self.clipped {
-                ui.colored_label(RED, "Écrêtage : baissez le volume.");
-                if ui.small_button("Effacer").clicked() {
+                ui.colored_label(
+                    RED,
+                    tr!(
+                        "Écrêtage : baissez le volume.",
+                        "Clipping: turn the volume down."
+                    ),
+                );
+                if ui.small_button(tr!("Effacer", "Clear")).clicked() {
                     self.clipped = false;
                 }
             } else {
-                ui.weak("Aucun écrêtage");
+                ui.weak(tr!("Aucun écrêtage", "No clipping"));
             }
         });
     }

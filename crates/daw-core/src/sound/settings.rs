@@ -3,6 +3,7 @@
 //! Tous les réglages chiffrés sont rangés à la suite, par rang : une liaison peut donc
 //! atteindre n'importe lequel, et une fenêtre peut les parcourir.
 
+use crate::trf;
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -320,7 +321,9 @@ impl Serialize for Param {
 impl<'de> Deserialize<'de> for Param {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let name = String::deserialize(deserializer)?;
-        Self::from_name(&name).ok_or_else(|| D::Error::custom(format!("réglage inconnu : {name}")))
+        Self::from_name(&name).ok_or_else(|| {
+            D::Error::custom(trf!("réglage inconnu : {name}", "unknown setting: {name}"))
+        })
     }
 }
 

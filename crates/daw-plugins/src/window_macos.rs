@@ -1,6 +1,7 @@
 //! Fenêtre macOS qui accueille l'interface d'un plugin. La boucle d'événements de
 //! Rustudio, sur le même thread, la fait vivre.
 
+use daw_core::tr;
 use std::cell::Cell;
 
 use clap_sys::ext::gui::{CLAP_WINDOW_API_COCOA, clap_plugin_gui, clap_window, clap_window_handle};
@@ -69,7 +70,10 @@ impl PluginWindow {
         gui: *const clap_plugin_gui,
         title: &str,
     ) -> Result<Self, String> {
-        let main = MainThreadMarker::new().ok_or("fenêtre demandée hors du thread principal")?;
+        let main = MainThreadMarker::new().ok_or(tr!(
+            "fenêtre demandée hors du thread principal",
+            "window requested outside the main thread"
+        ))?;
         let gui = Gui::create(plugin, gui, CLAP_WINDOW_API_COCOA)?;
         let size = gui.size();
         let mut style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
@@ -97,7 +101,9 @@ impl PluginWindow {
         window.center();
         let delegate = Delegate::new(main);
         window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        let view = window.contentView().ok_or("macOS a refusé la fenêtre")?;
+        let view = window
+            .contentView()
+            .ok_or(tr!("macOS a refusé la fenêtre", "macOS refused the window"))?;
         let this = Self {
             gui,
             window,

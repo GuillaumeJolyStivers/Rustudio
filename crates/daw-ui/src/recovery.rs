@@ -4,6 +4,7 @@
 //! s'arrête, même brutalement, et une copie du projet tant qu'il est modifié. Une
 //! copie dont le verrou est libre vient donc d'une session interrompue.
 
+use daw_core::{tr, trf};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -201,7 +202,7 @@ fn reserve(folder: &Path) -> Result<(PathBuf, File), String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-    Err("aucun verrou disponible".to_owned())
+    Err(tr!("aucun verrou disponible", "no lock available").to_owned())
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -252,10 +253,10 @@ pub fn age(date: SystemTime) -> String {
         .elapsed()
         .map_or(0, |elapsed| elapsed.as_secs().div_ceil(60));
     match minutes {
-        0..=1 => "il y a moins d'une minute".to_owned(),
-        2..=119 => format!("il y a {minutes} min"),
-        120..=2_879 => format!("il y a {} h", minutes / 60),
-        _ => format!("il y a {} jours", minutes / 1_440),
+        0..=1 => tr!("il y a moins d'une minute", "less than a minute ago").to_owned(),
+        2..=119 => trf!("il y a {minutes} min", "{minutes} min ago"),
+        120..=2_879 => trf!("il y a {} h", "{} h ago"; minutes / 60),
+        _ => trf!("il y a {} jours", "{} days ago"; minutes / 1_440),
     }
 }
 

@@ -1,3 +1,4 @@
+use crate::tr;
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -313,7 +314,10 @@ pub struct CommandQueueFull;
 
 impl fmt::Display for CommandQueueFull {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("le moteur audio ne répond plus (file de commandes pleine)")
+        f.write_str(tr!(
+            "le moteur audio ne répond plus (file de commandes pleine)",
+            "the audio engine has stopped responding (command queue full)"
+        ))
     }
 }
 

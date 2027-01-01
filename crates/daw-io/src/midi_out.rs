@@ -3,6 +3,7 @@
 //! Un thread à part envoie les messages au moment où la position qu'ils accompagnent
 //! s'entend. Le thread audio ne fait que dater ses tampons dans une file sans verrou.
 
+use daw_core::tr;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -239,7 +240,7 @@ impl MidiOutputs {
             lost,
         };
         std::thread::Builder::new()
-            .name("sorties MIDI".to_owned())
+            .name(tr!("sorties MIDI", "MIDI outputs").to_owned())
             .spawn(move || player.run(&receiver))
             .map_err(|error| error.to_string())?;
         Ok(Self {
@@ -561,7 +562,8 @@ mod tests {
         errors.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
         let at = |part: f64| errors[((errors.len() - 1) as f64 * part) as usize] * 1_000.0;
         println!(
-            "{pulses} battements, écart médian {:.2} ms, 99 % sous {:.2} ms, pire {:.2} ms, autres {others:?}",
+            "{pulses} battements, écart médian {:.2} ms, 99 % sous {:.2} ms, pire \
+             {:.2} ms, autres {others:?}",
             at(0.5),
             at(0.99).abs(),
             at(1.0)

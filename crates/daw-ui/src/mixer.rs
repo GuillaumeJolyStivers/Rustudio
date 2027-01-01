@@ -2,6 +2,7 @@
 
 use daw_core::effects::{EffectSettings, Reduction, Step};
 use daw_core::{CEILING_RANGE, LimiterSettings, MAX_BUS_CHAIN, MAX_BUSES, Strip};
+use daw_core::{tr, trf};
 use eframe::egui::{
     Align, Button, ComboBox, Context, CursorIcon, DragValue, Grid, Id, Layout, Rect, Response,
     Sense, Stroke, Ui, Window, pos2, vec2,
@@ -12,6 +13,7 @@ use crate::effect_presets::EffectPresets;
 use crate::effects::{self, Around, REDUCTION_COLOR};
 use crate::equalizer::EqView;
 use crate::links;
+use crate::names::{Says, region};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_FLOOR_DB, PluginSlot, Project};
@@ -83,7 +85,10 @@ fn show_bus(
         strip::mute_button(ui, &mut bus.muted);
         remove = ui
             .small_button("×")
-            .on_hover_text("Supprimer le bus ; ce qui y allait revient au mixage général")
+            .says(tr!(
+                "Supprimer le bus ; ce qui y allait revient au mixage général",
+                "Delete the bus; what went there goes back to the master"
+            ))
             .clicked();
     });
     ui.spacing_mut().slider_width = 118.0;
@@ -122,7 +127,7 @@ pub fn show_window(
         return;
     };
     let mut open = true;
-    Window::new(format!("Effets : {name}"))
+    Window::new(trf!("Effets : {name}", "Effects: {name}"))
         .id(Id::unique("effects"))
         .open(&mut open)
         .resizable(false)
@@ -164,10 +169,13 @@ pub fn show_window(
                 if plugins.add_menu(ui, chain, next_id) {
                     effects.order.add_plugin(chain.len() - 1);
                 }
-                let usual = Button::new("Ordre d'origine");
+                let usual = Button::new(tr!("Ordre d'origine", "Original order"));
                 if ui
                     .add_enabled(!effects.order.is_default(), usual)
-                    .on_hover_text("Plugins d'abord, puis les effets intégrés")
+                    .on_hover_text(tr!(
+                        "Plugins d'abord, puis les effets intégrés",
+                        "Plugins first, then the built-in effects"
+                    ))
                     .clicked()
                 {
                     effects.order = Default::default();
@@ -213,11 +221,14 @@ fn steps(
                     held = Some((rank, handle.drag_stopped()));
                 }
                 handle.context_menu(|ui| {
-                    let up = ui.add_enabled(rank > 0, Button::new("Monter"));
+                    let up = ui.add_enabled(rank > 0, Button::new(tr!("Monter", "Move up")));
                     if up.clicked() {
                         moved = Some((step, Some(shown[rank - 1])));
                     }
-                    let down = ui.add_enabled(rank + 1 < shown.len(), Button::new("Descendre"));
+                    let down = ui.add_enabled(
+                        rank + 1 < shown.len(),
+                        Button::new(tr!("Descendre", "Move down")),
+                    );
                     if down.clicked() {
                         moved = Some((step, shown.get(rank + 2).copied()));
                     }
@@ -278,6 +289,11 @@ fn steps(
 /// Poignée qui déplace une étape. Dessinée : la police n'en a pas.
 fn grip(ui: &mut Ui) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::click_and_drag());
+    region(
+        &response,
+        tr!("Poignée pour changer l'ordre", "Handle to change the order"),
+        "",
+    );
     let color = ui.style().interact(&response).text_color();
     for x in [-2.5, 2.5] {
         for y in [-5.0, 0.0, 5.0] {
@@ -287,7 +303,10 @@ fn grip(ui: &mut Ui) -> Response {
     }
     response
         .on_hover_and_drag_cursor(CursorIcon::Grab)
-        .on_hover_text("Glisser pour changer l'ordre ; clic droit : monter ou descendre")
+        .on_hover_text(tr!(
+            "Glisser pour changer l'ordre ; clic droit : monter ou descendre",
+            "Drag to change the order; right-click: move up or down"
+        ))
 }
 
 /// Effets et courbes du mixage général.
@@ -300,10 +319,12 @@ pub fn master_buttons(ui: &mut Ui, project: &mut Project, panel: &mut Panel) {
 
 /// Limiteur du mixage général. `reduction` : ce qu'il retire en ce moment, en dB.
 pub fn limiter(ui: &mut Ui, settings: &mut LimiterSettings, reduction: f32) {
-    ui.checkbox(&mut settings.enabled, "Limiteur")
-        .on_hover_text(
+    ui.checkbox(&mut settings.enabled, tr!("Limiteur", "Limiter"))
+        .on_hover_text(tr!(
             "Empêche la sortie et l'export de saturer. Un son sous le plafond n'est pas modifié.",
-        );
+            "Keeps the output and exports from clipping. A sound below the \
+             ceiling is left untouched."
+        ));
     if !settings.enabled {
         return;
     }
@@ -312,12 +333,19 @@ pub fn limiter(ui: &mut Ui, settings: &mut LimiterSettings, reduction: f32) {
         .speed(0.05)
         .fixed_decimals(1)
         .suffix(" dB");
-    ui.add(ceiling)
-        .on_hover_text("Plafond : aucun son ne le dépasse");
-    ui.checkbox(&mut settings.true_peak, "Crête vraie")
-        .on_hover_text(
-            "Compte aussi ce que le son atteint entre les échantillons, une fois rendu par des enceintes ou un format compressé. Ajoute un tiers de milliseconde de retard.",
-        );
+    ui.add(ceiling).on_hover_text(tr!(
+        "Plafond : aucun son ne le dépasse",
+        "Ceiling: no sound goes above it"
+    ));
+    ui.checkbox(&mut settings.true_peak, tr!("Crête vraie", "True peak"))
+        .on_hover_text(tr!(
+            "Compte aussi ce que le son atteint entre les échantillons, une fois \
+             rendu par des enceintes ou un format compressé. Ajoute un tiers de \
+             milliseconde de retard.",
+            "Also counts what the sound reaches between samples, once played by \
+             speakers or a compressed format. Adds a third of a millisecond of \
+             delay."
+        ));
     if reduction >= 0.1 {
         ui.colored_label(REDUCTION_COLOR, format!("-{reduction:.1} dB"));
     }
@@ -331,8 +359,8 @@ fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
     };
     if project.buses.len() <= usize::from(own.is_some()) {
         ui.horizontal(|ui| {
-            ui.weak("Sortie : mixage général");
-            if ui.button("Créer un bus").clicked() {
+            ui.weak(tr!("Sortie : mixage général", "Output: master"));
+            if ui.button(tr!("Créer un bus", "Create a bus")).clicked() {
                 project.add_bus();
             }
         });
@@ -362,18 +390,24 @@ fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
         }
         Strip::Master => return,
     };
-    let refused = format!(
-        "Le son tournerait en rond, ou traverserait plus de {MAX_BUS_CHAIN} bus à la suite."
+    let refused = trf!(
+        "Le son tournerait en rond, ou traverserait plus de {MAX_BUS_CHAIN} bus à la suite.",
+        "The sound would go round in circles, or pass through more than \
+         {MAX_BUS_CHAIN} buses in a row."
     );
     let mut changed = None;
     let before = output;
     Grid::new("routing").num_columns(2).show(ui, |ui| {
-        ui.label("Sortie");
+        ui.label(tr!("Sortie", "Output"));
         let shown = targets.iter().find(|(bus, ..)| output == Some(*bus));
         ComboBox::from_id_salt("output")
-            .selected_text(shown.map_or("Mixage général", |(_, name, _)| name.as_str()))
+            .selected_text(
+                shown.map_or(tr!("Mixage général", "Master"), |(_, name, _)| {
+                    name.as_str()
+                }),
+            )
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut output, None, "Mixage général");
+                ui.selectable_value(&mut output, None, tr!("Mixage général", "Master"));
                 for (bus, name, allowed) in &targets {
                     ui.add_enabled_ui(*allowed, |ui| {
                         ui.selectable_value(&mut output, Some(*bus), name)
@@ -383,7 +417,7 @@ fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
             });
         ui.end_row();
         for ((bus, name, allowed), level) in targets.iter().zip(levels) {
-            ui.label(format!("Départ {name}"));
+            ui.label(trf!("Départ {name}", "Send {name}"));
             let target = Target::Send(*bus);
             let driven = curves.iter().any(|curve| curve.target == target);
             let mut wanted = level;
@@ -424,10 +458,13 @@ fn routing(ui: &mut Ui, project: &mut Project, strip: Strip) {
 
 /// Bouton de création, désactivé quand tous les bus existent.
 pub fn add_bus_button(ui: &mut Ui, project: &mut Project) {
-    let button = Button::new("Nouveau bus");
+    let button = Button::new(tr!("Nouveau bus", "New bus"));
     if ui
         .add_enabled(project.buses.len() < MAX_BUSES, button)
-        .on_hover_text("Regroupe des pistes ou d'autres bus, ou reçoit leurs départs")
+        .on_hover_text(tr!(
+            "Regroupe des pistes ou d'autres bus, ou reçoit leurs départs",
+            "Groups tracks or other buses, or receives their sends"
+        ))
         .clicked()
     {
         project.add_bus();

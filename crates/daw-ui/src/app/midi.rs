@@ -1,6 +1,7 @@
 //! Contrôleurs, automation écrite et appareils MIDI extérieurs, dans la fenêtre
 //! principale.
 
+use daw_core::trf;
 use std::time::{Duration, Instant};
 
 use daw_core::{Command, Strip};
@@ -94,7 +95,7 @@ impl App {
     fn link(&mut self, knob: Knob, strip: Strip, shown: &Shown) {
         let current = self.current(strip, shown);
         self.pickup.take(&knob, shown.scale.height(current));
-        let text = format!("« {} » suit {}.", shown.name, links::name(&knob));
+        let text = trf!("« {} » suit {}.", "“{}” now follows {}."; shown.name, links::name(&knob));
         self.document.project.link(knob, strip, shown);
         self.notice = Some(Notice::Info(text));
     }
@@ -175,7 +176,10 @@ impl App {
             Ok(())
         };
         if let Err(error) = updated.and(listed) {
-            self.fail(format!("Sorties MIDI inaccessibles : {error}."));
+            self.fail(trf!(
+                "Sorties MIDI inaccessibles : {error}.",
+                "MIDI outputs unavailable: {error}."
+            ));
         }
     }
 
@@ -228,7 +232,10 @@ impl App {
         );
         ctx.request_repaint_after(SYNC);
         if changed && let Err(error) = self.settings.save() {
-            self.fail(format!("Horloge MIDI non mémorisée : {error}."));
+            self.fail(trf!(
+                "Horloge MIDI non mémorisée : {error}.",
+                "MIDI clock not saved: {error}."
+            ));
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Gammes, accords et transformations de notes, sans rien d'affiché.
 
+use daw_core::{lang::Text, tr};
 use std::ops::Range;
 
 use daw_core::synth::MAX_PITCH;
@@ -8,8 +9,19 @@ use serde::{Deserialize, Serialize};
 use crate::project::{MIN_NOTE_SECONDS, Note};
 
 /// Noms des douze notes, à partir de do.
-pub const NOTE_NAMES: [&str; 12] = [
-    "Do", "Do#", "Ré", "Ré#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si",
+pub const NOTE_NAMES: [Text; 12] = [
+    Text("Do", "C"),
+    Text("Do#", "C#"),
+    Text("Ré", "D"),
+    Text("Ré#", "D#"),
+    Text("Mi", "E"),
+    Text("Fa", "F"),
+    Text("Fa#", "F#"),
+    Text("Sol", "G"),
+    Text("Sol#", "G#"),
+    Text("La", "A"),
+    Text("La#", "A#"),
+    Text("Si", "B"),
 ];
 /// Décalage extrême de l'humanisation, dans les deux sens.
 pub const MAX_TIMING_MS: f64 = 30.0;
@@ -49,16 +61,16 @@ impl Mode {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Major => "majeur",
-            Self::Minor => "mineur",
-            Self::HarmonicMinor => "mineur harmonique",
-            Self::MelodicMinor => "mineur mélodique",
-            Self::Dorian => "dorien",
-            Self::Phrygian => "phrygien",
-            Self::Lydian => "lydien",
-            Self::Mixolydian => "mixolydien",
-            Self::MajorPentatonic => "penta majeur",
-            Self::MinorPentatonic => "penta mineur",
+            Self::Major => tr!("majeur", "major"),
+            Self::Minor => tr!("mineur", "minor"),
+            Self::HarmonicMinor => tr!("mineur harmonique", "harmonic minor"),
+            Self::MelodicMinor => tr!("mineur mélodique", "melodic minor"),
+            Self::Dorian => tr!("dorien", "dorian"),
+            Self::Phrygian => tr!("phrygien", "phrygian"),
+            Self::Lydian => tr!("lydien", "lydian"),
+            Self::Mixolydian => tr!("mixolydien", "mixolydian"),
+            Self::MajorPentatonic => tr!("penta majeur", "major pentatonic"),
+            Self::MinorPentatonic => tr!("penta mineur", "minor pentatonic"),
             Self::Blues => "blues",
         }
     }
@@ -182,18 +194,18 @@ impl Chord {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Triad => "De la gamme",
-            Self::TriadSeventh => "De la gamme, à 4 sons",
-            Self::Major => "Majeur",
-            Self::Minor => "Mineur",
-            Self::Diminished => "Diminué",
-            Self::Augmented => "Augmenté",
+            Self::Triad => tr!("De la gamme", "From the scale"),
+            Self::TriadSeventh => tr!("De la gamme, à 4 sons", "From the scale, 4 notes"),
+            Self::Major => tr!("Majeur", "Major"),
+            Self::Minor => tr!("Mineur", "Minor"),
+            Self::Diminished => tr!("Diminué", "Diminished"),
+            Self::Augmented => tr!("Augmenté", "Augmented"),
             Self::Suspended2 => "Sus 2",
             Self::Suspended4 => "Sus 4",
             Self::Seventh => "7",
-            Self::MajorSeventh => "7 majeur",
-            Self::MinorSeventh => "Mineur 7",
-            Self::HalfDiminished => "Demi-diminué",
+            Self::MajorSeventh => tr!("7 majeur", "Major 7"),
+            Self::MinorSeventh => tr!("Mineur 7", "Minor 7"),
+            Self::HalfDiminished => tr!("Demi-diminué", "Half-diminished"),
         }
     }
 

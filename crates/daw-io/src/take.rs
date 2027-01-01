@@ -4,6 +4,7 @@
 //! Les pilotes datent les deux flux sur une horloge commune : on en déduit quelle
 //! position du projet était *entendue* quand chaque échantillon a été capté.
 
+use daw_core::tr;
 use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::ops::Range;
@@ -123,7 +124,10 @@ impl Take {
     ) -> Result<Self, String> {
         {
             // Vide ce qui reste de la prise précédente.
-            let busy = "la prise précédente n'est pas terminée";
+            let busy = tr!(
+                "la prise précédente n'est pas terminée",
+                "the previous take is not finished"
+            );
             let mut feed = source.feed.try_lock().map_err(|_| busy)?;
             let mut anchors = source.anchors.try_lock().map_err(|_| busy)?;
             while feed.packets.pop().is_ok() {}
@@ -167,9 +171,11 @@ impl Take {
         match self.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                Some(Err("l'écriture de la prise s'est arrêtée".to_owned()))
-            }
+            Err(TryRecvError::Disconnected) => Some(Err(tr!(
+                "l'écriture de la prise s'est arrêtée",
+                "writing the take has stopped"
+            )
+            .to_owned())),
         }
     }
 }
@@ -236,7 +242,13 @@ fn record(
         for path in &paths {
             let _ = std::fs::remove_file(path);
         }
-        return Err(interrupted.unwrap_or_else(|| "aucun son reçu de l'entrée audio".to_owned()));
+        return Err(interrupted.unwrap_or_else(|| {
+            tr!(
+                "aucun son reçu de l'entrée audio",
+                "no sound received from the audio input"
+            )
+            .to_owned()
+        }));
     }
     let mut duration = frames as f64 / f64::from(source.input_rate);
     if let Some(alignment) = alignment
@@ -336,10 +348,9 @@ impl TakeWriter {
             self.fill_gap(packet.captured)?;
             self.packets.push((self.frames, packet.captured));
             let count = packet.frames * self.channels;
-            let chunk = feed
-                .samples
-                .read_chunk(count)
-                .map_err(|_| "file de capture incohérente".to_owned())?;
+            let chunk = feed.samples.read_chunk(count).map_err(|_| {
+                tr!("file de capture incohérente", "inconsistent recording file").to_owned()
+            })?;
             let mut buffer = std::mem::take(&mut self.buffer);
             buffer.clear();
             buffer.extend(chunk);
@@ -399,7 +410,11 @@ impl TakeWriter {
         let widest = self.files.iter().map(|file| file.channels.len()).max();
         let frame_bytes = widest.unwrap_or(0) as u64 * u64::from(BITS / 8);
         if (self.frames + frames) * frame_bytes > MAX_BYTES {
-            return Err("taille maximale d'un fichier WAV atteinte (4 Go)".to_owned());
+            return Err(tr!(
+                "taille maximale d'un fichier WAV atteinte (4 Go)",
+                "maximum size of a WAV file reached (4 GB)"
+            )
+            .to_owned());
         }
         Ok(())
     }

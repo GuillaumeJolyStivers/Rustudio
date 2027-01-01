@@ -1,5 +1,7 @@
 # Rustudio
 
+*[Read this page in English](README.en.md)*
+
 Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI,
 mixage, effets, plugins CLAP et enregistrement.
 
@@ -98,6 +100,10 @@ mixage, effets, plugins CLAP et enregistrement.
   Vorbis ou Opus. Le fichier est relu pour que sa crête vraie reste sous -1 dB ; un niveau en
   LUFS se vise si on le souhaite. Un seul fichier, un par piste ou un par bus. Les notes
   s'exportent aussi en `.mid`.
+- **Votre façon de travailler** : Fichier, « Préférences… » : français ou anglais, thème clair ou
+  sombre, taille de l'interface, et tous les raccourcis. Tout se fait au clavier, sauf dessiner
+  des courbes et retoucher une voix ; chaque bouton, piste et clip porte un nom pour les lecteurs
+  d'écran. Le menu « Aide » (F1) montre les premiers pas.
 - **Récupération** : après un arrêt brutal, Rustudio propose de reprendre le projet modifié,
   à quelques secondes près.
 
@@ -132,7 +138,7 @@ pas encore le faire : installer une dernière fois la nouvelle par-dessus, les r
 gardés.
 
 Rustudio cherche une version une fois par jour au plus, sur GitHub, et n'envoie rien d'autre.
-Cette recherche se coupe dans « Fichier », « À propos de Rustudio… ». Elle utilise `curl`.
+Cette recherche se coupe dans « Aide », « À propos de Rustudio… ». Elle utilise `curl`.
 
 ## Compiler et lancer
 
@@ -155,10 +161,20 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 
 ## Raccourcis
 
+Les principaux. « Aide », « Raccourcis clavier… » les montre tous, et « Préférences… » les change.
+
 | Touche | Action |
 |---|---|
 | Espace | Lecture, pause |
+| Début | Arrêter et revenir au début |
+| ← / → | Reculer, avancer d'un temps ; d'une mesure avec Maj |
 | R | Enregistrer sur les pistes armées |
+| ↑ / ↓ | Changer de piste ; avec Maj, son volume |
+| Maj+R / Ctrl+M / Maj+S / E | Armer la piste, la rendre muette, en solo, ouvrir ses effets |
+| Alt+← / Alt+→ | Clip précédent / suivant ; avec Maj, le déplacer d'un temps |
+| Alt+↑ / Alt+↓ | Passer le clip sur la piste voisine |
+| Entrée | Ouvrir le clip choisi |
+| Maj+F10 | Menu du clic droit |
 | L / Ctrl+L | Activer la boucle / boucler sur la sélection |
 | P | N'enregistrer que dans la région de la boucle |
 | M | Métronome |
@@ -167,7 +183,9 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Maj+M | Poser un repère à la tête de lecture |
 | Ctrl+← / Ctrl+→ | Repère précédent / suivant |
 | Q | Quantifier les notes sur la grille |
-| ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj. Voix : d'un demi-ton, ou de 5 centièmes avec Alt |
+| Dans les notes : ← / → / Entrée | Note voisine, ou la déplacer avec Maj, ou changer sa durée avec Alt / en ajouter une |
+| Dans la boîte à rythme : flèches / Entrée | Changer de pas ou de son / poser ou retirer une frappe |
+| Dans les notes : ↑ / ↓ | Transposer les notes choisies ; d'une octave avec Maj. Voix : d'un demi-ton, ou de 5 centièmes avec Alt |
 | → / ← / Retour arrière | Pas à pas : silence ou note plus longue / reculer / effacer le dernier pas |
 | S | Scinder à la tête de lecture |
 | X | Fondu enchaîné entre les clips audio voisins |
@@ -177,6 +195,9 @@ Sous Linux, les en-têtes de développement d'ALSA sont aussi nécessaires (paqu
 | Suppr | Supprimer |
 | Ctrl+Z / Ctrl+Y | Annuler / rétablir |
 | Ctrl+S / Ctrl+O / Ctrl+N | Enregistrer / ouvrir / nouveau projet |
+| Ctrl+I / Ctrl+E | Importer / exporter |
+| Ctrl et + ou - | Taille de toute l'interface |
+| F1 | Aide |
 
 ## Architecture
 

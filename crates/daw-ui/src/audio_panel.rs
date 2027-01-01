@@ -1,5 +1,6 @@
 //! Fenêtre de choix des périphériques audio.
 
+use daw_core::{tr, trf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use daw_io::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
@@ -45,7 +46,9 @@ impl AudioPanel {
         let result = match search.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("la recherche s'est arrêtée".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("la recherche s'est arrêtée", "the search has stopped").to_owned())
+            }
         };
         match result {
             Ok(devices) => {
@@ -68,7 +71,7 @@ impl AudioPanel {
     ) {
         self.poll();
         let mut open = self.open;
-        Window::new("Périphériques audio")
+        Window::new(tr!("Périphériques audio", "Audio devices"))
             .open(&mut open)
             .resizable(false)
             .show(ctx, |ui| {
@@ -83,12 +86,12 @@ impl AudioPanel {
     fn contents(&mut self, ui: &mut Ui, choice: &mut AudioChoice, engine_rate: Option<u32>) {
         let devices = &self.devices;
         Grid::new("audio").num_columns(2).show(ui, |ui| {
-            ui.label("Sortie");
+            ui.label(tr!("Sortie", "Output"));
             let default = devices.default_output.as_deref();
             device_list(ui, "sortie", &mut choice.output, &devices.outputs, default);
             ui.end_row();
 
-            ui.label("Entrée");
+            ui.label(tr!("Entrée", "Input"));
             let default = devices.default_input.as_ref();
             let name = default.map(|entry| entry.device.name.as_str());
             if device_list(ui, "entree", &mut choice.input, &devices.inputs, name) {
@@ -97,7 +100,7 @@ impl AudioPanel {
             }
             ui.end_row();
 
-            ui.label("Canaux d'entrée");
+            ui.label(tr!("Canaux d'entrée", "Input channels"));
             let entry = match &choice.input {
                 Some(input) => devices.inputs.iter().find(|e| e.device.id == input.id),
                 None => default,
@@ -105,28 +108,40 @@ impl AudioPanel {
             channel_list(ui, &mut choice.channels, entry.map_or(0, |e| e.channels));
             ui.end_row();
 
-            ui.label("Tampon");
+            ui.label(tr!("Tampon", "Buffer"));
             buffer_list(ui, &mut choice.buffer, engine_rate);
             ui.end_row();
         });
-        ui.weak("Un tampon court réduit le retard ; un tampon long évite les coupures.");
+        ui.weak(tr!(
+            "Un tampon court réduit le retard ; un tampon long évite les coupures.",
+            "A short buffer reduces delay; a long one avoids dropouts."
+        ));
         if cfg!(windows) {
-            ui.weak("Windows impose environ 10 ms au moins.");
+            ui.weak(tr!(
+                "Windows impose environ 10 ms au moins.",
+                "Windows imposes at least about 10 ms."
+            ));
         }
         ui.horizontal(|ui| {
             if self.search.is_some() {
                 ui.spinner();
-                ui.label("Recherche");
+                ui.label(tr!("Recherche", "Searching"));
             } else if ui
-                .button("Actualiser la liste")
-                .on_hover_text("Après avoir branché ou débranché un périphérique")
+                .button(tr!("Actualiser la liste", "Refresh the list"))
+                .on_hover_text(tr!(
+                    "Après avoir branché ou débranché un périphérique",
+                    "After plugging in or unplugging a device"
+                ))
                 .clicked()
             {
                 self.search(ui.ctx());
             }
         });
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, format!("Liste : {error}."));
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                trf!("Liste : {error}.", "List: {error}."),
+            );
         }
     }
 }
@@ -141,8 +156,8 @@ fn device_list(
 ) -> bool {
     let before = chosen.clone();
     let system = default.map_or_else(
-        || "Par défaut du système".to_owned(),
-        |name| format!("Par défaut du système ({name})"),
+        || tr!("Par défaut du système", "System default").to_owned(),
+        |name| trf!("Par défaut du système ({name})", "System default ({name})"),
     );
     let text = chosen
         .as_ref()
@@ -161,7 +176,7 @@ fn device_list(
 }
 
 fn channel_list(ui: &mut Ui, chosen: &mut Option<InputChannels>, available: u16) {
-    ComboBox::from_id_salt("canaux")
+    ComboBox::from_id_salt(tr!("canaux", "channels"))
         .selected_text(channels_label(*chosen))
         .width(320.0)
         .show_ui(ui, |ui| {
@@ -188,9 +203,9 @@ pub fn channel_options(available: u16) -> impl Iterator<Item = InputChannels> {
 
 pub fn channels_label(channels: Option<InputChannels>) -> String {
     match channels {
-        None => "Les premiers".to_owned(),
+        None => tr!("Les premiers", "The first ones").to_owned(),
         Some(InputChannels { first, stereo }) if stereo => {
-            format!("{} et {} (stéréo)", first + 1, first + 2)
+            trf!("{} et {} (stéréo)", "{} and {} (stereo)"; first + 1, first + 2)
         }
         Some(InputChannels { first, .. }) => format!("{} (mono)", first + 1),
     }
@@ -198,12 +213,15 @@ pub fn channels_label(channels: Option<InputChannels>) -> String {
 
 fn buffer_list(ui: &mut Ui, chosen: &mut Option<u32>, engine_rate: Option<u32>) {
     let label = |size: Option<u32>| match (size, engine_rate) {
-        (None, _) => "Automatique".to_owned(),
+        (None, _) => tr!("Automatique", "Automatic").to_owned(),
         (Some(size), Some(rate)) => {
             let milliseconds = f64::from(size) * 1_000.0 / f64::from(rate);
-            format!("{size} échantillons ({milliseconds:.1} ms)")
+            trf!(
+                "{size} échantillons ({milliseconds:.1} ms)",
+                "{size} samples ({milliseconds:.1} ms)"
+            )
         }
-        (Some(size), None) => format!("{size} échantillons"),
+        (Some(size), None) => trf!("{size} échantillons", "{size} samples"),
     };
     ComboBox::from_id_salt("tampon")
         .selected_text(label(*chosen))

@@ -1,3 +1,4 @@
+use daw_core::{tr, trf};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -12,12 +13,14 @@ use daw_io::{
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    self, Button, CentralPanel, Color32, Context, DragAndDrop, Event, Id, Key, LayerId, Modal,
-    Modifiers, Order, Panel, PopupCloseBehavior, Pos2, Rect, Sense, TextStyle, Ui, ViewportCommand,
-    Window, vec2,
+    self, Button, CentralPanel, Color32, Context, DragAndDrop, Event, Id, LayerId, Modal,
+    Modifiers, Order, Panel, PointerButton, PopupCloseBehavior, Pos2, Rect, Sense, TextStyle, Ui,
+    ViewportCommand, Window, vec2,
 };
 
 mod midi;
+#[cfg(test)]
+mod trial;
 
 use crate::analyzer::{self, Analyzer, Compared};
 use crate::audio_panel::AudioPanel;
@@ -32,18 +35,24 @@ use crate::document::Document;
 use crate::effect_presets::EffectPresets;
 use crate::equalizer::EqView;
 use crate::export::{self, Division, Exporting, Span};
+use crate::help::Help;
 use crate::links::{self, Pickup, Waiting};
 use crate::loudness_meter::LoudnessMeter;
 use crate::media::{Media, file_name, safe_name};
 use crate::midi_panel::MidiPanel;
 use crate::mixer::{self, EffectsView, Live};
+use crate::names::{Names, Says, named};
 use crate::peak_meter::PeakMeter;
 use crate::piano::PianoRoll;
 use crate::plugins::Plugins;
-use crate::project::{Clip, Clipboard, LoopRange, Note, Project, Track, fader_gain};
+use crate::preferences::Preferences;
+use crate::project::{
+    Clip, Clipboard, GAIN_CEILING_DB, GAIN_FLOOR_DB, LoopRange, Note, Project, Track, fader_gain,
+};
 use crate::recovery::{self, Orphan, Recovery};
 use crate::reference::Reference;
 use crate::settings::{Settings, preset_folder, recovery_folder, sound_folder, template_folder};
+use crate::shortcuts::{Gesture, Keys};
 use crate::sound_tools::only_effects;
 use crate::strip::{self, volume};
 use crate::sync::{EngineSync, full_setup, part_setup};
@@ -188,7 +197,7 @@ enum Answer {
     Discard,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Action {
     New,
     Open,
@@ -236,44 +245,75 @@ enum Action {
     AddMarker,
     PreviousMarker,
     NextMarker,
+    Preferences,
+    FirstSteps,
+    ListShortcuts,
+    /// Geste propre au clavier.
+    Key(Gesture),
 }
 
-/// Raccourcis, du plus spécifique au plus général : egui accepte Maj en trop.
-/// Ctrl+C, X et V n'y sont pas : egui en fait des événements à part.
-const SHORTCUTS: [(Modifiers, Key, Action); 24] = [
-    (
-        Modifiers::COMMAND.plus(Modifiers::SHIFT),
-        Key::S,
-        Action::SaveAs,
-    ),
-    (
-        Modifiers::COMMAND.plus(Modifiers::SHIFT),
-        Key::Z,
-        Action::Redo,
-    ),
-    (Modifiers::SHIFT, Key::M, Action::AddMarker),
-    (Modifiers::COMMAND, Key::ArrowLeft, Action::PreviousMarker),
-    (Modifiers::COMMAND, Key::ArrowRight, Action::NextMarker),
-    (Modifiers::COMMAND, Key::S, Action::Save),
-    (Modifiers::COMMAND, Key::O, Action::Open),
-    (Modifiers::COMMAND, Key::N, Action::New),
-    (Modifiers::COMMAND, Key::Z, Action::Undo),
-    (Modifiers::COMMAND, Key::Y, Action::Redo),
-    (Modifiers::COMMAND, Key::A, Action::SelectAll),
-    (Modifiers::COMMAND, Key::L, Action::LoopSelection),
-    (Modifiers::NONE, Key::L, Action::ToggleLoop),
-    (Modifiers::NONE, Key::P, Action::TogglePunch),
-    (Modifiers::NONE, Key::M, Action::ToggleMetronome),
-    (Modifiers::NONE, Key::W, Action::ToggleWriting),
-    (Modifiers::NONE, Key::F, Action::ToggleBrowser),
-    (Modifiers::NONE, Key::Q, Action::Quantize),
-    (Modifiers::NONE, Key::R, Action::Record),
-    (Modifiers::COMMAND, Key::D, Action::Duplicate),
-    (Modifiers::NONE, Key::S, Action::Split),
-    (Modifiers::NONE, Key::X, Action::Crossfade),
-    (Modifiers::NONE, Key::Delete, Action::Delete),
-    (Modifiers::NONE, Key::Backspace, Action::Delete),
+/// Actions qu'un menu ou un bouton partage avec un raccourci.
+const SHARED: [(Gesture, Action); 28] = [
+    (Gesture::New, Action::New),
+    (Gesture::Open, Action::Open),
+    (Gesture::Save, Action::Save),
+    (Gesture::SaveAs, Action::SaveAs),
+    (Gesture::Export, Action::Export),
+    (Gesture::Undo, Action::Undo),
+    (Gesture::Redo, Action::Redo),
+    (Gesture::Split, Action::Split),
+    (Gesture::Crossfade, Action::Crossfade),
+    (Gesture::SelectAll, Action::SelectAll),
+    (Gesture::Loop, Action::ToggleLoop),
+    (Gesture::Punch, Action::TogglePunch),
+    (Gesture::LoopSelection, Action::LoopSelection),
+    (Gesture::Metronome, Action::ToggleMetronome),
+    (Gesture::Write, Action::ToggleWriting),
+    (Gesture::Browser, Action::ToggleBrowser),
+    (Gesture::Quantize, Action::Quantize),
+    (Gesture::Record, Action::Record),
+    (Gesture::Duplicate, Action::Duplicate),
+    (Gesture::Delete, Action::Delete),
+    (Gesture::AddTrack, Action::AddTrack),
+    (Gesture::AddMidiTrack, Action::AddMidiTrack),
+    (Gesture::AddRhythmTrack, Action::AddRhythmTrack),
+    (Gesture::AddMarker, Action::AddMarker),
+    (Gesture::PreviousMarker, Action::PreviousMarker),
+    (Gesture::NextMarker, Action::NextMarker),
+    (Gesture::Preferences, Action::Preferences),
+    (Gesture::Help, Action::FirstSteps),
 ];
+
+impl Action {
+    fn of(gesture: Gesture) -> Self {
+        let shared = SHARED.iter().find(|(known, _)| *known == gesture);
+        shared.map_or(Self::Key(gesture), |(_, action)| *action)
+    }
+
+    fn gesture(self) -> Option<Gesture> {
+        let shared = SHARED.iter().find(|(_, action)| *action == self);
+        shared.map(|(gesture, _)| *gesture)
+    }
+
+    /// Ne change ni le projet ni la lecture : permise pendant une prise.
+    fn is_harmless(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleMetronome
+                | Self::Preferences
+                | Self::FirstSteps
+                | Self::ListShortcuts
+                | Self::Key(
+                    Gesture::TrackUp
+                        | Gesture::TrackDown
+                        | Gesture::ZoomIn
+                        | Gesture::ZoomOut
+                        | Gesture::Fit
+                        | Gesture::Monitor
+                )
+        )
+    }
+}
 
 enum Notice {
     Info(String),
@@ -300,6 +340,11 @@ pub struct App {
     calibration: Option<Calibration>,
     settings: Settings,
     audio_panel: AudioPanel,
+    keys: Keys,
+    preferences: Preferences,
+    help: Help,
+    /// Clic droit demandé au clavier : où, et s'il est déjà enfoncé.
+    menu_press: Option<(Pos2, bool)>,
     about: bool,
     templates: Templates,
     updates: Updates,
@@ -373,6 +418,33 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: &Context, initial_files: Vec<PathBuf>) -> Self {
+        let mut app = Self::with(ctx, Settings::load());
+        app.open_session(ctx);
+        app.plugins.start(ctx, &app.settings);
+        app.updates.clean();
+        app.updates.start(ctx, &app.settings.updates);
+        if let Some(folder) = recovery_folder() {
+            app.orphans = recovery::find(&folder);
+            match Recovery::start(&folder) {
+                Ok(recovery) => app.recovery = Some(recovery),
+                Err(error) => app.fail(trf!(
+                    "Pas de sauvegarde automatique : {error}.",
+                    "No autosave: {error}."
+                )),
+            }
+        }
+        if app.orphans.is_empty() {
+            app.receive_files(ctx, initial_files);
+        } else {
+            app.waiting = initial_files;
+        }
+        app
+    }
+
+    /// La fenêtre seule, sans son, sans plugins et sans copie de secours.
+    fn with(ctx: &Context, settings: Settings) -> Self {
+        settings.look.apply(ctx);
+        ctx.add_plugin(Names);
         let now = Instant::now();
         let mut app = Self {
             session: None,
@@ -380,8 +452,12 @@ impl App {
             input: None,
             recording: None,
             calibration: None,
-            settings: Settings::load(),
+            keys: Keys::new(&settings.shortcuts),
+            settings,
             audio_panel: AudioPanel::default(),
+            preferences: Preferences::default(),
+            help: Help::default(),
+            menu_press: None,
             about: false,
             templates: Templates::new(template_folder()),
             updates: Updates::default(),
@@ -440,22 +516,6 @@ impl App {
             notice: None,
         };
         app.creator.favorites = app.settings.favorite_sounds.clone();
-        app.open_session(ctx);
-        app.plugins.start(ctx, &app.settings);
-        app.updates.clean();
-        app.updates.start(ctx, &app.settings.updates);
-        if let Some(folder) = recovery_folder() {
-            app.orphans = recovery::find(&folder);
-            match Recovery::start(&folder) {
-                Ok(recovery) => app.recovery = Some(recovery),
-                Err(error) => app.fail(format!("Pas de sauvegarde automatique : {error}.")),
-            }
-        }
-        if app.orphans.is_empty() {
-            app.receive_files(ctx, initial_files);
-        } else {
-            app.waiting = initial_files;
-        }
         app
     }
 
@@ -467,7 +527,10 @@ impl App {
         let document = &self.document;
         recovery.update(document.path(), &document.project, document.is_dirty());
         if let Some(error) = recovery.take_error() {
-            self.fail(format!("Sauvegarde automatique impossible : {error}."));
+            self.fail(trf!(
+                "Sauvegarde automatique impossible : {error}.",
+                "Autosave failed: {error}."
+            ));
         }
     }
 
@@ -480,32 +543,39 @@ impl App {
             .path
             .as_deref()
             .and_then(Path::file_stem)
-            .map_or("Sans titre".into(), |name| name.to_string_lossy())
+            .map_or(tr!("Sans titre", "Untitled").into(), |name| {
+                name.to_string_lossy()
+            })
             .into_owned();
         let (age, outdated) = (recovery::age(orphan.modified), orphan.is_outdated());
         let mut answer = None;
         Modal::new(Id::unique("recovery")).show(ctx, |ui| {
-            ui.heading("Récupérer votre travail ?");
-            ui.label(format!(
-                "Rustudio s'est arrêté avant l'enregistrement de « {name} », modifié {age}."
+            ui.heading(tr!("Récupérer votre travail ?", "Recover your work?"));
+            ui.label(trf!(
+                "Rustudio s'est arrêté avant l'enregistrement de « {name} », modifié {age}.", "Rustudio stopped before “{name}”, \
+                                                                                               modified {age}, was saved."
             ));
             if outdated {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    "Ce projet a été enregistré depuis : la copie est plus ancienne que le fichier.",
+                    tr!(
+                        "Ce projet a été enregistré depuis : la copie est plus ancienne que \
+                         le fichier.",
+                        "This project has been saved since: the copy is older than the file."
+                    ),
                 );
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Récupérer").clicked() {
+                if ui.button(tr!("Récupérer", "Recover")).clicked() {
                     answer = Some(Answer::Recover);
                 }
-                if ui.button("Plus tard").clicked() {
+                if ui.button(tr!("Plus tard", "Later")).clicked() {
                     answer = Some(Answer::Later);
                 }
                 if ui
-                    .button("Supprimer la copie")
-                    .on_hover_text("Définitif")
+                    .button(tr!("Supprimer la copie", "Delete the copy"))
+                    .on_hover_text(tr!("Définitif", "Permanent"))
                     .clicked()
                 {
                     answer = Some(Answer::Discard);
@@ -520,7 +590,11 @@ impl App {
                 let (path, project) = recovery.adopt(self.orphans.remove(0));
                 self.replace_document(Document::recover(path, project));
                 self.notice = Some(Notice::Info(
-                    "Projet récupéré. Enregistrez-le pour le garder.".to_owned(),
+                    tr!(
+                        "Projet récupéré. Enregistrez-le pour le garder.",
+                        "Project recovered. Save it to keep it."
+                    )
+                    .to_owned(),
                 ));
                 // Les autres seront proposés au prochain lancement.
                 self.orphans.clear();
@@ -560,7 +634,10 @@ impl App {
         let mut device = output.clone();
         let mut opened = AudioOutput::open(device.as_ref(), *buffer);
         if let Err(error @ StreamError::Missing(_)) = &opened {
-            let warning = format!("Sortie du système utilisée : {error}.");
+            let warning = trf!(
+                "Sortie du système utilisée : {error}.",
+                "Using the system output: {error}."
+            );
             device = None;
             opened = AudioOutput::open(None, *buffer);
             self.fail(warning);
@@ -573,7 +650,10 @@ impl App {
                 let hearing = output.take_hearing();
                 let outside = output.take_hearing().map(MidiOutputs::new).transpose();
                 let outside = outside.unwrap_or_else(|error| {
-                    self.fail(format!("Sorties MIDI inaccessibles : {error}."));
+                    self.fail(trf!(
+                        "Sorties MIDI inaccessibles : {error}.",
+                        "MIDI outputs unavailable: {error}."
+                    ));
                     None
                 });
                 let ctx = ctx.clone();
@@ -699,7 +779,10 @@ impl App {
             });
             self.timeline.paint_place(ui, place, seconds);
         }
-        let layer = LayerId::new(Order::Tooltip, Id::unique("fichier tiré"));
+        let layer = LayerId::new(
+            Order::Tooltip,
+            Id::unique(tr!("fichier tiré", "dragged file")),
+        );
         let painter = ctx.layer_painter(layer);
         let visuals = ui.visuals();
         let text = painter.layout_no_wrap(
@@ -744,7 +827,10 @@ impl App {
         match request {
             Some(browser::Request::Save) => {
                 if let Err(error) = self.settings.save() {
-                    self.fail(format!("Dossiers favoris non mémorisés : {error}."));
+                    self.fail(trf!(
+                        "Dossiers favoris non mémorisés : {error}.",
+                        "Favourite folders not saved: {error}."
+                    ));
                 }
             }
             Some(browser::Request::Add(path)) => {
@@ -778,7 +864,10 @@ impl App {
             return;
         }
         if self.recording.is_some() {
-            self.fail("Arrêtez d'abord l'enregistrement.");
+            self.fail(tr!(
+                "Arrêtez d'abord l'enregistrement.",
+                "Stop recording first."
+            ));
         } else if self.orphans.is_empty() {
             self.receive_files(ctx, files);
         } else {
@@ -824,8 +913,9 @@ impl App {
             let stem = path.file_stem().unwrap_or_default().to_string_lossy();
             let first = project.tracks.len();
             if project.import_midi(&file, &stem) < file.tracks.len() {
-                problems.push(format!(
-                    "{name} : pistes en trop, le projet est limité à {MAX_TRACKS}"
+                problems.push(trf!(
+                    "{name} : pistes en trop, le projet est limité à {MAX_TRACKS}",
+                    "{name}: too many tracks, a project is limited to {MAX_TRACKS}"
                 ));
             }
             if let Some(start) = start.filter(|start| *start > 0.0) {
@@ -837,8 +927,9 @@ impl App {
                 }
             }
             if !alone && !file.changes.is_empty() {
-                problems.push(format!(
-                    "{name} change de tempo ou de mesure : ceux du projet sont gardés"
+                problems.push(trf!(
+                    "{name} change de tempo ou de mesure : ceux du projet sont gardés",
+                    "{name} changes tempo or time signature: the project keeps its own"
                 ));
             }
         }
@@ -896,7 +987,10 @@ impl App {
             });
         }
         if full {
-            self.fail(format!("Le projet est limité à {MAX_TRACKS} pistes."));
+            self.fail(trf!(
+                "Le projet est limité à {MAX_TRACKS} pistes.",
+                "A project is limited to {MAX_TRACKS} tracks."
+            ));
         }
     }
 
@@ -919,7 +1013,10 @@ impl App {
             Leave::Open(path) => {
                 let picked = path.or_else(|| {
                     rfd::FileDialog::new()
-                        .add_filter("Projet Rustudio", &[PROJECT_EXTENSION])
+                        .add_filter(
+                            tr!("Projet Rustudio", "Rustudio project"),
+                            &[PROJECT_EXTENSION],
+                        )
                         .pick_file()
                 });
                 let Some(path) = picked else {
@@ -974,7 +1071,10 @@ impl App {
         let path = match current {
             Some(path) if !ask_path => Some(path),
             _ => rfd::FileDialog::new()
-                .add_filter("Projet Rustudio", &[PROJECT_EXTENSION])
+                .add_filter(
+                    tr!("Projet Rustudio", "Rustudio project"),
+                    &[PROJECT_EXTENSION],
+                )
                 .set_file_name(format!("{}.{PROJECT_EXTENSION}", self.project_name()))
                 .save_file(),
         };
@@ -987,12 +1087,17 @@ impl App {
         self.plugins.write_states(&mut self.document.project, true);
         match self.document.save(path.clone()) {
             Ok(()) => {
-                self.notice = Some(Notice::Info(format!("Enregistré : {}", path.display())));
+                self.notice = Some(Notice::Info(
+                    trf!("Enregistré : {}", "Saved: {}"; path.display()),
+                ));
                 self.remember(&path);
                 true
             }
             Err(error) => {
-                self.fail(format!("Enregistrement impossible : {error}"));
+                self.fail(trf!(
+                    "Enregistrement impossible : {error}",
+                    "Cannot save: {error}"
+                ));
                 false
             }
         }
@@ -1014,23 +1119,35 @@ impl App {
             || self.export.is_some()
             || self.media.pending() > 0
         {
-            return Err(
-                "Attendez la fin du gel, de l'export, de la copie ou du chargement.".to_owned(),
-            );
+            return Err(tr!(
+                "Attendez la fin du gel, de l'export, de la copie ou du chargement.",
+                "Wait for the freeze, export, copy or loading to finish."
+            )
+            .to_owned());
         }
         let project = &self.document.project;
         if let Some(path) = project.files().find(|path| self.media.has_failed(path)) {
             let name = file_name(path);
-            return Err(format!("{name} est illisible ou introuvable."));
+            return Err(trf!(
+                "{name} est illisible ou introuvable.",
+                "{name} is unreadable or not found."
+            ));
         }
         if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : les fichiers vont à côté.".to_owned());
+            return Err(tr!(
+                "Enregistrez d'abord le projet : les fichiers vont à côté.",
+                "Save the project first: the files go next to it."
+            )
+            .to_owned());
         }
         let folder = self.document.path().and_then(Path::parent);
         let folder = folder.unwrap_or(Path::new("")).to_owned();
         let copies = collect::plan(self.document.project.files(), &folder);
         if copies.is_empty() {
-            let text = "Tous les fichiers sont déjà dans le dossier du projet.";
+            let text = tr!(
+                "Tous les fichiers sont déjà dans le dossier du projet.",
+                "All files are already in the project folder."
+            );
             self.notice = Some(Notice::Info(text.to_owned()));
             return Ok(());
         }
@@ -1059,11 +1176,16 @@ impl App {
                 Err(TryRecvError::Empty) => return,
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error),
-                Err(TryRecvError::Disconnected) => Some("la copie s'est arrêtée".to_owned()),
+                Err(TryRecvError::Disconnected) => {
+                    Some(tr!("la copie s'est arrêtée", "the copy has stopped").to_owned())
+                }
             };
             if let Some(error) = error {
                 self.collecting = None;
-                self.fail(format!("Rien n'est rassemblé. {error}."));
+                self.fail(trf!(
+                    "Rien n'est rassemblé. {error}.",
+                    "Nothing was collected. {error}."
+                ));
                 return;
             }
             collecting.result = None;
@@ -1084,8 +1206,9 @@ impl App {
             }
             if self.save(false) {
                 let (count, folder) = (copies.len(), collect::FOLDER);
-                self.notice = Some(Notice::Info(format!(
-                    "Projet rassemblé : {count} fichier(s) copié(s) dans « {folder} »."
+                self.notice = Some(Notice::Info(trf!(
+                    "Projet rassemblé : {count} fichier(s) copié(s) dans « {folder} ».",
+                    "Project collected: {count} file(s) copied to “{folder}”."
                 )));
             }
         }
@@ -1095,7 +1218,9 @@ impl App {
         self.document
             .path()
             .and_then(Path::file_stem)
-            .map_or("Sans titre".into(), |name| name.to_string_lossy())
+            .map_or(tr!("Sans titre", "Untitled").into(), |name| {
+                name.to_string_lossy()
+            })
             .into_owned()
     }
 
@@ -1154,7 +1279,10 @@ impl App {
             session.live = live;
         }
         if let Err(error) = searched {
-            self.fail(format!("Claviers MIDI inaccessibles : {error}."));
+            self.fail(trf!(
+                "Claviers MIDI inaccessibles : {error}.",
+                "MIDI keyboards unavailable: {error}."
+            ));
         }
         for key in played {
             let request = self.piano.play_step(&mut self.document.project, key);
@@ -1184,12 +1312,15 @@ impl App {
                     let tracks = &self.document.project.tracks;
                     self.timeline.armed.retain(|track| tracks[*track].is_midi());
                     let what = if self.tuner.open {
-                        "Accordeur"
+                        tr!("Accordeur", "Tuner")
                     } else {
-                        "Enregistrement"
+                        tr!("Enregistrement", "Recording")
                     };
                     self.tuner.open = false;
-                    self.fail(format!("{what} impossible : {error}."));
+                    self.fail(trf!(
+                        "{what} impossible : {error}.",
+                        "{what} unavailable: {error}."
+                    ));
                 }
             }
         }
@@ -1243,23 +1374,30 @@ impl App {
     fn show_about(&mut self, ctx: &Context) {
         let mut changed = false;
         let settled = self.recording.is_none() && self.export.is_none();
-        Window::new("À propos de Rustudio")
+        Window::new(tr!("À propos de Rustudio", "About Rustudio"))
             .open(&mut self.about)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.strong(concat!("Rustudio ", env!("CARGO_PKG_VERSION")));
-                ui.label("Logiciel libre, sans aucune garantie, sous GNU GPL 3 ou ultérieure.");
+                ui.label(tr!(
+                    "Logiciel libre, sans aucune garantie, sous GNU GPL 3 ou ultérieure.",
+                    "Free software, with no warranty, under the GNU GPL 3 or later."
+                ));
                 ui.label(concat!("Code source : ", env!("CARGO_PKG_REPOSITORY")));
-                ui.label(
+                ui.label(tr!(
                     "Composants tiers : fichier LICENCES-TIERCES.txt, installé avec Rustudio.",
-                );
+                    "Third-party components: LICENCES-TIERCES.txt, installed with Rustudio."
+                ));
                 ui.separator();
                 changed = self.updates.show(ui, &mut self.settings.updates, settled);
             });
         if (self.updates.poll(&mut self.settings.updates) || changed)
             && let Err(error) = self.settings.save()
         {
-            self.fail(format!("Réglages non mémorisés : {error}."));
+            self.fail(trf!(
+                "Réglages non mémorisés : {error}.",
+                "Settings not saved: {error}."
+            ));
         }
         if std::mem::take(&mut self.updates.restart) {
             self.leave(ctx, Leave::Restart);
@@ -1283,7 +1421,10 @@ impl App {
             self.input = None;
         }
         if let Err(error) = self.settings.save() {
-            self.fail(format!("Réglages audio non mémorisés : {error}."));
+            self.fail(trf!(
+                "Réglages audio non mémorisés : {error}.",
+                "Audio settings not saved: {error}."
+            ));
         }
     }
 
@@ -1302,6 +1443,11 @@ impl App {
         }
     }
 
+    fn stop(&mut self) {
+        self.stop_recording();
+        self.send([Command::Pause, Command::Seek(0)]);
+    }
+
     fn toggle_recording(&mut self, ctx: &Context, playhead: f64) {
         if self.recording.is_some() {
             self.stop_recording();
@@ -1312,18 +1458,34 @@ impl App {
 
     fn start_recording(&mut self, ctx: &Context, from: f64) -> Result<(), String> {
         if self.session.is_none() {
-            return Err("Enregistrement impossible sans sortie audio.".to_owned());
+            return Err(tr!(
+                "Enregistrement impossible sans sortie audio.",
+                "Cannot record without an audio output."
+            )
+            .to_owned());
         }
         if self.calibration.is_some() {
-            return Err("Attendez la fin de la mesure de latence.".to_owned());
+            return Err(tr!(
+                "Attendez la fin de la mesure de latence.",
+                "Wait for the latency measurement to finish."
+            )
+            .to_owned());
         }
         if self.media.pending() > 0 {
-            return Err("Attendez la fin du chargement avant d'enregistrer.".to_owned());
+            return Err(tr!(
+                "Attendez la fin du chargement avant d'enregistrer.",
+                "Wait for loading to finish before recording."
+            )
+            .to_owned());
         }
         let range = self.document.project.loop_range;
         let zone = (range.punch && range.is_set()).then_some(range.start..range.end);
         if zone.as_ref().is_some_and(|zone| from >= zone.end) {
-            return Err("La tête de lecture est après la région à enregistrer.".to_owned());
+            return Err(tr!(
+                "La tête de lecture est après la région à enregistrer.",
+                "The playhead is past the region to record."
+            )
+            .to_owned());
         }
         if self.timeline.armed.is_empty() {
             let edited = self.piano.track(&self.document.project);
@@ -1334,7 +1496,11 @@ impl App {
             self.require_folder()?;
             let project = &mut self.document.project;
             if project.tracks.len() >= MAX_TRACKS {
-                return Err("Armez une piste avec son bouton R.".to_owned());
+                return Err(tr!(
+                    "Armez une piste avec son bouton R.",
+                    "Arm a track with its R button."
+                )
+                .to_owned());
             }
             project.add_track();
             self.timeline.armed.push(project.tracks.len() - 1);
@@ -1348,10 +1514,12 @@ impl App {
         let keyboards = self.session.as_ref().map(|session| &session.keyboards);
         let ready = keyboards.is_some_and(|keyboards| keyboards.names().any(|(_, open)| open));
         if played.is_some() && !ready {
-            return Err(
-                "Branchez un clavier MIDI, ou désarmez la piste MIDI pour enregistrer les autres."
-                    .to_owned(),
-            );
+            return Err(tr!(
+                "Branchez un clavier MIDI, ou désarmez la piste MIDI pour enregistrer \
+                 les autres.",
+                "Plug in a MIDI keyboard, or disarm the MIDI track to record the others."
+            )
+            .to_owned());
         }
         let waits = self.listening_track().is_some();
         if waits {
@@ -1421,7 +1589,11 @@ impl App {
     /// Les prises sont rangées à côté du projet : il lui faut un dossier.
     fn require_folder(&mut self) -> Result<(), String> {
         if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : les prises vont à côté.".to_owned());
+            return Err(tr!(
+                "Enregistrez d'abord le projet : les prises vont à côté.",
+                "Save the project first: takes go next to it."
+            )
+            .to_owned());
         }
         Ok(())
     }
@@ -1459,7 +1631,12 @@ impl App {
             .start_take(&session.output, files, frames, move || {
                 ctx.request_repaint()
             })
-            .map_err(|error| format!("Enregistrement impossible : {error}."))?;
+            .map_err(|error| {
+                trf!(
+                    "Enregistrement impossible : {error}.",
+                    "Cannot record: {error}."
+                )
+            })?;
         Ok(Some((take, tracks)))
     }
 
@@ -1543,7 +1720,7 @@ impl App {
             };
             match result {
                 Ok(take) => self.place_take(take, &recording),
-                Err(error) => self.fail(format!("Prise perdue : {error}.")),
+                Err(error) => self.fail(trf!("Prise perdue : {error}.", "Take lost: {error}.")),
             }
             return;
         }
@@ -1618,7 +1795,9 @@ impl App {
         let result = match calibration.result.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("la mesure s'est arrêtée".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("la mesure s'est arrêtée", "the measurement has stopped").to_owned())
+            }
         };
         match result {
             Ok(latency) => {
@@ -1628,13 +1807,19 @@ impl App {
                     calibration.buffer,
                     latency,
                 );
-                let text = format!("Latence mesurée : {:.1} ms", latency * 1_000.0);
+                let text = trf!("Latence mesurée : {:.1} ms", "Measured latency: {:.1} ms"; latency * 1_000.0);
                 self.notice = Some(match self.settings.save() {
                     Ok(()) => Notice::Info(text),
-                    Err(error) => Notice::Error(format!("{text}, mais non mémorisée : {error}")),
+                    Err(error) => Notice::Error(trf!(
+                        "{text}, mais non mémorisée : {error}",
+                        "{text}, but not saved: {error}"
+                    )),
                 });
             }
-            Err(error) => self.fail(format!("Mesure impossible : {error}.")),
+            Err(error) => self.fail(trf!(
+                "Mesure impossible : {error}.",
+                "Cannot measure: {error}."
+            )),
         }
         self.calibration = None;
     }
@@ -1674,14 +1859,23 @@ impl App {
         let start = take.start.map_or(recording.from, |start| start - latency);
         let mut warnings = Vec::new();
         if let Some(error) = &take.interrupted {
-            warnings.push(format!("prise interrompue ({error})"));
+            warnings.push(trf!(
+                "prise interrompue ({error})",
+                "take interrupted ({error})"
+            ));
         }
         if take.start.is_none() {
-            warnings.push("latence inconnue, vérifiez le calage".to_owned());
+            warnings.push(
+                tr!(
+                    "latence inconnue, vérifiez le calage",
+                    "unknown latency, check the timing"
+                )
+                .to_owned(),
+            );
         }
         if take.missing > 0.0 {
-            warnings.push(format!(
-                "{:.0} ms perdues, remplacées par du silence",
+            warnings.push(trf!(
+                "{:.0} ms perdues, remplacées par du silence", "{:.0} ms lost, replaced with silence";
                 take.missing * 1_000.0
             ));
         }
@@ -1695,9 +1889,15 @@ impl App {
         );
         if found.lead.is_none() && found.turns.is_empty() {
             self.fail(if recording.zone.is_some() {
-                "Rien à garder : la prise n'a pas atteint la région à enregistrer."
+                tr!(
+                    "Rien à garder : la prise n'a pas atteint la région à enregistrer.",
+                    "Nothing to keep: the take did not reach the region to record."
+                )
             } else {
-                "Prise trop courte : rien n'a été gardé sur la piste."
+                tr!(
+                    "Prise trop courte : rien n'a été gardé sur la piste.",
+                    "Take too short: nothing was kept on the track."
+                )
             });
             return;
         }
@@ -1715,11 +1915,11 @@ impl App {
             }
         }
         let mut text = match &take.paths[..] {
-            [path] => format!("Prise ajoutée : {}", file_name(path)),
-            paths => format!("Prise ajoutée sur {} pistes", paths.len()),
+            [path] => trf!("Prise ajoutée : {}", "Take added: {}"; file_name(path)),
+            paths => trf!("Prise ajoutée sur {} pistes", "Take added on {} tracks"; paths.len()),
         };
         if !found.turns.is_empty() {
-            text.push_str(&format!(", {} passages", found.turns.len()));
+            text.push_str(&trf!(", {} passages", ", {} passes"; found.turns.len()));
         }
         if let Some(placed) = &recording.placed {
             text = format!("{placed} · {text}");
@@ -1737,15 +1937,17 @@ impl App {
         let (from, looped) = (recording.from, recording.looped);
         let placed = project.add_played(track, played, from, looped, recording.zone.clone());
         if placed.clips.is_empty() {
-            return "Aucune note à garder".to_owned();
+            return tr!("Aucune note à garder", "No notes to keep").to_owned();
         }
         self.timeline.selected = placed.clips;
-        let mut text = format!("Prise ajoutée : {} note(s)", placed.notes);
+        let mut text = trf!("Prise ajoutée : {} note(s)", "Take added: {} note(s)"; placed.notes);
         if placed.moves > 0 {
-            text.push_str(&format!(", {} mouvement(s) de molette", placed.moves));
+            text.push_str(
+                &trf!(", {} mouvement(s) de molette", ", {} wheel movement(s)"; placed.moves),
+            );
         }
         if placed.passes > 1 {
-            text.push_str(&format!(", {} passages", placed.passes));
+            text.push_str(&trf!(", {} passages", ", {} passes"; placed.passes));
             self.timeline.unfolded.insert(track);
         }
         text
@@ -1773,7 +1975,7 @@ impl App {
         );
         if confirmed {
             if let Err(error) = self.start_export() {
-                self.fail(format!("Export refusé : {error}."));
+                self.fail(trf!("Export refusé : {error}.", "Export refused: {error}."));
             }
             // Sans conséquence : le choix sera seulement à refaire.
             let _ = self.settings.save();
@@ -1782,7 +1984,10 @@ impl App {
 
     fn start_export(&mut self) -> Result<(), String> {
         self.plugins.write_states(&mut self.document.project, true);
-        let session = self.session.as_ref().ok_or("aucune sortie audio")?;
+        let session = self
+            .session
+            .as_ref()
+            .ok_or(tr!("aucune sortie audio", "no audio output"))?;
         let sample_rate = session.engine.sample_rate();
         let project = &self.document.project;
         let selection = &self.timeline.selected;
@@ -1792,7 +1997,7 @@ impl App {
         }
         let parts = export::parts(project, &choice, selection);
         if parts.is_empty() {
-            return Err("il n'y a rien à entendre".to_owned());
+            return Err(tr!("il n'y a rien à entendre", "there is nothing to hear").to_owned());
         }
         let extension = choice.encoding.extension();
         let name = self.project_name();
@@ -1806,7 +2011,11 @@ impl App {
             };
             let mut used = project.files().chain(project.reference.as_deref());
             if used.any(|used| used == path) {
-                return Err("ce fichier est utilisé par le projet".to_owned());
+                return Err(tr!(
+                    "ce fichier est utilisé par le projet",
+                    "this file is used by the project"
+                )
+                .to_owned());
             }
             let files = parts.into_iter().map(|part| (path.clone(), part.project));
             (path.clone(), files.collect())
@@ -1814,7 +2023,7 @@ impl App {
             let Some(parent) = rfd::FileDialog::new().pick_folder() else {
                 return Ok(());
             };
-            let folder = export::free_folder(&parent, &format!("{name} - pistes"));
+            let folder = export::free_folder(&parent, &trf!("{name} - pistes", "{name} - tracks"));
             std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
             let files = parts.into_iter().map(|part| {
                 let file = format!("{}.{extension}", safe_name(&part.name));
@@ -1831,7 +2040,10 @@ impl App {
     fn export_midi(&mut self) {
         let file = self.document.project.to_midi();
         if file.tracks.is_empty() {
-            self.fail("Il n'y a aucune note à exporter.");
+            self.fail(tr!(
+                "Il n'y a aucune note à exporter.",
+                "There are no notes to export."
+            ));
             return;
         }
         let picked = rfd::FileDialog::new()
@@ -1840,8 +2052,11 @@ impl App {
             .save_file();
         if let Some(path) = picked {
             self.notice = Some(match save_midi(&path, &file) {
-                Ok(()) => Notice::Info(format!("Exporté : {}", path.display())),
-                Err(error) => Notice::Error(format!("Export impossible : {error}.")),
+                Ok(()) => Notice::Info(trf!("Exporté : {}", "Exported: {}"; path.display())),
+                Err(error) => Notice::Error(trf!(
+                    "Export impossible : {error}.",
+                    "Cannot export: {error}."
+                )),
             });
         }
     }
@@ -1850,34 +2065,54 @@ impl App {
     fn start_freeze(&mut self, ctx: &Context, index: usize) -> Result<(), String> {
         let Some(sample_rate) = (self.session.as_ref()).map(|session| session.engine.sample_rate())
         else {
-            return Err("Il faut une sortie audio pour geler une piste.".to_owned());
+            return Err(tr!(
+                "Il faut une sortie audio pour geler une piste.",
+                "Freezing a track needs an audio output."
+            )
+            .to_owned());
         };
         if self.freezing.is_some() || self.media.pending() > 0 {
-            return Err("Attendez la fin du gel ou du chargement en cours.".to_owned());
+            return Err(tr!(
+                "Attendez la fin du gel ou du chargement en cours.",
+                "Wait for the current freeze or loading to finish."
+            )
+            .to_owned());
         }
         if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : les rendus vont à côté.".to_owned());
+            return Err(tr!(
+                "Enregistrez d'abord le projet : les rendus vont à côté.",
+                "Save the project first: rendered files go next to it."
+            )
+            .to_owned());
         }
         self.plugins.write_states(&mut self.document.project, true);
         let Some(source) = self.document.project.to_freeze(index) else {
             return Ok(());
         };
         if source.tracks[0].clips.is_empty() {
-            return Err("Cette piste est vide.".to_owned());
+            return Err(tr!("Cette piste est vide.", "This track is empty.").to_owned());
         }
         if source.tracks[0].side_outputs().next().is_some() {
-            return Err(
-                "Gel refusé : des sorties de l'instrument vont dans des bus. Remettez-les avec la piste."
-                    .to_owned(),
-            );
+            return Err(tr!(
+                "Gel refusé : des sorties de l'instrument vont dans des bus. \
+                 Remettez-les avec la piste.",
+                "Freeze refused: some outputs of the instrument go to buses. Send \
+                 them back with the track."
+            )
+            .to_owned());
         }
         if let Some(path) = source.files().find(|path| self.media.has_failed(path)) {
             let name = file_name(path);
-            return Err(format!("Gel refusé : {name} est illisible ou introuvable."));
+            return Err(trf!(
+                "Gel refusé : {name} est illisible ou introuvable.",
+                "Freeze refused: {name} is unreadable or not found."
+            ));
         }
         let mut setup = full_setup(&source, &self.media, sample_rate);
         let plugins = self.plugins.offline(&source, sample_rate);
-        setup.extend(plugins.map_err(|error| format!("Gel refusé : {error}."))?);
+        setup.extend(
+            plugins.map_err(|error| trf!("Gel refusé : {error}.", "Freeze refused: {error}."))?,
+        );
         let folder = self.document.path().and_then(Path::parent);
         let folder = folder.unwrap_or(Path::new("")).join(FROZEN_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
@@ -1913,12 +2148,12 @@ impl App {
                 }
                 Ok(Err(error)) => {
                     self.freezing = None;
-                    self.fail(format!("Gel impossible : {error}."));
+                    self.fail(trf!("Gel impossible : {error}.", "Cannot freeze: {error}."));
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.freezing = None;
-                    self.fail("Le gel s'est arrêté.");
+                    self.fail(tr!("Le gel s'est arrêté.", "The freeze has stopped."));
                     return;
                 }
             }
@@ -1930,10 +2165,11 @@ impl App {
         {
             let name = &done.source.tracks[0].name;
             self.notice = Some(if self.document.project.freeze(&done.source, done.path) {
-                Notice::Info(format!("{name} : piste gelée."))
+                Notice::Info(trf!("{name} : piste gelée.", "{name}: track frozen."))
             } else {
-                Notice::Error(format!(
-                    "{name} a changé pendant le gel, qui est abandonné."
+                Notice::Error(trf!(
+                    "{name} a changé pendant le gel, qui est abandonné.",
+                    "{name} changed during the freeze, which is cancelled."
                 ))
             });
         }
@@ -1943,18 +2179,34 @@ impl App {
     fn start_sampling(&mut self, ctx: &Context, sending: Sending) -> Result<(), String> {
         let Some(sample_rate) = (self.session.as_ref()).map(|session| session.engine.sample_rate())
         else {
-            return Err("Il faut une sortie audio pour rendre ce son.".to_owned());
+            return Err(tr!(
+                "Il faut une sortie audio pour rendre ce son.",
+                "Rendering this sound needs an audio output."
+            )
+            .to_owned());
         };
         if self.sampling.is_some() {
-            return Err("Attendez la fin de l'envoi en cours.".to_owned());
+            return Err(tr!(
+                "Attendez la fin de l'envoi en cours.",
+                "Wait for the current transfer to finish."
+            )
+            .to_owned());
         }
         let clips = self.media.clips_of(&sending.slot);
         let ready = |rank: usize| sending.slot.played_file(rank).is_none() || clips[rank].is_some();
         if !(0..clips.len()).all(ready) {
-            return Err("Un fichier audio de ce son n'est pas prêt.".to_owned());
+            return Err(tr!(
+                "Un fichier audio de ce son n'est pas prêt.",
+                "An audio file of this sound is not ready."
+            )
+            .to_owned());
         }
         if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : le son va à côté.".to_owned());
+            return Err(tr!(
+                "Enregistrez d'abord le projet : le son va à côté.",
+                "Save the project first: the sound goes next to it."
+            )
+            .to_owned());
         }
         let effects = sending.effects.as_ref().map(only_effects);
         let note = Note {
@@ -1993,10 +2245,18 @@ impl App {
     /// Écrit les coups d'un clip à côté du projet, sur un thread de travail.
     fn start_slicing(&mut self, ctx: &Context, id: u64) -> Result<(), String> {
         if self.slicing.is_some() {
-            return Err("Attendez la fin du découpage en cours.".to_owned());
+            return Err(tr!(
+                "Attendez la fin du découpage en cours.",
+                "Wait for the current slicing to finish."
+            )
+            .to_owned());
         }
         if self.document.path().is_none() && !self.save(false) {
-            return Err("Enregistrez d'abord le projet : les sons vont à côté.".to_owned());
+            return Err(tr!(
+                "Enregistrez d'abord le projet : les sons vont à côté.",
+                "Save the project first: the sounds go next to it."
+            )
+            .to_owned());
         }
         let project = &self.document.project;
         let found = project.find(id);
@@ -2004,17 +2264,25 @@ impl App {
             return Ok(());
         };
         let Some(audio) = self.media.of_clip(clip) else {
-            return Err("Ce clip n'est pas encore prêt.".to_owned());
+            return Err(tr!(
+                "Ce clip n'est pas encore prêt.",
+                "This clip is not ready yet."
+            )
+            .to_owned());
         };
         if project.tracks.len() >= MAX_TRACKS {
-            return Err("Il n'y a plus de place pour une piste.".to_owned());
+            return Err(tr!(
+                "Il n'y a plus de place pour une piste.",
+                "There is no room left for another track."
+            )
+            .to_owned());
         }
         let parts = clip.slices(clip.hits(&self.media, self.timeline.sensitivity()));
         let folder = self.document.path().and_then(Path::parent);
         let folder = folder.unwrap_or(Path::new("")).join(SAMPLE_FOLDER);
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         let name = clip.source.file_stem().unwrap_or_default();
-        let name = format!("{} coup", name.to_string_lossy());
+        let name = trf!("{} coup", "{} hit"; name.to_string_lossy());
         let mut files: Vec<PathBuf> = Vec::new();
         for _ in &parts {
             files.push(take_path(&folder, &name, |path| {
@@ -2050,13 +2318,18 @@ impl App {
         let result = match slicing.result.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("l'écriture s'est arrêtée".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("l'écriture s'est arrêtée", "writing has stopped").to_owned())
+            }
         };
         let Some(slicing) = self.slicing.take() else {
             return;
         };
         if let Err(error) = result {
-            self.fail(format!("Découpage impossible : {error}."));
+            self.fail(trf!(
+                "Découpage impossible : {error}.",
+                "Cannot slice: {error}."
+            ));
             return;
         }
         let project = &mut self.document.project;
@@ -2064,10 +2337,15 @@ impl App {
             Some(clip) => {
                 self.timeline.opened = Some(clip);
                 let count = slicing.parts.len();
-                let text = format!("{count} coups dans un kit, à la place du clip.");
+                let text = trf!(
+                    "{count} coups dans un kit, à la place du clip.",
+                    "{count} hits in a kit, in place of the clip."
+                );
                 self.notice = Some(Notice::Info(text));
             }
-            None => self.fail("Ce clip n'existe plus.".to_owned()),
+            None => {
+                self.fail(tr!("Ce clip n'existe plus.", "This clip no longer exists.").to_owned())
+            }
         }
     }
 
@@ -2079,13 +2357,15 @@ impl App {
         let result = match sampling.result.try_recv() {
             Err(TryRecvError::Empty) => return,
             Ok(result) => result,
-            Err(TryRecvError::Disconnected) => Err("le rendu s'est arrêté".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("le rendu s'est arrêté", "rendering has stopped").to_owned())
+            }
         };
         let Some(sampling) = self.sampling.take() else {
             return;
         };
         if let Err(error) = result {
-            self.fail(format!("Envoi impossible : {error}."));
+            self.fail(trf!("Envoi impossible : {error}.", "Cannot send: {error}."));
             return;
         }
         let name = file_name(&sampling.path);
@@ -2110,8 +2390,16 @@ impl App {
             Some(track.name.clone())
         });
         match placed {
-            Some(track) => self.notice = Some(Notice::Info(format!("{name} : posé sur {track}."))),
-            None => self.fail(format!("{name} est rendu, mais aucune case n'est libre.")),
+            Some(track) => {
+                self.notice = Some(Notice::Info(trf!(
+                    "{name} : posé sur {track}.",
+                    "{name}: placed on {track}."
+                )))
+            }
+            None => self.fail(trf!(
+                "{name} est rendu, mais aucune case n'est libre.",
+                "{name} is rendered, but no pad is free."
+            )),
         }
     }
 
@@ -2127,8 +2415,8 @@ impl App {
         let project = &self.document.project;
         if let Some((param, strip)) = asked.curve.zip(self.creator.strip(project)) {
             let shown = crate::automation::of_sound(project, strip, param);
-            self.notice = Some(Notice::Info(format!(
-                "La courbe « {} » est sur la timeline.",
+            self.notice = Some(Notice::Info(trf!(
+                "La courbe « {} » est sur la timeline.", "The “{}” curve is on the timeline.";
                 shown.name
             )));
             self.timeline.curves.insert(strip, shown);
@@ -2146,7 +2434,10 @@ impl App {
         if asked.favorites {
             self.settings.favorite_sounds = self.creator.favorites.clone();
             if let Err(error) = self.settings.save() {
-                self.fail(format!("Favoris non mémorisés : {error}."));
+                self.fail(trf!(
+                    "Favoris non mémorisés : {error}.",
+                    "Favourites not saved: {error}."
+                ));
             }
         }
     }
@@ -2171,7 +2462,10 @@ impl App {
             }
         }
         if let Some(name) = lost {
-            self.fail(format!("{name} est dégelée : son rendu est introuvable."));
+            self.fail(trf!(
+                "{name} est dégelée : son rendu est introuvable.",
+                "{name} is unfrozen: its rendered file cannot be found."
+            ));
         }
     }
 
@@ -2191,8 +2485,11 @@ impl App {
 
     fn run(&mut self, ctx: &Context, action: Action, playhead: f64) {
         // Pendant une prise, déplacer ou supprimer des pistes fausserait sa place.
-        if self.recording.is_some() && !matches!(action, Action::Record | Action::ToggleMetronome) {
-            self.fail("Arrêtez d'abord l'enregistrement.");
+        if self.recording.is_some() && action != Action::Record && !action.is_harmless() {
+            self.fail(tr!(
+                "Arrêtez d'abord l'enregistrement.",
+                "Stop recording first."
+            ));
             return;
         }
         let project = &mut self.document.project;
@@ -2232,7 +2529,10 @@ impl App {
                     if project.add_from_template(template) {
                         self.plugins.relocate(project);
                     } else {
-                        self.fail(format!("Le projet est limité à {MAX_TRACKS} pistes."));
+                        self.fail(trf!(
+                            "Le projet est limité à {MAX_TRACKS} pistes.",
+                            "A project is limited to {MAX_TRACKS} tracks."
+                        ));
                     }
                 }
                 Err(error) => self.fail(error),
@@ -2269,7 +2569,12 @@ impl App {
             Action::Crossfade => {
                 let media = &self.media;
                 if project.crossfade(selected, |clip| media.sound_of(clip)) == 0 {
-                    self.fail("Aucun fondu à faire : choisissez deux clips audio qui se touchent, et dont le son continue au-delà de leur jonction.");
+                    self.fail(tr!(
+                        "Aucun fondu à faire : choisissez deux clips audio qui se touchent, \
+                         et dont le son continue au-delà de leur jonction.",
+                        "No crossfade to make: select two audio clips that touch, and whose \
+                         sound continues past the place where they meet."
+                    ));
                 }
             }
             Action::Cut | Action::Copy if !selected.is_empty() => {
@@ -2319,6 +2624,10 @@ impl App {
             Action::AudioDevices => self.audio_panel.open(ctx),
             Action::Tuner => self.tuner.open = !self.tuner.open,
             Action::About => self.about = true,
+            Action::Preferences => self.preferences.open = !self.preferences.open,
+            Action::FirstSteps => self.help.first_steps(),
+            Action::ListShortcuts => self.help.shortcuts(),
+            Action::Key(gesture) => self.perform(ctx, gesture, playhead),
             Action::OpenRecent(index) => {
                 if let Some(path) = self.settings.recent.get(index).cloned() {
                     self.leave(ctx, Leave::Open(Some(path)));
@@ -2327,7 +2636,10 @@ impl App {
             Action::ForgetRecent => {
                 self.settings.recent.clear();
                 if let Err(error) = self.settings.save() {
-                    self.fail(format!("Réglages non enregistrés : {error}"));
+                    self.fail(trf!(
+                        "Réglages non enregistrés : {error}",
+                        "Settings not saved: {error}"
+                    ));
                 }
             }
             Action::Collect => {
@@ -2421,8 +2733,23 @@ impl App {
     fn menus(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut chosen = None;
         let mut result = Ok(());
-        let mut item = |ui: &mut Ui, enabled: bool, label: &str, keys: &str, action: Action| {
-            let button = Button::new(label).shortcut_text(keys);
+        let keys = &self.keys;
+        let mut item = |ui: &mut Ui, enabled: bool, label: &str, action: Action| {
+            let command = if cfg!(target_os = "macos") {
+                "Cmd+"
+            } else {
+                "Ctrl+"
+            };
+            // Ceux-là sont au système.
+            let text = match action {
+                Action::Cut => format!("{command}X"),
+                Action::Copy => format!("{command}C"),
+                Action::Paste => format!("{command}V"),
+                _ => action
+                    .gesture()
+                    .map_or(String::new(), |gesture| keys.text(gesture)),
+            };
+            let button = Button::new(label).shortcut_text(text);
             if ui.add_enabled(enabled, button).clicked() {
                 chosen = Some(action);
                 ui.close();
@@ -2438,17 +2765,17 @@ impl App {
         let can_paste = notes || !self.clipboard.is_empty();
         let has_room = project.tracks.len() < MAX_TRACKS;
         let has_sound = project.tracks.iter().any(|track| track.sound.is_some());
-        ui.menu_button("Fichier", |ui| {
-            item(ui, true, "Nouveau", "Ctrl+N", Action::New);
-            ui.menu_button("Nouveau depuis un modèle", |ui| {
+        ui.menu_button(tr!("Fichier", "File"), |ui| {
+            item(ui, true, tr!("Nouveau", "New"), Action::New);
+            ui.menu_button(tr!("Nouveau depuis un modèle", "New from template"), |ui| {
                 if let Some(rank) = self.templates.project_buttons(ui) {
                     template = Some(Action::NewFrom(rank));
                     ui.close();
                 }
             });
-            item(ui, true, "Ouvrir…", "Ctrl+O", Action::Open);
+            item(ui, true, tr!("Ouvrir…", "Open…"), Action::Open);
             ui.add_enabled_ui(!self.settings.recent.is_empty(), |ui| {
-                ui.menu_button("Projets récents", |ui| {
+                ui.menu_button(tr!("Projets récents", "Recent projects"), |ui| {
                     for (index, path) in self.settings.recent.iter().enumerate() {
                         let name = file_name(path);
                         let button = ui.button(name).on_hover_text(path.to_string_lossy());
@@ -2458,120 +2785,188 @@ impl App {
                         }
                     }
                     ui.separator();
-                    item(ui, true, "Vider la liste", "", Action::ForgetRecent);
+                    item(
+                        ui,
+                        true,
+                        tr!("Vider la liste", "Clear the list"),
+                        Action::ForgetRecent,
+                    );
                 });
             });
-            item(ui, true, "Enregistrer", "Ctrl+S", Action::Save);
-            item(ui, true, "Enregistrer sous…", "Ctrl+Maj+S", Action::SaveAs);
-            let label = "Enregistrer comme modèle…";
-            item(ui, true, label, "", Action::SaveTemplate);
-            item(ui, true, "Mes modèles…", "", Action::ManageTemplates);
+            item(ui, true, tr!("Enregistrer", "Save"), Action::Save);
+            item(
+                ui,
+                true,
+                tr!("Enregistrer sous…", "Save as…"),
+                Action::SaveAs,
+            );
+            let label = tr!("Enregistrer comme modèle…", "Save as template…");
+            item(ui, true, label, Action::SaveTemplate);
+            item(
+                ui,
+                true,
+                tr!("Mes modèles…", "My templates…"),
+                Action::ManageTemplates,
+            );
             ui.separator();
-            item(ui, self.can_export(), "Exporter…", "", Action::Export);
+            item(
+                ui,
+                self.can_export(),
+                tr!("Exporter…", "Export…"),
+                Action::Export,
+            );
             let has_notes = project.clips().any(Clip::is_midi);
-            item(ui, has_notes, "Exporter en MIDI…", "", Action::ExportMidi);
+            item(
+                ui,
+                has_notes,
+                tr!("Exporter en MIDI…", "Export as MIDI…"),
+                Action::ExportMidi,
+            );
             ui.separator();
             let files = project.files().next().is_some();
-            item(ui, files, "Rassembler les fichiers", "", Action::Collect);
+            item(
+                ui,
+                files,
+                tr!("Rassembler les fichiers", "Collect files"),
+                Action::Collect,
+            );
             ui.separator();
-            item(ui, true, "Périphériques audio…", "", Action::AudioDevices);
-            item(ui, true, "Appareils MIDI…", "", Action::MidiDevices);
-            item(ui, self.session.is_some(), "Accordeur…", "", Action::Tuner);
+            item(
+                ui,
+                true,
+                tr!("Périphériques audio…", "Audio devices…"),
+                Action::AudioDevices,
+            );
+            item(
+                ui,
+                true,
+                tr!("Appareils MIDI…", "MIDI devices…"),
+                Action::MidiDevices,
+            );
+            item(
+                ui,
+                self.session.is_some(),
+                tr!("Accordeur…", "Tuner…"),
+                Action::Tuner,
+            );
             ui.separator();
-            item(ui, true, "À propos de Rustudio…", "", Action::About);
+            item(
+                ui,
+                true,
+                tr!("Préférences…", "Preferences…"),
+                Action::Preferences,
+            );
         });
-        ui.menu_button("Édition", |ui| {
+        ui.menu_button(tr!("Édition", "Edit"), |ui| {
             item(
                 ui,
                 self.document.can_undo(),
-                "Annuler",
-                "Ctrl+Z",
+                tr!("Annuler", "Undo"),
                 Action::Undo,
             );
             item(
                 ui,
                 self.document.can_redo(),
-                "Rétablir",
-                "Ctrl+Y",
+                tr!("Rétablir", "Redo"),
                 Action::Redo,
             );
             ui.separator();
-            item(ui, has_selection, "Couper", "Ctrl+X", Action::Cut);
-            item(ui, has_selection, "Copier", "Ctrl+C", Action::Copy);
+            item(ui, has_selection, tr!("Couper", "Cut"), Action::Cut);
+            item(ui, has_selection, tr!("Copier", "Copy"), Action::Copy);
             item(
                 ui,
                 can_paste,
-                "Coller à la tête de lecture",
-                "Ctrl+V",
+                tr!("Coller à la tête de lecture", "Paste at playhead"),
                 Action::Paste,
             );
-            item(ui, has_selection, "Dupliquer", "Ctrl+D", Action::Duplicate);
-            item(ui, has_selection, "Supprimer", "Suppr", Action::Delete);
             item(
                 ui,
                 has_selection,
-                "Quantifier les notes",
-                "Q",
+                tr!("Dupliquer", "Duplicate"),
+                Action::Duplicate,
+            );
+            item(
+                ui,
+                has_selection,
+                tr!("Supprimer", "Delete"),
+                Action::Delete,
+            );
+            item(
+                ui,
+                has_selection,
+                tr!("Quantifier les notes", "Quantize notes"),
                 Action::Quantize,
             );
             item(
                 ui,
                 has_clips,
-                "Tout sélectionner",
-                "Ctrl+A",
+                tr!("Tout sélectionner", "Select all"),
                 Action::SelectAll,
             );
             item(
                 ui,
                 has_selection,
-                "Boucler sur la sélection",
-                "Ctrl+L",
+                tr!("Boucler sur la sélection", "Loop over selection"),
                 Action::LoopSelection,
             );
             ui.separator();
             item(
                 ui,
                 has_clips,
-                "Scinder à la tête de lecture",
-                "S",
+                tr!("Scinder à la tête de lecture", "Split at playhead"),
                 Action::Split,
             );
-            item(ui, has_selection, "Fondu enchaîné", "X", Action::Crossfade);
-            item(ui, true, "Poser un repère", "Maj+M", Action::AddMarker);
+            item(
+                ui,
+                has_selection,
+                tr!("Fondu enchaîné", "Crossfade"),
+                Action::Crossfade,
+            );
+            item(
+                ui,
+                true,
+                tr!("Poser un repère", "Add a marker"),
+                Action::AddMarker,
+            );
             let has_region = project.loop_range.is_set();
             ui.add_enabled_ui(has_region, |ui| {
-                ui.menu_button("Mesures de la région", |ui| {
+                ui.menu_button(tr!("Mesures de la région", "Bars of the region"), |ui| {
                     let edit = timeline::region_menu(ui, project);
                     self.timeline.arrange = edit.or(self.timeline.arrange);
                 })
                 .response
-                .on_disabled_hover_text("Tracez d'abord une région au-dessus de la règle");
+                .on_disabled_hover_text(tr!(
+                    "Tracez d'abord une région au-dessus de la règle",
+                    "First draw a region above the ruler"
+                ));
             });
             ui.separator();
-            item(ui, has_room, "Nouvelle piste vide", "", Action::AddTrack);
             item(
                 ui,
                 has_room,
-                "Nouvelle piste MIDI",
-                "",
+                tr!("Nouvelle piste vide", "New empty track"),
+                Action::AddTrack,
+            );
+            item(
+                ui,
+                has_room,
+                tr!("Nouvelle piste MIDI", "New MIDI track"),
                 Action::AddMidiTrack,
             );
             item(
                 ui,
                 has_room,
-                "Nouvelle boîte à rythme",
-                "",
+                tr!("Nouvelle boîte à rythme", "New drum machine"),
                 Action::AddRhythmTrack,
             );
             item(
                 ui,
                 has_room || has_sound,
-                "Créateur de sons…",
-                "",
+                tr!("Créateur de sons…", "Sound creator…"),
                 Action::CreateSound,
             );
             ui.add_enabled_ui(has_room, |ui| {
-                ui.menu_button("Piste depuis un modèle", |ui| {
+                ui.menu_button(tr!("Piste depuis un modèle", "Track from template"), |ui| {
                     if let Some(rank) = self.templates.track_buttons(ui) {
                         template = Some(Action::AddTrackFrom(rank));
                         ui.close();
@@ -2582,12 +2977,39 @@ impl App {
         ui.menu_button("Plugins", |ui| {
             result = self.plugins.menu(ui, &mut self.settings);
         });
+        ui.menu_button(tr!("Aide", "Help"), |ui| {
+            item(
+                ui,
+                true,
+                tr!("Premiers pas…", "First steps…"),
+                Action::FirstSteps,
+            );
+            item(
+                ui,
+                true,
+                tr!("Raccourcis clavier…", "Keyboard shortcuts…"),
+                Action::ListShortcuts,
+            );
+            ui.separator();
+            item(
+                ui,
+                true,
+                tr!("À propos de Rustudio…", "About Rustudio…"),
+                Action::About,
+            );
+        });
         if let Err(error) = result {
             self.fail(error);
         }
         let news = match (self.updates.ready(), self.settings.updates.available()) {
-            (Some(version), _) => Some(format!("Version {version} installée : redémarrer")),
-            (None, Some(version)) => Some(format!("Version {version} disponible")),
+            (Some(version), _) => Some(trf!(
+                "Version {version} installée : redémarrer",
+                "Version {version} installed: restart"
+            )),
+            (None, Some(version)) => Some(trf!(
+                "Version {version} disponible",
+                "Version {version} available"
+            )),
             (None, None) => None,
         };
         if news.is_some_and(|news| ui.button(news).clicked()) {
@@ -2608,38 +3030,60 @@ impl App {
             // Une prise s'arrête aussi quand elle seule fait avancer la lecture : le reste
             // du projet peut être vide, ou tu le temps qu'elle le remplace.
             let can_play = status.has_content || recording;
-            let label = if status.playing { "Pause" } else { "Lecture" };
+            let label = if status.playing {
+                "Pause"
+            } else {
+                tr!("Lecture", "Play")
+            };
             if ui
                 .add_enabled(can_play, Button::new(label).min_size(size))
-                .on_hover_text("Espace")
+                .on_hover_text(self.keys.text(Gesture::Play))
                 .clicked()
             {
                 self.toggle_playback(status.playing);
             }
             if ui
                 .add_enabled(can_play, Button::new("Stop").min_size(size))
+                .on_hover_text(self.keys.text(Gesture::Stop))
                 .clicked()
             {
-                self.stop_recording();
-                self.send([Command::Pause, Command::Seek(0)]);
+                self.stop();
             }
 
-            let mut record = Button::selectable(recording, "Enregistrer").min_size(size);
+            let mut record =
+                Button::selectable(recording, tr!("Enregistrer", "Record")).min_size(size);
             if recording {
                 record = record.fill(Color32::from_rgb(220, 90, 80));
             }
             if ui
                 .add_enabled(self.session.is_some(), record)
-                .on_hover_text("R - enregistre sur les pistes armées : le micro, ou le clavier MIDI pour une piste MIDI. En boucle, chaque passage devient une prise")
+                .on_hover_text(self.keys.hint(
+                    Gesture::Record,
+                    tr!(
+                        "Enregistre sur les pistes armées : le micro, ou le clavier MIDI pour \
+                         une piste MIDI. En boucle, chaque passage devient une prise",
+                        "Records on the armed tracks: the microphone, or the MIDI keyboard \
+                         for a MIDI track. When looping, each pass becomes a take"
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::Record);
             }
             if ui
-                .add(Button::selectable(self.monitoring, "Écoute").min_size(vec2(0.0, size.y)))
-                .on_hover_text(
-                    "Fait entendre le micro à travers la dernière piste armée, avec ses effets. Mettez un casque : sur haut-parleurs, le son siffle.",
+                .add(
+                    Button::selectable(self.monitoring, tr!("Écoute", "Monitor"))
+                        .min_size(vec2(0.0, size.y)),
                 )
+                .on_hover_text(self.keys.hint(
+                    Gesture::Monitor,
+                    tr!(
+                        "Fait entendre le micro à travers la dernière piste armée, avec ses \
+                         effets. Mettez un casque : sur haut-parleurs, le son siffle.",
+                        "Lets you hear the microphone through the last armed track, with its \
+                         effects. Use headphones: speakers will howl."
+                    ),
+                ))
                 .clicked()
             {
                 self.monitoring = !self.monitoring;
@@ -2660,16 +3104,29 @@ impl App {
             let mut tempo = map.section(tempo_at).tempo;
             let control = ui
                 .add_enabled(!recording, tempo::tempo_value(&mut tempo))
-                .on_hover_text("Tempo à la tête de lecture. Clic droit sur la règle pour en changer en cours de route");
+                .on_hover_text(tr!(
+                    "Tempo à la tête de lecture. Clic droit sur la règle pour en changer \
+                     en cours de route",
+                    "Tempo at the playhead. Right-click the ruler to change it partway through"
+                ));
             if control.changed() {
                 project.set_tempo_at(tempo_at, tempo);
             }
             // Au moment de l'appui : relâcher ne bat rien.
             let tap = ui
-                .add_enabled(!recording, Button::new("Battre").sense(Sense::click()))
-                .on_hover_text("T - battez la mesure, sur chaque temps : le tempo suit la moyenne des derniers coups");
-            if tap.is_pointer_button_down_on()
-                && ui.input(|input| input.pointer.primary_pressed())
+                .add_enabled(
+                    !recording,
+                    Button::new(tr!("Battre", "Tap")).sense(Sense::click()),
+                )
+                .on_hover_text(self.keys.hint(
+                    Gesture::Tap,
+                    tr!(
+                        "Battez la mesure, sur chaque temps : le tempo suit la moyenne des \
+                         derniers coups",
+                        "Tap on every beat: the tempo follows the average of the last taps"
+                    ),
+                ));
+            if tap.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_pressed())
             {
                 self.tap_tempo(ui.ctx(), status.playhead);
             }
@@ -2685,15 +3142,30 @@ impl App {
                         project.set_signature_at(signature_at, signature);
                     }
                 });
-                button.on_hover_text("Temps par mesure et valeur d'un temps");
+                let spoken =
+                    trf!("Mesure à {}", "Time signature {}"; tempo::signature_name(signature));
+                named(&button, &spoken);
+                button.on_hover_text(tr!(
+                    "Temps par mesure et valeur d'un temps",
+                    "Beats per bar and value of a beat"
+                ));
                 content.is_some()
             });
             let held = control.dragged() || control.has_focus() || menu.inner;
             self.tempo_held = held.then_some([tempo_at, signature_at]);
             let looping = self.document.project.loop_range.enabled;
             if ui
-                .add_enabled(!recording, Button::selectable(looping, "Boucle"))
-                .on_hover_text("L - répète la région tracée au-dessus de la règle")
+                .add_enabled(
+                    !recording,
+                    Button::selectable(looping, tr!("Boucle", "Loop")),
+                )
+                .on_hover_text(self.keys.hint(
+                    Gesture::Loop,
+                    tr!(
+                        "Répète la région tracée au-dessus de la règle",
+                        "Repeats the region drawn above the ruler"
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::ToggleLoop);
@@ -2701,28 +3173,67 @@ impl App {
             let punch = self.document.project.loop_range.punch;
             if ui
                 .add_enabled(!recording, Button::selectable(punch, "Punch"))
-                .on_hover_text("P - n'enregistre que dans la région tracée au-dessus de la règle. Partez d'avant pour prendre de l'élan")
+                .on_hover_text(self.keys.hint(
+                    Gesture::Punch,
+                    tr!(
+                        "N'enregistre que dans la région tracée au-dessus de la règle. Partez \
+                         d'avant pour prendre de l'élan",
+                        "Records only inside the region drawn above the ruler. Start earlier \
+                         for a run-up"
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::TogglePunch);
             }
             if ui
-                .add(Button::selectable(self.metronome, "Métronome"))
-                .on_hover_text("M - clic sur chaque temps, absent de l'export")
+                .add(Button::selectable(
+                    self.metronome,
+                    tr!("Métronome", "Metronome"),
+                ))
+                .on_hover_text(self.keys.hint(
+                    Gesture::Metronome,
+                    tr!(
+                        "Clic sur chaque temps, absent de l'export",
+                        "A click on every beat, never exported"
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::ToggleMetronome);
             }
             if ui
-                .add_enabled(!recording, Button::selectable(self.writer.enabled, "Écrire"))
-                .on_hover_text("W - pendant la lecture, chaque réglage bougé, à la souris ou au contrôleur, dessine sa courbe d'automation. Il tient sa valeur jusqu'à l'arrêt.")
+                .add_enabled(
+                    !recording,
+                    Button::selectable(self.writer.enabled, tr!("Écrire", "Write")),
+                )
+                .on_hover_text(self.keys.hint(
+                    Gesture::Write,
+                    tr!(
+                        "Pendant la lecture, chaque réglage bougé, à la souris ou au \
+                         contrôleur, dessine sa courbe d'automation. Il tient sa valeur \
+                         jusqu'à l'arrêt.",
+                        "During playback, every setting you move, with the mouse or a \
+                         controller, draws its automation curve. It holds its value until you \
+                         stop."
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::ToggleWriting);
             }
             if ui
-                .add_enabled(!recording, Button::selectable(self.count_in, "Décompte"))
-                .on_hover_text("Bat une mesure avant chaque prise, même métronome coupé")
+                .add_enabled(
+                    !recording,
+                    Button::selectable(self.count_in, tr!("Décompte", "Count-in")),
+                )
+                .on_hover_text(self.keys.hint(
+                    Gesture::CountIn,
+                    tr!(
+                        "Bat une mesure avant chaque prise, même métronome coupé",
+                        "Counts one bar before each take, even with the metronome off"
+                    ),
+                ))
                 .clicked()
             {
                 self.count_in = !self.count_in;
@@ -2730,8 +3241,17 @@ impl App {
 
             ui.separator();
             if ui
-                .add(Button::selectable(self.browser.open, "Fichiers"))
-                .on_hover_text("F - volet de fichiers : écouter des sons avant de les déposer")
+                .add(Button::selectable(
+                    self.browser.open,
+                    tr!("Fichiers", "Files"),
+                ))
+                .on_hover_text(self.keys.hint(
+                    Gesture::Browser,
+                    tr!(
+                        "Volet de fichiers : écouter des sons avant de les déposer",
+                        "File panel: listen to sounds before dropping them"
+                    ),
+                ))
                 .clicked()
             {
                 action = Some(Action::ToggleBrowser);
@@ -2739,27 +3259,33 @@ impl App {
             if ui
                 .add_enabled(
                     self.session.is_some() && !recording,
-                    Button::new("Importer…"),
+                    Button::new(tr!("Importer…", "Import…")),
                 )
+                .on_hover_text(self.keys.text(Gesture::Import))
                 .clicked()
-                && let Some(paths) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Audio et MIDI",
-                        &[&AUDIO_EXTENSIONS[..], &MIDI_EXTENSIONS].concat(),
-                    )
-                    .pick_files()
             {
-                self.receive_files(ui.ctx(), paths);
+                self.import(ui.ctx());
             }
 
             ui.separator();
-            if ui.button("−").on_hover_text("Dézoomer").clicked() {
+            if ui
+                .button("−")
+                .says(
+                    self.keys
+                        .hint(Gesture::ZoomOut, tr!("Dézoomer", "Zoom out")),
+                )
+                .clicked()
+            {
                 self.timeline.zoom(1.0 / ZOOM_STEP);
             }
-            if ui.button("+").on_hover_text("Zoomer").clicked() {
+            if ui
+                .button("+")
+                .says(self.keys.hint(Gesture::ZoomIn, tr!("Zoomer", "Zoom in")))
+                .clicked()
+            {
                 self.timeline.zoom(ZOOM_STEP);
             }
-            if ui.button("Ajuster").clicked() {
+            if ui.button(tr!("Ajuster", "Fit")).clicked() {
                 self.timeline.fit(self.document.project.end());
             }
             action
@@ -2784,13 +3310,14 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.add_enabled_ui(editable, |ui| mixer::add_bus_button(ui, project));
-            ui.label("Volume général");
+            ui.label(tr!("Volume général", "Master volume"));
             ui.add_enabled_ui(editable, |ui| {
                 mixer::master_buttons(ui, project, &mut panel)
             });
             // La place du limiteur, à droite.
             ui.spacing_mut().slider_width = (ui.available_width() - 320.0).clamp(80.0, 400.0);
             let response = volume(ui, &mut project.master_db, None);
+            named(&response, tr!("Volume général", "Master volume"));
             links::offer(&response, project, Strip::Master, Target::Volume);
             ui.add_enabled_ui(editable, |ui| {
                 mixer::limiter(ui, &mut project.limiter, self.limiter_reduction);
@@ -2800,8 +3327,11 @@ impl App {
         ui.horizontal(|ui| {
             self.loudness.show(ui);
             ui.separator();
-            ui.toggle_value(&mut self.analyzer.open, "Analyse")
-                .on_hover_text("Spectre, corrélation stéréo et morceau de référence");
+            ui.toggle_value(&mut self.analyzer.open, tr!("Analyse", "Analysis"))
+                .on_hover_text(tr!(
+                    "Spectre, corrélation stéréo et morceau de référence",
+                    "Spectrum, stereo correlation and reference track"
+                ));
             if self.reference.measured().is_some() {
                 ui.add_enabled_ui(editable, |ui| {
                     analyzer::listen_button(ui, &mut self.reference);
@@ -2817,8 +3347,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if let Some(session) = &self.session {
                 let info = session.output.info();
-                ui.weak(format!(
-                    "{} · {} Hz · {} canaux · {} · coupures : {}",
+                ui.weak(trf!(
+                    "{} · {} Hz · {} canaux · {} · coupures : {}", "{} · {} Hz · {} channels · {} · \
+                                                                    dropouts: {}";
                     info.device,
                     info.sample_rate,
                     info.channels,
@@ -2831,42 +3362,56 @@ impl App {
                 if waits > 0 {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
-                        format!("Attentes du disque : {waits}"),
+                        trf!("Attentes du disque : {waits}", "Disk waits: {waits}"),
                     )
-                    .on_hover_text("Le disque n'a pas suivi : la lecture a attendu, ou une prise a continué sans ce son.");
+                    .on_hover_text(tr!(
+                        "Le disque n'a pas suivi : la lecture a attendu, ou une prise a \
+                         continué sans ce son.",
+                        "The disk could not keep up: playback waited, or a take went on \
+                         without this sound."
+                    ));
                 }
                 if let Some(fault) = session.output.fault() {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("Audio : {fault}."));
-                    restart = ui.button("Relancer l'audio").clicked();
+                    ui.colored_label(ui.visuals().error_fg_color, trf!(
+                        "Audio : {fault}.",
+                        "Audio: {fault}."
+                    ));
+                    restart = ui.button(tr!("Relancer l'audio", "Restart audio")).clicked();
                 }
             } else {
-                restart = ui.button("Relancer l'audio").clicked();
+                restart = ui.button(tr!("Relancer l'audio", "Restart audio")).clicked();
             }
             if let Some(session) = self.session.as_ref().filter(|s| s.live.is_some()) {
                 for (name, open) in session.keyboards.names() {
                     if open {
-                        ui.weak(format!("Clavier : {name}"));
+                        ui.weak(trf!("Clavier : {name}", "Keyboard: {name}"));
                     } else {
                         ui.colored_label(
                             ui.visuals().warn_fg_color,
-                            format!("Clavier occupé : {name}"),
+                            trf!("Clavier occupé : {name}", "Keyboard busy: {name}"),
                         )
                         .on_hover_text(
-                            "Un autre logiciel s'en sert. Fermez-le, puis désarmez et réarmez la piste.",
+                            tr!(
+                                "Un autre logiciel s'en sert. Fermez-le, puis désarmez et réarmez \
+                                 la piste.",
+                                "Another program is using it. Close it, then disarm and re-arm \
+                                 the track."
+                            ),
                         );
                     }
                 }
                 if !self.timeline.armed.is_empty() && session.keyboards.names().next().is_none() {
-                    ui.weak("Aucun clavier MIDI branché");
+                    ui.weak(tr!("Aucun clavier MIDI branché", "No MIDI keyboard plugged in"));
                 }
             }
             if let Some(input) = &self.input {
                 let info = input.info();
-                let latency = self.latency().map_or("non mesurée".to_owned(), |latency| {
+                let latency = self.latency().map_or(tr!("non mesurée", "not measured").to_owned(), |latency| {
                     format!("{:.0} ms", latency * 1_000.0)
                 });
-                ui.weak(format!(
-                    "Entrée : {} · {} · {} Hz · latence {latency}",
+                ui.weak(trf!(
+                    "Entrée : {} · {} · {} Hz · latence {latency}", "Input: {} · {} · {} Hz · latency \
+                                                                     {latency}";
                     info.device,
                     self.listening_track().map_or(String::new(), |(_, track)| {
                         channels_text(input.channels(self.input_choice(track)))
@@ -2875,50 +3420,64 @@ impl App {
                 ));
                 if self.calibration.is_some() {
                     ui.spinner();
-                    ui.label("Mesure de la latence");
+                    ui.label(tr!("Mesure de la latence", "Measuring latency"));
                 } else {
                     calibrate = ui
-                        .add_enabled(self.recording.is_none(), Button::new("Mesurer la latence"))
+                        .add_enabled(self.recording.is_none(), Button::new(tr!(
+                            "Mesurer la latence",
+                            "Measure latency"
+                        )))
                         .on_hover_text(
-                            "Joue 5 secondes de métronome dans les haut-parleurs, que le micro doit entendre.",
+                            tr!(
+                                "Joue 5 secondes de métronome dans les haut-parleurs, que le \
+                                 micro doit entendre.",
+                                "Plays 5 seconds of metronome through the speakers, which the \
+                                 microphone must hear."
+                            ),
                         )
                         .clicked();
                 }
                 if let Some(fault) = input.fault() {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("Entrée : {fault}."));
-                    reopen = self.recording.is_none() && ui.button("Rouvrir l'entrée").clicked();
+                    ui.colored_label(ui.visuals().error_fg_color, trf!(
+                        "Entrée : {fault}.",
+                        "Input: {fault}."
+                    ));
+                    reopen = self.recording.is_none() && ui.button(tr!(
+                        "Rouvrir l'entrée",
+                        "Reopen the input"
+                    )).clicked();
                 }
             }
             if let Some(recording) = &self.recording {
                 if recording.stopping {
                     ui.spinner();
-                    ui.label("Finalisation de la prise");
+                    ui.label(tr!("Finalisation de la prise", "Finishing the take"));
                 } else if recording.looped.is_some() {
-                    ui.strong(format!("Passage {}", recording.turns + 1));
+                    ui.strong(trf!("Passage {}", "Pass {}"; recording.turns + 1));
                 }
             }
             if self.session.is_some() && self.media.pending() > 0 {
                 ui.spinner();
-                ui.label(format!("Chargement : {} fichier(s)", self.media.pending()));
+                ui.label(trf!("Chargement : {} fichier(s)", "Loading: {} file(s)"; self.media.pending()));
             }
             if let Some(export) = &mut self.export {
                 ui.spinner();
                 ui.label(export.label());
-                if ui.button("Abandonner").clicked() {
+                if ui.button(tr!("Abandonner", "Cancel")).clicked() {
                     export.cancel();
                 }
             }
             if self.collecting.is_some() {
                 ui.spinner();
-                ui.label("Copie des fichiers");
+                ui.label(tr!("Copie des fichiers", "Copying files"));
             }
             if let Some(freezing) = &self.freezing {
                 ui.spinner();
-                ui.label(format!("Gel de {}", freezing.source.tracks[0].name));
+                ui.label(trf!("Gel de {}", "Freezing {}"; freezing.source.tracks[0].name));
             }
             if self.plugins.is_searching() {
                 ui.spinner();
-                ui.label("Recherche des plugins");
+                ui.label(tr!("Recherche des plugins", "Looking for plugins"));
             }
             match &self.notice {
                 Some(Notice::Info(text)) => {
@@ -2947,22 +3506,23 @@ impl App {
             return;
         };
         let modal = Modal::new(Id::unique("confirm")).show(ctx, |ui| {
-            ui.heading("Enregistrer les modifications ?");
-            ui.label(format!(
-                "« {} » a été modifié. Sans enregistrement, ces changements seront perdus.",
+            ui.heading(tr!("Enregistrer les modifications ?", "Save changes?"));
+            ui.label(trf!(
+                "« {} » a été modifié. Sans enregistrement, ces changements seront perdus.", "“{}” has been modified. Without saving, \
+                                                                                              these changes will be lost.";
                 self.project_name()
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Enregistrer").clicked() && self.save(false) {
+                if ui.button(tr!("Enregistrer", "Save")).clicked() && self.save(false) {
                     self.confirm = None;
                     self.leave_now(ctx, leave.clone());
                 }
-                if ui.button("Ne pas enregistrer").clicked() {
+                if ui.button(tr!("Ne pas enregistrer", "Don't save")).clicked() {
                     self.confirm = None;
                     self.leave_now(ctx, leave.clone());
                 }
-                if ui.button("Rester ici").clicked() {
+                if ui.button(tr!("Rester ici", "Stay here")).clicked() {
                     self.confirm = None;
                 }
             });
@@ -3035,7 +3595,10 @@ impl App {
         let wanted = self.document.project.reference.as_deref();
         match (self.reference).update(ctx, wanted, sample_rate, mix, enabled) {
             Ok(commands) => self.send(commands),
-            Err(error) => self.fail(format!("Morceau de référence : {error}.")),
+            Err(error) => self.fail(trf!(
+                "Morceau de référence : {error}.",
+                "Reference track: {error}."
+            )),
         }
     }
 
@@ -3117,7 +3680,10 @@ impl App {
             ),
         };
         if let Some(error) = disk_error {
-            self.fail(format!("Lecture d'un fichier interrompue : {error}."));
+            self.fail(trf!(
+                "Lecture d'un fichier interrompue : {error}.",
+                "Reading of a file interrupted: {error}."
+            ));
         }
         status
     }
@@ -3132,7 +3698,7 @@ impl App {
     /// aussi le bouton qui a le focus.
     fn shortcuts(&mut self, ctx: &Context, status: Status) -> Option<Action> {
         let asking = self.confirm.is_some() || !self.orphans.is_empty();
-        let free = !asking && !ctx.text_edit_focused();
+        let free = !asking && !ctx.text_edit_focused() && !self.preferences.is_waiting();
         let project = &mut self.document.project;
         let editable = free && self.recording.is_none();
         let request = self.piano.keys(ctx, project, editable);
@@ -3140,34 +3706,115 @@ impl App {
         if !free {
             return None;
         }
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Space)) {
-            self.toggle_playback(status.playing);
-        }
-        // Une touche tenue se répète : seul l'appui compte.
-        let tapped = ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(event, Event::Key { key: Key::T, pressed: true, repeat: false, modifiers, .. }
-                    if modifiers.is_none())
-            })
-        });
-        if tapped && self.recording.is_none() {
-            self.tap_tempo(ctx, status.playhead);
-        }
-        ctx.input_mut(|input| {
-            let clipboard = input.events.iter().find_map(|event| match event {
+        let clipboard = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
                 Event::Copy => Some(Action::Copy),
                 Event::Cut => Some(Action::Cut),
                 Event::Paste(_) | Event::PasteImage(_) => Some(Action::Paste),
                 _ => None,
-            });
-            if clipboard.is_some() {
-                return clipboard;
+            })
+        });
+        if clipboard.is_some() {
+            return clipboard;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let free = focused.is_none_or(|id| self.timeline.owns(id));
+        let gesture = ctx.input_mut(|input| self.keys.pressed(input, free))?;
+        match gesture {
+            // Sans attendre que le reste de la fenêtre soit dessiné.
+            Gesture::Play => self.toggle_playback(status.playing),
+            Gesture::Tap if self.recording.is_none() => self.tap_tempo(ctx, status.playhead),
+            Gesture::Tap => {}
+            _ => return Some(Action::of(gesture)),
+        }
+        None
+    }
+
+    /// Gestes du clavier qui n'ont pas de bouton à eux.
+    fn perform(&mut self, ctx: &Context, gesture: Gesture, playhead: f64) {
+        let project = &mut self.document.project;
+        let map = project.tempo_map();
+        let current = self.timeline.current(project);
+        match gesture {
+            Gesture::Stop => self.stop(),
+            Gesture::BeatBack => {
+                // Un peu avant la tête de lecture : deux appuis reculent de deux temps.
+                let (beat, _) = map.around(map.quarters((playhead - 0.05).max(0.0)), 0.0);
+                self.seek(map.seconds(beat).max(0.0));
             }
-            SHORTCUTS
-                .iter()
-                .find(|(modifiers, key, _)| input.consume_key(*modifiers, *key))
-                .map(|(_, _, action)| *action)
-        })
+            Gesture::BeatForward => {
+                let (_, beat) = map.around(map.quarters(playhead + 1.0e-3), 0.0);
+                self.seek(map.seconds(beat));
+            }
+            Gesture::BarBack => self.seek(map.bar_before((playhead - 0.05).max(0.0))),
+            Gesture::BarForward => self.seek(map.bar_after(playhead + 1.0e-3)),
+            Gesture::CountIn => self.count_in = !self.count_in,
+            Gesture::Monitor => self.monitoring = !self.monitoring,
+            Gesture::TrackUp => self.timeline.step_track(project, false),
+            Gesture::TrackDown => self.timeline.step_track(project, true),
+            Gesture::PreviousClip | Gesture::NextClip => {
+                let forward = gesture == Gesture::NextClip;
+                if let Some(time) = self.timeline.step_clip(project, forward) {
+                    self.seek(time);
+                }
+            }
+            Gesture::OpenClip => self.timeline.open_selected(project),
+            Gesture::ClipEarlier => self.timeline.nudge(project, -1),
+            Gesture::ClipLater => self.timeline.nudge(project, 1),
+            Gesture::ClipUp => self.timeline.change_track(project, false),
+            Gesture::ClipDown => self.timeline.change_track(project, true),
+            Gesture::Import => self.import(ctx),
+            Gesture::ZoomIn => self.timeline.zoom(ZOOM_STEP),
+            Gesture::ZoomOut => self.timeline.zoom(1.0 / ZOOM_STEP),
+            Gesture::Fit => self.timeline.fit(project.end()),
+            Gesture::Menu => {
+                let focused = ctx.memory(|memory| memory.focused());
+                let place = focused.and_then(|id| ctx.read_response(id));
+                self.menu_press = place.map(|place| (place.rect.center(), false));
+            }
+            _ => {
+                let Some(index) = current else {
+                    self.notice = Some(Notice::Info(
+                        tr!("Il n'y a pas encore de piste.", "There is no track yet.").to_owned(),
+                    ));
+                    return;
+                };
+                let track = &mut project.tracks[index];
+                match gesture {
+                    Gesture::Arm => {
+                        let armed = self.timeline.armed.contains(&index);
+                        self.timeline.arm(project, index, !armed);
+                    }
+                    Gesture::Mute => track.muted = !track.muted,
+                    Gesture::Solo => track.soloed = !track.soloed,
+                    Gesture::Louder => {
+                        track.gain_db =
+                            (track.gain_db.max(GAIN_FLOOR_DB) + 1.0).min(GAIN_CEILING_DB);
+                    }
+                    Gesture::Softer => {
+                        track.gain_db = (track.gain_db - 1.0).max(GAIN_FLOOR_DB);
+                    }
+                    Gesture::Effects => {
+                        let strip = Strip::Track(index);
+                        self.editing = (self.editing != Some(strip)).then_some(strip);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn import(&mut self, ctx: &Context) {
+        if self.session.is_none() {
+            return;
+        }
+        let dialog = rfd::FileDialog::new().add_filter(
+            tr!("Audio et MIDI", "Audio and MIDI"),
+            &[&AUDIO_EXTENSIONS[..], &MIDI_EXTENSIONS].concat(),
+        );
+        if let Some(paths) = dialog.pick_files() {
+            self.receive_files(ctx, paths);
+        }
     }
 
     /// Fige une étape d'annulation et recopie le projet vers le moteur.
@@ -3186,8 +3833,8 @@ impl App {
             self.plugins.write_states(&mut self.document.project, false);
             let thawed = self.document.commit();
             if !thawed.is_empty() {
-                self.notice = Some(Notice::Info(format!(
-                    "Modifié, donc dégelé : {}",
+                self.notice = Some(Notice::Info(trf!(
+                    "Modifié, donc dégelé : {}", "Modified, so unfrozen: {}";
                     thawed.join(", ")
                 )));
             }
@@ -3277,7 +3924,31 @@ impl eframe::App for App {
         }
     }
 
+    /// Le menu demandé au clavier s'ouvre comme par un clic droit, appuyé puis relâché.
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        let Some((pos, held)) = self.menu_press.take() else {
+            return;
+        };
+        input.events.push(Event::PointerMoved(pos));
+        input.events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Secondary,
+            pressed: !held,
+            modifiers: Modifiers::NONE,
+        });
+        if !held {
+            self.menu_press = Some((pos, true));
+        }
+        ctx.request_repaint();
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         if self.session.is_some() {
             let errors = self.media.poll(&ctx);
@@ -3304,7 +3975,10 @@ impl eframe::App for App {
         });
         if !dropped.is_empty() {
             if self.recording.is_some() {
-                self.fail("Arrêtez d'abord l'enregistrement.");
+                self.fail(tr!(
+                    "Arrêtez d'abord l'enregistrement.",
+                    "Stop recording first."
+                ));
             } else {
                 let others = self.drop_on_kit(cursor::position(&ctx), dropped);
                 self.receive_files(&ctx, others);
@@ -3381,13 +4055,20 @@ impl eframe::App for App {
                 if self.document.project.tracks.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.35);
-                        ui.weak(
-                            "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire des notes : Édition, Nouvelle piste MIDI ou Nouvelle boîte à rythme.",
-                        );
+                        ui.weak(tr!(
+                            "Ajoutez ou déposez des fichiers WAV, MP3, FLAC ou MIDI. Pour écrire \
+                             des notes : Édition, Nouvelle piste MIDI ou Nouvelle boîte à rythme.",
+                            "Add or drop WAV, MP3, FLAC or MIDI files. To write notes: Edit, New \
+                             MIDI track or New drum machine."
+                        ));
                         ui.add_space(16.0);
-                        ui.weak("Ou partez d'un modèle :");
+                        ui.weak(tr!("Ou partez d'un modèle :", "Or start from a template:"));
                         ui.add_space(4.0);
                         started = self.templates.project_buttons(ui);
+                        ui.add_space(16.0);
+                        if ui.button(tr!("Premiers pas…", "First steps…")).clicked() {
+                            self.help.first_steps();
+                        }
                     });
                     return None;
                 }
@@ -3505,7 +4186,10 @@ impl eframe::App for App {
         if self.plugins.write_favorites(&mut self.settings)
             && let Err(error) = self.settings.save()
         {
-            self.fail(format!("Favoris non mémorisés : {error}."));
+            self.fail(trf!(
+                "Favoris non mémorisés : {error}.",
+                "Favourites not saved: {error}."
+            ));
         }
         self.show_audio_panel(&ctx);
         self.show_tuner(&ctx);
@@ -3516,6 +4200,20 @@ impl eframe::App for App {
             self.load.show(&ctx, project, &session.engine);
         }
         self.show_about(&ctx);
+        self.help.show(&ctx, &self.keys);
+        let settings = &mut self.settings;
+        if self.preferences.show(
+            &ctx,
+            &mut settings.look,
+            &mut self.keys,
+            &mut settings.shortcuts,
+        ) && let Err(error) = settings.save()
+        {
+            self.fail(trf!(
+                "Réglages non mémorisés : {error}.",
+                "Settings not saved: {error}."
+            ));
+        }
         self.show_export(&ctx);
         if let Some(told) = self.templates.show(&ctx) {
             self.notice = Some(match told {
@@ -3556,9 +4254,9 @@ impl eframe::App for App {
 
 fn channels_text(channels: std::ops::Range<usize>) -> String {
     if channels.len() == 1 {
-        format!("canal {}", channels.end)
+        trf!("canal {}", "channel {}"; channels.end)
     } else {
-        format!("canaux {} et {}", channels.start + 1, channels.end)
+        trf!("canaux {} et {}", "channels {} and {}"; channels.start + 1, channels.end)
     }
 }
 

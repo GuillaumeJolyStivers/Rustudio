@@ -1,5 +1,6 @@
 //! Égaliseur dessiné : sa courbe, ses bandes à tirer, et le spectre de ce qui en sort.
 
+use daw_core::{tr, trf};
 use std::sync::Arc;
 
 use daw_core::effects::{
@@ -14,6 +15,7 @@ use realfft::{RealFftPlanner, RealToComplex};
 
 use crate::automation::{Automation, Target};
 use crate::effects::effect_slider;
+use crate::names::region;
 
 const HEIGHT: f32 = 170.0;
 const POINTS: usize = 160;
@@ -236,14 +238,14 @@ impl EqView {
                     self.band = index;
                 }
             }
-            ui.weak("molette : finesse");
+            ui.weak(tr!("molette : finesse", "wheel: sharpness"));
         });
         let index = self.band;
         let band = &mut eq.bands[index];
         let usual = EqSettings::default().bands[index];
         let param = |param| EffectParam::Band(index as u8, param);
         Grid::new(("eq", index)).num_columns(2).show(ui, |ui| {
-            ui.checkbox(&mut band.enabled, format!("Bande {}", index + 1));
+            ui.checkbox(&mut band.enabled, trf!("Bande {}", "Band {}"; index + 1));
             ComboBox::from_id_salt("band kind")
                 .selected_text(kind_name(band.kind))
                 .show_ui(ui, |ui| {
@@ -286,6 +288,11 @@ impl EqView {
     ) {
         let size = vec2(ui.available_width(), HEIGHT);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        region(
+            &response,
+            tr!("Courbe de l'égaliseur", "Equalizer curve"),
+            "",
+        );
         let scales = Scales(rect);
         self.interact(ui, &response, scales, eq, driven);
 
@@ -405,8 +412,8 @@ impl EqView {
                 ui.ctx().request_repaint_after(pause);
             }
             let band = &eq.bands[index];
-            response.clone().on_hover_text_at_pointer(format!(
-                "{} : {:.0} Hz",
+            response.clone().on_hover_text_at_pointer(trf!(
+                "{} : {:.0} Hz", "{}: {:.0} Hz";
                 kind_name(band.kind),
                 band.hz
             ));
@@ -416,12 +423,12 @@ impl EqView {
 
 fn kind_name(kind: BandKind) -> &'static str {
     match kind {
-        BandKind::LowCut => "Coupe-bas",
-        BandKind::LowShelf => "Plateau grave",
-        BandKind::Bell => "Cloche",
-        BandKind::Notch => "Réjection",
-        BandKind::HighShelf => "Plateau aigu",
-        BandKind::HighCut => "Coupe-haut",
+        BandKind::LowCut => tr!("Coupe-bas", "Low cut"),
+        BandKind::LowShelf => tr!("Plateau grave", "Low shelf"),
+        BandKind::Bell => tr!("Cloche", "Bell"),
+        BandKind::Notch => tr!("Réjection", "Notch"),
+        BandKind::HighShelf => tr!("Plateau aigu", "High shelf"),
+        BandKind::HighCut => tr!("Coupe-haut", "High cut"),
     }
 }
 
@@ -432,8 +439,8 @@ fn frequency(band: &mut EqBand) -> Slider<'_> {
         .logarithmic(true)
         .custom_formatter(move |hz, _| match kind {
             // Au bout de la plage, ces filtres ne retirent rien.
-            BandKind::LowCut if hz <= f64::from(low) => "coupé".to_owned(),
-            BandKind::HighCut if hz >= f64::from(high) => "coupé".to_owned(),
+            BandKind::LowCut if hz <= f64::from(low) => tr!("coupé", "off").to_owned(),
+            BandKind::HighCut if hz >= f64::from(high) => tr!("coupé", "off").to_owned(),
             _ => format!("{hz:.0} Hz"),
         })
 }

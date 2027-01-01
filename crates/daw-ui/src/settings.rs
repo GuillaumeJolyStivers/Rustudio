@@ -1,5 +1,6 @@
 //! Réglages propres à cet ordinateur, hors des projets.
 
+use daw_core::tr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::export::ExportChoice;
+use crate::preferences::Look;
 use crate::project::write_atomic;
+use crate::shortcuts::Changes;
 use crate::updates::UpdateChoice;
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -35,6 +38,12 @@ pub struct Settings {
     pub export: ExportChoice,
     #[serde(default)]
     pub updates: UpdateChoice,
+    /// Langue, thème et taille.
+    #[serde(default)]
+    pub look: Look,
+    /// Raccourcis changés.
+    #[serde(default)]
+    pub shortcuts: Changes,
     /// Sorties MIDI qui reçoivent l'horloge.
     #[serde(default)]
     pub midi_clocks: Vec<String>,
@@ -52,7 +61,10 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = file().ok_or("dossier des réglages introuvable")?;
+        let path = file().ok_or(tr!(
+            "dossier des réglages introuvable",
+            "settings folder not found"
+        ))?;
         self.write(&path)
     }
 
@@ -145,6 +157,11 @@ pub fn update_folder() -> Option<PathBuf> {
 }
 
 fn folder() -> Option<PathBuf> {
+    // Les essais ne lisent ni n'écrivent les réglages de l'utilisateur.
+    if cfg!(test) {
+        let name = format!("rustudio-essais-{}", std::process::id());
+        return Some(std::env::temp_dir().join(name));
+    }
     let variable = |name| std::env::var_os(name).map(PathBuf::from);
     let folder = if cfg!(windows) {
         variable("APPDATA")

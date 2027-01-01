@@ -1,25 +1,35 @@
 //! Boîte à rythme : un même motif montré en grille ou en cercle.
 
+use daw_core::lang::percent_sign;
+use daw_core::{lang::Text, tr, trf};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use daw_core::synth::MAX_PITCH;
 use eframe::egui::{
-    Align, Align2, Button, Color32, ComboBox, CornerRadius, DragValue, FontId, Layout, Painter,
-    Pos2, Rect, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Button, Color32, ComboBox, CornerRadius, DragValue, FontId, Key, Layout,
+    Painter, Pos2, Rect, ScrollArea, Sense, Slider, Stroke, StrokeKind, TextEdit, Ui, UiBuilder,
+    pos2, vec2,
 };
 
 use crate::folders::rank_color;
 use crate::kit::{Kit, key_control, key_name};
+use crate::names::{Says, keep_arrows, named, region};
 use crate::project::Project;
 use crate::rhythm::{
     DIVISIONS, Hit, Line, MAX_LINES, MAX_PATTERNS, MAX_ROLLS, MAX_STEPS, MAX_SWING, MIN_STRENGTH,
     Pattern,
 };
 
-pub const HELP: &str = "Clic ou glisser : poser ou retirer des frappes. Clic droit : effacer. \
-                        Force, Chance, Roulement : glisser vers le haut ou le bas sur une \
-                        frappe. Tourner : glisser pour décaler toute la ligne. Allonger le clip \
-                        sur la timeline répète le motif.";
+pub const HELP: Text = Text(
+    "Clic ou glisser : poser ou retirer des frappes. Clic droit : \
+     effacer. Force, Chance, Roulement : glisser vers le haut ou le bas \
+     sur une frappe. Tourner : glisser pour décaler toute la ligne. \
+     Allonger le clip sur la timeline répète le motif.",
+    "Click or drag: add or remove hits. Right-click: erase. Strength, \
+     Chance, Roll: drag up or down on a hit. Rotate: drag to shift the \
+     whole line. Making the clip longer on the timeline repeats the \
+     pattern.",
+);
 
 const LIST_WIDTH: f32 = 284.0;
 const NAME_WIDTH: f32 = 126.0;
@@ -46,16 +56,38 @@ enum Tool {
 }
 
 impl Tool {
-    const ALL: [(Self, &str, &str); 5] = [
-        (Self::Place, "Frappes", "Poser ou retirer des frappes"),
-        (Self::Strength, "Force", "Glisser sur une frappe"),
+    const ALL: [(Self, Text, Text); 5] = [
+        (
+            Self::Place,
+            Text("Frappes", "Hits"),
+            Text("Poser ou retirer des frappes", "Add or remove hits"),
+        ),
+        (
+            Self::Strength,
+            Text("Force", "Strength"),
+            Text("Glisser sur une frappe", "Drag on a hit"),
+        ),
         (
             Self::Chance,
-            "Chance",
-            "Probabilité qu'une frappe soit jouée",
+            Text::same("Chance"),
+            Text(
+                "Probabilité qu'une frappe soit jouée",
+                "Probability that a hit is played",
+            ),
         ),
-        (Self::Roll, "Roulement", "Coups répartis dans un pas"),
-        (Self::Turn, "Tourner", "Décaler toute la ligne ou l'anneau"),
+        (
+            Self::Roll,
+            Text("Roulement", "Roll"),
+            Text("Coups répartis dans un pas", "Hits spread within one step"),
+        ),
+        (
+            Self::Turn,
+            Text("Tourner", "Rotate"),
+            Text(
+                "Décaler toute la ligne ou l'anneau",
+                "Shift the whole line or ring",
+            ),
+        ),
     ];
 }
 
@@ -232,6 +264,10 @@ pub struct Drums {
     tool: Tool,
     /// Ligne choisie.
     line: usize,
+    /// Pas choisi au clavier.
+    step: usize,
+    /// Les pas prendront le focus dès qu'ils seront dessinés.
+    pub focus: bool,
     gesture: Option<Gesture>,
     /// Souris à l'image précédente, pendant un geste.
     last: Pos2,
@@ -245,6 +281,8 @@ impl Default for Drums {
             circle: false,
             tool: Tool::Place,
             line: 0,
+            step: 0,
+            focus: false,
             gesture: None,
             last: Pos2::ZERO,
             rows: Vec::new(),
@@ -277,26 +315,26 @@ impl Drums {
         // Un motif supprimé ne se règle plus.
         let pattern = patterns.find(|pattern| pattern.id == link)?;
         ui.horizontal(|ui| {
-            ui.label("Vue");
-            ui.selectable_value(&mut self.circle, false, "Grille");
-            ui.selectable_value(&mut self.circle, true, "Cercle");
+            ui.label(tr!("Vue", "View"));
+            ui.selectable_value(&mut self.circle, false, tr!("Grille", "Grid"));
+            ui.selectable_value(&mut self.circle, true, tr!("Cercle", "Circle"));
         });
         ui.horizontal_wrapped(|ui| {
             for (tool, name, help) in Tool::ALL {
-                ui.selectable_value(&mut self.tool, tool, name)
-                    .on_hover_text(help);
+                ui.selectable_value(&mut self.tool, tool, name.get())
+                    .on_hover_text(help.get());
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Pas");
+            ui.label(tr!("Pas", "Step"));
             let mut names = DIVISIONS.iter();
             let name = names.find(|(division, _)| *division == pattern.division);
             ComboBox::from_id_salt("division")
-                .selected_text(name.map_or("", |(_, name)| *name))
+                .selected_text(name.map_or("", |(_, name)| name.get()))
                 .width(90.0)
                 .show_ui(ui, |ui| {
                     for (division, name) in DIVISIONS {
-                        ui.selectable_value(&mut pattern.division, division, name);
+                        ui.selectable_value(&mut pattern.division, division, name.get());
                     }
                 });
         });
@@ -306,8 +344,11 @@ impl Drums {
         });
         if pattern.has_chance()
             && ui
-                .button("Autre tirage")
-                .on_hover_text("Rejoue les dés des frappes incertaines, partout où passe ce motif")
+                .button(tr!("Autre tirage", "Another draw"))
+                .on_hover_text(tr!(
+                    "Rejoue les dés des frappes incertaines, partout où passe ce motif",
+                    "Rolls the dice again for uncertain hits, everywhere this pattern plays"
+                ))
                 .clicked()
         {
             pattern.seed = pattern.seed.wrapping_add(1);
@@ -342,8 +383,15 @@ impl Drums {
             let mut wanted = bars;
             let drag = DragValue::new(&mut wanted).range(1..=999).speed(0.05);
             let changed = ui
-                .add(drag.suffix(if bars > 1 { " mesures" } else { " mesure" }))
-                .on_hover_text("Longueur du clip : le motif s'y répète")
+                .add(drag.suffix(if bars > 1 {
+                    tr!(" mesures", " bars")
+                } else {
+                    tr!(" mesure", " bar")
+                }))
+                .on_hover_text(tr!(
+                    "Longueur du clip : le motif s'y répète",
+                    "Length of the clip: the pattern repeats in it"
+                ))
                 .changed();
             if changed && wanted != bars {
                 project.set_bars(clip, wanted);
@@ -353,22 +401,27 @@ impl Drums {
                     if ui
                         .add_enabled(
                             cycle != bars,
-                            Button::new(format!("Cycle : {cycle}")).small(),
+                            Button::new(trf!("Cycle : {cycle}", "Cycle: {cycle}")).small(),
                         )
-                        .on_hover_text(
-                            "Mesures avant que toutes les lignes repartent ensemble : \
-                             donne cette longueur au clip",
-                        )
+                        .on_hover_text(tr!(
+                            "Mesures avant que toutes les lignes repartent ensemble : donne cette \
+                             longueur au clip",
+                            "Bars before all the lines start together again: gives the clip this \
+                             length"
+                        ))
                         .clicked()
                     {
                         project.set_bars(clip, cycle);
                     }
                 }
                 None => {
-                    ui.weak("Cycle très long").on_hover_text(
-                        "Les lignes ne repartent pas ensemble avant 64 mesures : le motif \
-                         s'arrête où finit le clip",
-                    );
+                    ui.weak(tr!("Cycle très long", "Very long cycle"))
+                        .on_hover_text(tr!(
+                            "Les lignes ne repartent pas ensemble avant 64 mesures : le motif \
+                             s'arrête où finit le clip",
+                            "The lines do not start together again before 64 bars: the pattern \
+                             stops where the clip ends"
+                        ));
                 }
             }
         });
@@ -376,16 +429,25 @@ impl Drums {
         ui.horizontal(|ui| {
             let free = project.is_free_after(clip);
             if ui
-                .add_enabled(free, Button::new("Poser à la suite"))
-                .on_hover_text("Un autre clip de ce motif, juste après celui-ci")
-                .on_disabled_hover_text("Un clip occupe déjà la suite")
+                .add_enabled(free, Button::new(tr!("Poser à la suite", "Add after")))
+                .on_hover_text(tr!(
+                    "Un autre clip de ce motif, juste après celui-ci",
+                    "Another clip of this pattern, right after this one"
+                ))
+                .on_disabled_hover_text(tr!(
+                    "Un clip occupe déjà la suite",
+                    "A clip is already there"
+                ))
                 .clicked()
             {
                 opened = project.add_pattern_clip(track, link, end, length);
             }
             if ui
-                .button("En notes")
-                .on_hover_text("Détache ce clip du motif, pour retoucher ses notes une à une")
+                .button(tr!("En notes", "To notes"))
+                .on_hover_text(tr!(
+                    "Détache ce clip du motif, pour retoucher ses notes une à une",
+                    "Detaches this clip from the pattern, to edit its notes one by one"
+                ))
                 .clicked()
                 && let Some(clip) = project.clip_mut(clip)
             {
@@ -407,9 +469,9 @@ impl Drums {
             return;
         };
         ui.horizontal(|ui| {
-            ui.label("Motif");
+            ui.label(tr!("Motif", "Pattern"));
             let shown = track.pattern(link).map_or("", |p| p.name.as_str());
-            ComboBox::from_id_salt("pattern")
+            let list = ComboBox::from_id_salt("pattern")
                 .selected_text(shown)
                 .width(60.0)
                 .truncate()
@@ -418,17 +480,21 @@ impl Drums {
                         ui.selectable_value(&mut link, pattern.id, &pattern.name);
                     }
                 });
+            named(&list.response, tr!("Motif", "Pattern"));
             if let Some(pattern) = track.patterns.iter_mut().find(|p| p.id == link) {
                 ui.add(TextEdit::singleline(&mut pattern.name).desired_width(80.0))
-                    .on_hover_text("Nom du motif");
+                    .on_hover_text(tr!("Nom du motif", "Name of the pattern"));
             }
         });
         let mut added = None;
         ui.horizontal(|ui| {
             let has_room = track.patterns.len() < MAX_PATTERNS;
             if ui
-                .add_enabled(has_room, Button::new("Nouveau").small())
-                .on_hover_text("Un motif vide pour ce clip ; les autres clips gardent le leur")
+                .add_enabled(has_room, Button::new(tr!("Nouveau", "New")).small())
+                .on_hover_text(tr!(
+                    "Un motif vide pour ce clip ; les autres clips gardent le leur",
+                    "An empty pattern for this clip; the other clips keep theirs"
+                ))
                 .clicked()
             {
                 let mut pattern = Pattern::new(track.pattern_name(), track.kit.as_ref());
@@ -442,16 +508,22 @@ impl Drums {
                 added = Some(pattern);
             }
             if ui
-                .add_enabled(has_room, Button::new("Variante").small())
-                .on_hover_text("Une copie du motif pour ce clip, à changer sans toucher l'autre")
+                .add_enabled(has_room, Button::new(tr!("Variante", "Variation")).small())
+                .on_hover_text(tr!(
+                    "Une copie du motif pour ce clip, à changer sans toucher l'autre",
+                    "A copy of the pattern for this clip, to change without touching the other"
+                ))
                 .clicked()
             {
                 let name = track.pattern_name();
                 added = track.pattern(link).map(|pattern| pattern.copied(name));
             }
             if ui
-                .small_button("Supprimer")
-                .on_hover_text("Les clips de ce motif gardent leurs notes")
+                .small_button(tr!("Supprimer", "Delete"))
+                .on_hover_text(tr!(
+                    "Les clips de ce motif gardent leurs notes",
+                    "Clips of this pattern keep their notes"
+                ))
                 .clicked()
             {
                 track.patterns.retain(|pattern| pattern.id != link);
@@ -536,9 +608,9 @@ impl Drums {
                 ui.visuals().weak_text_color(),
             );
         };
-        title(14.0, "Son");
-        title(NAME_WIDTH + 24.0, "Pas");
-        title(NAME_WIDTH + 64.0, "Frappes");
+        title(14.0, tr!("Son", "Sound"));
+        title(NAME_WIDTH + 24.0, tr!("Pas", "Steps"));
+        title(NAME_WIDTH + 64.0, tr!("Frappes", "Hits"));
         let row = |index: usize| {
             let top = area.top() + HEADER_HEIGHT + index as f32 * ROW_HEIGHT;
             let corner = pos2(area.left(), top);
@@ -572,7 +644,10 @@ impl Drums {
                 let drag = DragValue::new(&mut length).range(1..=MAX_STEPS).speed(0.1);
                 if ui
                     .add_sized(vec2(34.0, 18.0), drag)
-                    .on_hover_text("Pas avant que cette ligne recommence")
+                    .on_hover_text(tr!(
+                        "Pas avant que cette ligne recommence",
+                        "Steps before this line starts again"
+                    ))
                     .changed()
                 {
                     line.resize(length);
@@ -581,14 +656,17 @@ impl Drums {
                 let drag = DragValue::new(&mut count).range(0..=line.len()).speed(0.05);
                 if ui
                     .add_sized(vec2(34.0, 18.0), drag)
-                    .on_hover_text("Répartit ce nombre de frappes le plus régulièrement possible")
+                    .on_hover_text(tr!(
+                        "Répartit ce nombre de frappes le plus régulièrement possible",
+                        "Spreads this number of hits as evenly as possible"
+                    ))
                     .changed()
                 {
                     line.spread(count);
                 }
                 if ui
                     .small_button("×")
-                    .on_hover_text("Retirer cette ligne")
+                    .says(tr!("Retirer cette ligne", "Remove this line"))
                     .clicked()
                 {
                     removed = Some(index);
@@ -602,7 +680,7 @@ impl Drums {
         ui.scope_builder(in_row(row(pattern.lines.len())), |ui| {
             ui.add_enabled_ui(pattern.lines.len() < MAX_LINES, |ui| match kit {
                 Some(kit) => {
-                    ui.menu_button("Ajouter un son", |ui| {
+                    ui.menu_button(tr!("Ajouter un son", "Add a sound"), |ui| {
                         ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                             if let Some(key) = sound_menu(ui, kit, None) {
                                 pattern.lines.push(Line::new(key));
@@ -612,7 +690,7 @@ impl Drums {
                     });
                 }
                 None => {
-                    if ui.button("Ajouter une ligne").clicked() {
+                    if ui.button(tr!("Ajouter une ligne", "Add a line")).clicked() {
                         let last = pattern.lines.last().map_or(36, |line| line.key + 1);
                         pattern.lines.push(Line::new(last.min(MAX_PITCH)));
                     }
@@ -634,6 +712,20 @@ impl Drums {
     ) -> Option<u8> {
         let response = ui.interact(area, ui.scope_id().with("steps"), Sense::click_and_drag());
         let count = pattern.lines.len();
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        }
+        let typing = response.has_focus() && ui.is_enabled() && count > 0;
+        let mut heard = None;
+        if typing {
+            keep_arrows(&response);
+            heard = self.step_keys(ui, &mut pattern.lines);
+        }
+        region(
+            &response,
+            tr!("Pas du motif", "Steps of the pattern"),
+            &self.spoken(pattern),
+        );
         let (at, origin, primary, secondary, down) = ui.input(|input| {
             let pointer = &input.pointer;
             (
@@ -655,13 +747,23 @@ impl Drums {
                 self.gesture = self.begin(view, start, &pattern.lines[index], secondary);
             }
         }
-        let mut heard = None;
         if let (Some(gesture), Some(at)) = (&self.gesture, at) {
             heard = follow(gesture, view, (self.last, at), &mut pattern.lines);
             self.last = at;
         }
         let painter = ui.painter_at(area);
         self.paint(ui, &painter, view, pattern);
+        if typing && let Some(line) = pattern.lines.get(self.line) {
+            let from = self.step as f32;
+            let place = Span {
+                index: self.line,
+                length: line.len(),
+                from,
+                to: from + 1.0,
+            };
+            let color = ui.visuals().strong_text_color();
+            view.fill(&painter, &place, 0.15, color);
+        }
         if let Some(elapsed) = elapsed {
             for (index, line) in pattern.lines.iter().enumerate() {
                 let place = (elapsed % line.len() as f64) as f32;
@@ -673,6 +775,42 @@ impl Drums {
             self.gesture = None;
         }
         heard
+    }
+
+    /// Flèches : pas et ligne. Entrée pose ou retire une frappe.
+    fn step_keys(&mut self, ui: &Ui, lines: &mut [Line]) -> Option<u8> {
+        let (across, down, enter) = ui.input(|input| {
+            let pressed = |key| input.num_presses(key) as isize;
+            (
+                pressed(Key::ArrowRight) - pressed(Key::ArrowLeft),
+                pressed(Key::ArrowDown) - pressed(Key::ArrowUp),
+                input.key_pressed(Key::Enter),
+            )
+        });
+        self.line = self.line.saturating_add_signed(down).min(lines.len() - 1);
+        let line = &mut lines[self.line];
+        self.step = self.step.saturating_add_signed(across).min(line.len() - 1);
+        if !enter {
+            return None;
+        }
+        let empty = line.steps()[self.step].is_none();
+        line.steps_mut()[self.step] = empty.then(Hit::default);
+        empty.then_some(line.key)
+    }
+
+    fn spoken(&self, pattern: &Pattern) -> String {
+        let Some(line) = pattern.lines.get(self.line) else {
+            return String::new();
+        };
+        let (rank, step, count) = (self.line + 1, self.step + 1, line.len());
+        let played = match line.steps().get(self.step) {
+            Some(Some(_)) => tr!("joué", "played"),
+            _ => tr!("vide", "empty"),
+        };
+        trf!(
+            "Ligne {rank}, pas {step} sur {count}, {played}",
+            "Line {rank}, step {step} of {count}, {played}"
+        )
     }
 
     fn begin(&self, view: View, at: Pos2, line: &Line, erase: bool) -> Option<Gesture> {
@@ -743,9 +881,9 @@ impl Drums {
             return;
         };
         let text = match self.tool {
-            Tool::Strength => format!("Force {:.0} %", hit.strength * 100.0),
-            Tool::Chance => format!("Chance {:.0} %", hit.chance * 100.0),
-            Tool::Roll => format!("{} coup(s)", hit.rolls),
+            Tool::Strength => trf!("Force {:.0} %", "Strength {:.0}%"; hit.strength * 100.0),
+            Tool::Chance => trf!("Chance {:.0} %", "Chance {:.0}%"; hit.chance * 100.0),
+            Tool::Roll => trf!("{} coup(s)", "{} hit(s)"; hit.rolls),
             Tool::Place | Tool::Turn => return,
         };
         let visuals = ui.visuals();
@@ -847,13 +985,16 @@ fn sound_menu(ui: &mut Ui, kit: &Kit, shown: Option<u8>) -> Option<u8> {
 /// Son joué par la ligne choisie.
 fn line_sound(ui: &mut Ui, line: &mut Line, kit: Option<&Kit>) {
     ui.horizontal(|ui| {
-        ui.label("Ligne");
+        ui.label(tr!("Ligne", "Line"));
         let Some(kit) = kit else {
             ui.add(key_control(&mut line.key, 0..=MAX_PITCH))
-                .on_hover_text("Touche jouée par la ligne choisie");
+                .on_hover_text(tr!(
+                    "Touche jouée par la ligne choisie",
+                    "Key played by the selected line"
+                ));
             return;
         };
-        ComboBox::from_id_salt("sound")
+        let list = ComboBox::from_id_salt("sound")
             .selected_text(line_name(line.key, Some(kit)))
             .width(140.0)
             .truncate()
@@ -863,7 +1004,11 @@ fn line_sound(ui: &mut Ui, line: &mut Line, kit: Option<&Kit>) {
                 }
             })
             .response
-            .on_hover_text("Son joué par la ligne choisie");
+            .on_hover_text(tr!(
+                "Son joué par la ligne choisie",
+                "Sound played by the selected line"
+            ));
+        named(&list, tr!("Son de la ligne", "Sound of the line"));
     });
 }
 
@@ -875,10 +1020,11 @@ pub fn swing_slider(ui: &mut Ui, swing: &mut f32, enabled: bool) {
     let mut percent = 50.0 + *swing * 50.0;
     let slider = Slider::new(&mut percent, 50.0..=50.0 + MAX_SWING * 50.0)
         .fixed_decimals(0)
-        .suffix(" %");
-    let slider = ui
-        .add_enabled(enabled, slider)
-        .on_hover_text("Retarde un pas sur deux : 50 % droit, 67 % ternaire");
+        .suffix(percent_sign());
+    let slider = ui.add_enabled(enabled, slider).on_hover_text(tr!(
+        "Retarde un pas sur deux : 50 % droit, 67 % ternaire",
+        "Delays every other step: 50% straight, 67% triplet feel"
+    ));
     if slider.changed() {
         *swing = (percent - 50.0) / 50.0;
     }

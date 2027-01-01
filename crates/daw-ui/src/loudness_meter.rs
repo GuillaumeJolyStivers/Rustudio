@@ -1,7 +1,9 @@
 //! Niveau perçu de la sortie, en LUFS.
 
+use crate::names::region;
 use daw_core::LoudnessHistory;
 use daw_core::dsp::gain_to_db;
+use daw_core::tr;
 use eframe::egui::{Sense, Ui, Widget};
 
 #[derive(Default)]
@@ -58,34 +60,57 @@ impl LoudnessMeter {
 
     pub fn show(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.weak("LUFS").on_hover_text(
-                "Niveau perçu à la sortie, métronome compris. L'export mesure de la même façon.",
-            );
+            ui.weak("LUFS").on_hover_text(tr!(
+                "Niveau perçu à la sortie, métronome compris. L'export mesure de la \
+                 même façon.",
+                "Perceived level at the output, metronome included. Exports are \
+                 measured the same way."
+            ));
             for (label, level, hint) in [
-                ("instant", self.recent.momentary(), "0,4 dernière seconde"),
-                ("court", self.recent.short_term(), "3 dernières secondes"),
+                (
+                    tr!("instant", "now"),
+                    self.recent.momentary(),
+                    tr!("0,4 dernière seconde", "last 0.4 seconds"),
+                ),
+                (
+                    tr!("court", "short"),
+                    self.recent.short_term(),
+                    tr!("3 dernières secondes", "last 3 seconds"),
+                ),
             ] {
                 ui.weak(label).on_hover_text(hint);
                 ui.monospace(text(level)).on_hover_text(hint);
             }
-            ui.weak("morceau");
+            ui.weak(tr!("morceau", "song"));
             let reading = eframe::egui::Label::new(
                 eframe::egui::RichText::new(text(self.integrated))
                     .monospace()
                     .strong(),
             );
-            let hint = "Depuis le dernier départ, passages silencieux exclus. Clic : recommencer";
-            if reading
-                .sense(Sense::click())
-                .ui(ui)
-                .on_hover_text(hint)
-                .clicked()
-            {
+            let hint = tr!(
+                "Depuis le dernier départ, passages silencieux exclus. Clic : recommencer",
+                "Since playback last started, silent passages excluded. Click: start again"
+            );
+            let reading = reading.sense(Sense::click()).ui(ui).on_hover_text(hint);
+            let value = self
+                .integrated
+                .map_or(String::new(), |level| format!("{level:.1}"));
+            region(
+                &reading,
+                tr!("Niveau du morceau", "Loudness of the song"),
+                &value,
+            );
+            if reading.clicked() {
                 self.restart();
             }
             let peak = gain_to_db(self.true_peak);
-            let hint = "Crête entre les échantillons, depuis le dernier départ. Au-dessus de -1 dB, un fichier compressé peut saturer à l'écoute.";
-            ui.weak("crête vraie").on_hover_text(hint);
+            let hint = tr!(
+                "Crête entre les échantillons, depuis le dernier départ. Au-dessus de \
+                 -1 dB, un fichier compressé peut saturer à l'écoute.",
+                "Peak between samples, since playback last started. Above -1 dB, a \
+                 compressed file may clip when played."
+            );
+            ui.weak(tr!("crête vraie", "true peak")).on_hover_text(hint);
             let shown = (self.true_peak > 0.0).then_some(f64::from(peak));
             let reading = eframe::egui::RichText::new(text(shown)).monospace();
             ui.label(if peak > 0.0 {

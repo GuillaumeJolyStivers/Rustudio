@@ -1,8 +1,10 @@
 [Desktop Entry]
 Type=Application
 Name=Rustudio
-GenericName=Station de travail audio
-Comment=Enregistrer, composer et mixer de la musique
+GenericName=Digital audio workstation
+GenericName[fr]=Station de travail audio
+Comment=Record, compose and mix music
+Comment[fr]=Enregistrer, composer et mixer de la musique
 Exec=rustudio %F
 Icon=rustudio
 Terminal=false

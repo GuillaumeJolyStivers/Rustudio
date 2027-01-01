@@ -4,6 +4,7 @@
 //! prend sa place, et rien ne change à l'écran jusqu'au redémarrage. En cas d'échec,
 //! l'ancien revient.
 
+use daw_core::{tr, trf};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -65,8 +66,11 @@ fn run(command: &mut Command) -> Result<(), String> {
         return Ok(());
     }
     let told = String::from_utf8_lossy(&output.stderr);
-    let told = told.lines().last().unwrap_or("sans explication");
-    Err(format!("{name} a échoué ({}) : {told}", output.status))
+    let told = told
+        .lines()
+        .last()
+        .unwrap_or(tr!("sans explication", "no explanation"));
+    Err(trf!("{name} a échoué ({}) : {told}", "{name} failed ({}): {told}"; output.status))
 }
 
 fn told(what: &str) -> impl Fn(std::io::Error) -> String {
@@ -145,17 +149,26 @@ impl Installation {
     /// Écarte l'ancienne version pendant `install`, et la remet si la nouvelle n'arrive pas.
     fn swap(&self, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let old = self.free_name()?;
-        std::fs::rename(&self.place, &old).map_err(told("Rustudio ne peut pas s'écarter"))?;
+        std::fs::rename(&self.place, &old).map_err(told(tr!(
+            "Rustudio ne peut pas s'écarter",
+            "Rustudio cannot move out of the way"
+        )))?;
         let installed = install().and_then(|()| {
             let arrived = self.place.exists();
-            arrived
-                .then_some(())
-                .ok_or_else(|| "La nouvelle version n'est pas arrivée".to_owned())
+            arrived.then_some(()).ok_or_else(|| {
+                tr!(
+                    "La nouvelle version n'est pas arrivée",
+                    "The new version did not arrive"
+                )
+                .to_owned()
+            })
         });
         if installed.is_err() {
             remove(&self.place);
-            std::fs::rename(&old, &self.place)
-                .map_err(told("L'ancienne version n'a pas pu revenir"))?;
+            std::fs::rename(&old, &self.place).map_err(told(tr!(
+                "L'ancienne version n'a pas pu revenir",
+                "The old version could not be put back"
+            )))?;
         }
         installed
     }
@@ -174,8 +187,13 @@ impl Installation {
         let mut free = names
             .inspect(|name| remove(name))
             .filter(|name| !name.exists());
-        free.next()
-            .ok_or_else(|| "Trop d'anciennes versions sont ouvertes".to_owned())
+        free.next().ok_or_else(|| {
+            tr!(
+                "Trop d'anciennes versions sont ouvertes",
+                "Too many old versions are open"
+            )
+            .to_owned()
+        })
     }
 
     fn run_installer(&self, package: &Path) -> Result<(), String> {
@@ -192,7 +210,10 @@ impl Installation {
         let prefix = self.folder().parent().unwrap_or(Path::new("/"));
         // Sur le même disque : le remplacement est un simple renommage.
         let stage = prefix.join(format!(".rustudio-maj-{}", std::process::id()));
-        std::fs::create_dir_all(&stage).map_err(told("Le dossier de Rustudio est protégé"))?;
+        std::fs::create_dir_all(&stage).map_err(told(tr!(
+            "Le dossier de Rustudio est protégé",
+            "Rustudio's folder is protected"
+        )))?;
         let installed = run(system("tar")
             .args(["--no-same-owner", "-xzf"])
             .arg(package)
@@ -200,10 +221,15 @@ impl Installation {
             .arg(&stage))
         .and_then(|()| {
             let shared = move_files(&stage.join("share"), &prefix.join("share"));
-            shared.map_err(told("Un fichier n'a pas pu être remplacé"))?;
+            shared.map_err(told(tr!(
+                "Un fichier n'a pas pu être remplacé",
+                "A file could not be replaced"
+            )))?;
             self.swap(|| {
-                std::fs::rename(stage.join("bin").join(PROGRAM), &self.place)
-                    .map_err(told("Le programme n'a pas pu être remplacé"))
+                std::fs::rename(stage.join("bin").join(PROGRAM), &self.place).map_err(told(tr!(
+                    "Le programme n'a pas pu être remplacé",
+                    "The program could not be replaced"
+                )))
             })
         });
         remove(&stage);
@@ -214,7 +240,10 @@ impl Installation {
         let id = std::process::id();
         let stage = self.folder().join(format!(".rustudio-maj-{id}.app"));
         let volume = package.with_extension("volume");
-        std::fs::create_dir_all(&volume).map_err(told("Dossier impossible à créer"))?;
+        std::fs::create_dir_all(&volume).map_err(told(tr!(
+            "Dossier impossible à créer",
+            "Cannot create the folder"
+        )))?;
         run(system("hdiutil")
             .args([
                 "attach",
@@ -236,8 +265,10 @@ impl Installation {
             })
             .and_then(|()| {
                 self.swap(|| {
-                    std::fs::rename(&stage, &self.place)
-                        .map_err(told("L'application n'a pas pu être remplacée"))
+                    std::fs::rename(&stage, &self.place).map_err(told(tr!(
+                        "L'application n'a pas pu être remplacée",
+                        "The application could not be replaced"
+                    )))
                 })
             });
         remove(&stage);
@@ -309,15 +340,27 @@ fn install_debian(package: &Path) -> Result<(), String> {
         .arg(package);
     match command.output() {
         Ok(output) if output.status.success() => Ok(()),
-        Ok(output) if matches!(output.status.code(), Some(126 | 127)) => {
-            Err("L'autorisation d'installer n'a pas été donnée".to_owned())
-        }
+        Ok(output) if matches!(output.status.code(), Some(126 | 127)) => Err(tr!(
+            "L'autorisation d'installer n'a pas été donnée",
+            "Permission to install was not given"
+        )
+        .to_owned()),
         Ok(output) => {
             let told = String::from_utf8_lossy(&output.stderr);
-            let told = told.lines().last().unwrap_or("sans explication");
-            Err(format!("Le paquet ne s'est pas installé : {told}"))
+            let told = told
+                .lines()
+                .last()
+                .unwrap_or(tr!("sans explication", "no explanation"));
+            Err(trf!(
+                "Le paquet ne s'est pas installé : {told}",
+                "The package was not installed: {told}"
+            ))
         }
-        Err(_) => Err("L'installation a besoin du programme « pkexec »".to_owned()),
+        Err(_) => Err(tr!(
+            "L'installation a besoin du programme « pkexec »",
+            "Installing needs the “pkexec” program"
+        )
+        .to_owned()),
     }
 }
 

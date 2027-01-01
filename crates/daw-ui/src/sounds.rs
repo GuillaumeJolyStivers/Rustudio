@@ -1,6 +1,8 @@
 //! Sons du moteur de sons : celui d'une piste, la banque fournie, et le petit panneau de
 //! l'éditeur de notes.
 
+use daw_core::{lang::Text, tr};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -15,6 +17,7 @@ use eframe::egui::{ComboBox, Grid, Slider, Ui};
 use serde::{Deserialize, Serialize};
 
 use crate::automation::{Automation, Target};
+use crate::names::named;
 use crate::piano_rythme;
 use crate::sound_params::{PLAYS, label, name_in, parse, text};
 use crate::strip::DRIVEN;
@@ -22,21 +25,21 @@ use crate::strip::DRIVEN;
 const BANK: &str = include_str!("sounds/rustudio.json");
 const DEFAULT: &str = "Lead synthwave";
 
-/// Familles, dans l'ordre où elles sont proposées.
-pub const FAMILIES: [&str; 13] = [
-    "Basses",
-    "Leads",
-    "Nappes",
-    "Claviers",
-    "Cloches et lames",
-    "Cordes pincées et plucks",
-    "Orchestre",
-    "Chœurs et voix",
-    "Grosses caisses",
-    "Percussions",
-    "Ordinateurs et consoles",
-    "Effets sonores",
-    "Modèles de départ",
+/// Familles, dans l'ordre où elles sont proposées. Leur nom français est celui des fichiers.
+pub const FAMILIES: [Text; 13] = [
+    Text::same("Basses"),
+    Text::same("Leads"),
+    Text("Nappes", "Pads"),
+    Text("Claviers", "Keys"),
+    Text("Cloches et lames", "Bells and mallets"),
+    Text("Cordes pincées et plucks", "Plucked strings"),
+    Text("Orchestre", "Orchestra"),
+    Text("Chœurs et voix", "Choirs and voices"),
+    Text("Grosses caisses", "Kick drums"),
+    Text("Percussions", "Percussion"),
+    Text("Ordinateurs et consoles", "Computers and consoles"),
+    Text("Effets sonores", "Sound effects"),
+    Text("Modèles de départ", "Starting points"),
 ];
 
 /// Son posé sur une piste.
@@ -156,6 +159,19 @@ pub fn bank() -> &'static [Preset] {
     })
 }
 
+/// Nom à montrer : celui de la banque dans la langue choisie, ou celui donné par la personne.
+/// Projets, favoris et fichiers gardent le nom d'origine.
+pub fn shown(name: &str) -> &str {
+    static ENGLISH: OnceLock<HashMap<String, String>> = OnceLock::new();
+    if !daw_core::lang::is_english() {
+        return name;
+    }
+    let names = ENGLISH.get_or_init(|| {
+        serde_json::from_str(include_str!("sounds/anglais.json")).unwrap_or_default()
+    });
+    names.get(name).map_or(name, String::as_str)
+}
+
 /// Sons de la banque d'une famille.
 pub fn of_family(family: &str) -> impl Iterator<Item = &'static Preset> {
     bank().iter().filter(move |sound| sound.group == family)
@@ -204,27 +220,36 @@ pub fn editor(
     curves: &[Automation],
 ) -> bool {
     let asked = ui
-        .button("Ouvrir le créateur de sons…")
-        .on_hover_text("Tous les sons, tous les réglages, et de quoi en inventer")
+        .button(tr!(
+            "Ouvrir le créateur de sons…",
+            "Open the sound creator…"
+        ))
+        .on_hover_text(tr!(
+            "Tous les sons, tous les réglages, et de quoi en inventer",
+            "Every sound, every setting, and what it takes to invent some"
+        ))
         .clicked();
-    ComboBox::from_id_salt("sound")
-        .selected_text(&slot.name)
+    let list = ComboBox::from_id_salt("sound")
+        .selected_text(shown(&slot.name))
         .width(200.0)
         .truncate()
         .show_ui(ui, |ui| {
             for family in FAMILIES {
-                ui.weak(family);
-                for sound in of_family(family) {
+                ui.weak(family.get());
+                for sound in of_family(family.0) {
                     let chosen = sound.name == slot.name;
-                    if ui.selectable_label(chosen, &sound.name).clicked() {
+                    if ui.selectable_label(chosen, shown(&sound.name)).clicked() {
                         sound.choose(slot, effects, *dressed);
                     }
                 }
             }
         });
-    ui.checkbox(dressed, "Avec ses effets").on_hover_text(
-        "Choisir un son règle aussi le chorus, l'écho et la réverbération de la piste.",
-    );
+    named(&list.response, tr!("Son", "Sound"));
+    ui.checkbox(dressed, tr!("Avec ses effets", "With its effects"))
+        .on_hover_text(tr!(
+            "Choisir un son règle aussi le chorus, l'écho et la réverbération de la piste.",
+            "Choosing a sound also sets the track's chorus, echo and reverb."
+        ));
     ui.spacing_mut().slider_width = 70.0;
     let sound = &mut slot.settings;
     Grid::new("sound-controls").num_columns(2).show(ui, |ui| {
@@ -242,7 +267,7 @@ pub fn editor(
         ] {
             row(ui, sound, curves, Param::Envelope(0, param));
         }
-        ui.label("Jeu");
+        ui.label(tr!("Jeu", "Playing"));
         play_choice(ui, &mut sound.play);
         ui.end_row();
         if sound.play != Play::Chords {
@@ -257,7 +282,7 @@ pub fn play_choice(ui: &mut Ui, play: &mut Play) {
         .selected_text(name_in(&PLAYS, play))
         .show_ui(ui, |ui| {
             for (choice, name) in PLAYS {
-                ui.selectable_value(play, choice, name);
+                ui.selectable_value(play, choice, name.get());
             }
         });
 }
@@ -278,7 +303,7 @@ fn row(ui: &mut Ui, sound: &mut SoundSettings, curves: &[Automation], param: Par
         .custom_formatter(move |course, _| text(param, spec.value(course as f32)))
         .custom_parser(move |text| Some(f64::from(spec.course(parse(param, text)?))));
     ui.add_enabled(!is_driven(curves, param), slider)
-        .on_disabled_hover_text(DRIVEN);
+        .on_disabled_hover_text(DRIVEN.get());
     if course != before {
         sound.set(param, spec.value(course));
     }
@@ -318,12 +343,16 @@ pub mod tests {
         let mut names = std::collections::BTreeSet::new();
         for sound in bank() {
             assert!(names.insert(&sound.name), "{} en double", sound.name);
-            assert!(FAMILIES.contains(&&*sound.group), "{}", sound.group);
+            assert!(
+                FAMILIES.iter().any(|family| family.0 == sound.group),
+                "{}",
+                sound.group
+            );
             let settings = sound.settings.clone();
             assert_eq!(settings, settings.clone().sanitized(), "{}", sound.name);
         }
         for family in FAMILIES {
-            assert!(of_family(family).count() >= 8, "{family}");
+            assert!(of_family(family.0).count() >= 8, "{}", family.0);
         }
         assert_eq!(SoundSlot::default().name, DEFAULT);
         // Un nom mal écrit serait ignoré en silence.
@@ -397,7 +426,7 @@ pub mod tests {
     fn a_click_in_the_list_changes_the_sound_and_its_effects() {
         use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
 
-        let sounds: Vec<_> = of_family(FAMILIES[0]).collect();
+        let sounds: Vec<_> = of_family(FAMILIES[0].0).collect();
         let (first, chosen) = (sounds[0], sounds[2]);
         assert!(chosen.effects.reverb.enabled);
         for with_effects in [true, false] {

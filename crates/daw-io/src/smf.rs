@@ -1,5 +1,6 @@
 //! Lecture et écriture des fichiers MIDI (`.mid`, « Standard MIDI File »).
 
+use daw_core::tr;
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::Path;
@@ -72,11 +73,18 @@ impl fmt::Display for MidiFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unreadable(error) => f.write_str(error),
-            Self::NotMidi => f.write_str("ce n'est pas un fichier MIDI valide"),
-            Self::Patterns => {
-                f.write_str("les fichiers MIDI de format 2 ne sont pas pris en charge")
-            }
-            Self::Empty => f.write_str("ce fichier MIDI ne contient aucune note"),
+            Self::NotMidi => f.write_str(tr!(
+                "ce n'est pas un fichier MIDI valide",
+                "this is not a valid MIDI file"
+            )),
+            Self::Patterns => f.write_str(tr!(
+                "les fichiers MIDI de format 2 ne sont pas pris en charge",
+                "format 2 MIDI files are not supported"
+            )),
+            Self::Empty => f.write_str(tr!(
+                "ce fichier MIDI ne contient aucune note",
+                "this MIDI file contains no notes"
+            )),
         }
     }
 }

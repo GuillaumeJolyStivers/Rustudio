@@ -1,5 +1,7 @@
 //! Éditeur de voix : les notes d'un clip audio, leur hauteur chantée et leur correction.
 
+use daw_core::lang::percent_sign;
+use daw_core::{tr, trf};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -12,6 +14,7 @@ use eframe::egui::{
 
 use crate::kit::key_name;
 use crate::media::Media;
+use crate::names::{Says, region};
 use crate::piano::scale_choice;
 use crate::project::{Clip, Project};
 use crate::voice::{Listening, Voice, corrected, nearest};
@@ -257,7 +260,7 @@ impl VoiceEditor {
     ) {
         ui.horizontal_wrapped(|ui| {
             let clip = &project.tracks[track].clips[clip];
-            ui.strong(format!("Voix : {}", clip.label()));
+            ui.strong(trf!("Voix : {}", "Voice: {}"; clip.label()));
             let notes = self.notes(clip);
             let chosen = notes.iter().filter(|n| self.selected.contains(&key(n)));
             let chosen: Vec<_> = chosen.copied().collect();
@@ -268,30 +271,36 @@ impl VoiceEditor {
                 scale_choice(ui, project);
                 let scale = project.scale;
                 let label = if scale.is_some() {
-                    "Corriger vers la gamme"
+                    tr!("Corriger vers la gamme", "Correct to the scale")
                 } else {
-                    "Corriger au demi-ton"
+                    tr!("Corriger au demi-ton", "Correct to the semitone")
                 };
-                let hint = "Amène chaque note choisie, ou toutes, à la hauteur juste la plus proche";
+                let hint = tr!("Amène chaque note choisie, ou toutes, à la hauteur juste la plus \
+                                proche", "Brings each selected note, or all of them, to the \
+                                          nearest correct pitch");
                 if ui.button(label).on_hover_text(hint).clicked() {
                     let strength = self.strength;
                     self.change(project, |note| corrected(note, scale, strength));
                 }
                 let mut percent = self.strength * 100.0;
-                let value = DragValue::new(&mut percent).range(0.0..=100.0).suffix(" %");
+                let value = DragValue::new(&mut percent).range(0.0..=100.0).suffix(percent_sign());
                 if ui
                     .add(value.fixed_decimals(0))
-                    .on_hover_text("Force : à 100 %, la note arrive exactement à sa place")
+                    .on_hover_text(tr!("Force : à 100 %, la note arrive exactement à sa place", "Strength: at 100%, the note lands \
+                                                                                                 exactly in place"))
                     .changed()
                 {
                     self.strength = percent / 100.0;
                 }
-                ui.label("Stabilité");
+                ui.label(tr!("Stabilité", "Stability"));
                 let mut percent = steady * 100.0;
-                let value = DragValue::new(&mut percent).range(0.0..=100.0).suffix(" %");
+                let value = DragValue::new(&mut percent).range(0.0..=100.0).suffix(percent_sign());
                 if ui
                     .add(value.fixed_decimals(0))
-                    .on_hover_text("Efface les mouvements de la voix autour de la note. À 0 %, le vibrato reste entier")
+                    .on_hover_text(tr!("Efface les mouvements de la voix autour de la note. À 0 \
+                                        %, le vibrato reste entier", "Removes the movements of the voice \
+                                                                      around the note. At 0%, the vibrato \
+                                                                      stays whole"))
                     .changed()
                 {
                     self.change(project, |note| TunedNote {
@@ -300,15 +309,17 @@ impl VoiceEditor {
                     });
                 }
                 if ui
-                    .button("Scinder")
-                    .on_hover_text("Coupe la note sous la tête de lecture en deux notes")
+                    .button(tr!("Scinder", "Split"))
+                    .on_hover_text(tr!("Coupe la note sous la tête de lecture en deux notes", "Cuts the note under the playhead into \
+                                                                                               two notes"))
                     .clicked()
                 {
                     self.split(project, playhead);
                 }
                 if ui
-                    .add_enabled(tuned, Button::new("Remettre d'origine"))
-                    .on_hover_text("Suppr - rend leur hauteur aux notes choisies, ou à toutes")
+                    .add_enabled(tuned, Button::new(tr!("Remettre d'origine", "Back to original")))
+                    .on_hover_text(tr!("Rend leur hauteur aux notes choisies, ou à toutes", "Gives the selected notes, or all of \
+                                                                                             them, their pitch back"))
                     .clicked()
                 {
                     self.reset(project);
@@ -316,7 +327,7 @@ impl VoiceEditor {
             });
             if ui
                 .small_button("×")
-                .on_hover_text("Fermer l'éditeur de voix")
+                .says(tr!("Fermer l'éditeur de voix", "Close the voice editor"))
                 .clicked()
             {
                 self.close();
@@ -401,6 +412,7 @@ impl VoiceEditor {
         }
         let id = ui.scope_id().with("voice");
         let response = ui.interact(grid, id, Sense::click_and_drag());
+        region(&response, tr!("Notes chantées", "Sung notes"), "");
         self.navigate(ui, grid, &response);
         self.edit(ui, grid, &response, project, &clip, &notes);
 
@@ -428,9 +440,14 @@ impl VoiceEditor {
         let listening = matches!(self.heard, Some(Heard::Listening(_)) | None);
         if listening || notes.is_empty() {
             let text = if listening {
-                "Écoute de la voix…"
+                tr!("Écoute de la voix…", "Listening to the voice…")
             } else {
-                "Aucune note ici. Il faut une voix, ou un instrument qui joue une note à la fois."
+                tr!(
+                    "Aucune note ici. Il faut une voix, ou un instrument qui joue une \
+                     note à la fois.",
+                    "No notes here. It takes a voice, or an instrument that plays one \
+                     note at a time."
+                )
             };
             painter.text(
                 grid.center(),

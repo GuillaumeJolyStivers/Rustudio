@@ -3,6 +3,8 @@
 //! Un point d'ancrage attache un instant du son à un instant du clip. Ceux qui servent à
 //! caler un clip s'arrêtent à ses bords : ce qui l'entoure ne bouge pas.
 
+use daw_core::lang::percent_sign;
+use daw_core::{tr, trf};
 use std::path::PathBuf;
 
 use daw_core::TempoMap;
@@ -455,7 +457,7 @@ impl Project {
         let mut kit = Kit::default();
         kit.add(files, Some(FIRST_KEY))?;
         *track = Track {
-            name: format!("{} en kit", source.name),
+            name: trf!("{} en kit", "{} as a kit"; source.name),
             kit: Some(kit),
             instrument: track.instrument.take(),
             // Le même mixage : rien ne change à l'écoute.
@@ -487,38 +489,51 @@ impl Project {
 pub fn menu(ui: &mut Ui, clip: &Clip, at: f64, settings: &mut HitSettings) -> Option<HitEdit> {
     let mut edit = None;
     let mut reversed = clip.stretch.reversed.is_some();
-    let hint = "Joue à l'envers la même partie du fichier";
+    let hint = tr!(
+        "Joue à l'envers la même partie du fichier",
+        "Plays the same part of the file backwards"
+    );
     if ui
-        .checkbox(&mut reversed, "À l'envers")
+        .checkbox(&mut reversed, tr!("À l'envers", "Reversed"))
         .on_hover_text(hint)
         .clicked()
     {
         edit = Some(HitEdit::Reverse);
     }
     ui.separator();
-    ui.checkbox(&mut settings.shown, "Montrer les attaques")
-        .on_hover_text("Un trait sur chaque coup ou début de note des clips choisis");
+    ui.checkbox(
+        &mut settings.shown,
+        tr!("Montrer les attaques", "Show attacks"),
+    )
+    .on_hover_text(tr!(
+        "Un trait sur chaque coup ou début de note des clips choisis",
+        "A line on each hit or note start of the selected clips"
+    ));
     ui.horizontal(|ui| {
-        ui.label("Sensibilité");
+        ui.label(tr!("Sensibilité", "Sensitivity"));
         ui.add(Slider::new(&mut settings.sensitivity, 0.0..=1.0).show_value(false))
-            .on_hover_text("À gauche, seuls les coups les plus forts comptent");
+            .on_hover_text(tr!(
+                "À gauche, seuls les coups les plus forts comptent",
+                "On the left, only the loudest hits count"
+            ));
     });
     ui.horizontal_wrapped(|ui| {
         ui.set_max_width(260.0);
-        ui.label("Grille");
+        ui.label(tr!("Grille", "Grid"));
         for (grid, name) in GRIDS {
-            ui.selectable_value(&mut settings.grid, grid, name);
+            ui.selectable_value(&mut settings.grid, grid, name.get());
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Force");
+        ui.label(tr!("Force", "Strength"));
         let mut percent = settings.strength * 100.0;
         let slider = Slider::new(&mut percent, 0.0..=100.0)
             .fixed_decimals(0)
-            .suffix(" %");
-        ui.add(slider).on_hover_text(
+            .suffix(percent_sign());
+        ui.add(slider).on_hover_text(tr!(
             "En dessous de 100 %, les coups gardent une part de leur avance ou de leur retard",
-        );
+            "Below 100%, hits keep part of their lead or delay"
+        ));
         settings.strength = percent / 100.0;
     });
     let mut button = |ui: &mut Ui, text: &str, hint: &str, wanted: HitEdit| {
@@ -529,40 +544,58 @@ pub fn menu(ui: &mut Ui, clip: &Clip, at: f64, settings: &mut HitSettings) -> Op
     };
     button(
         ui,
-        "Caler sur la grille",
-        "Étire le son entre les attaques, sans toucher à leur son ni aux bords du clip",
+        tr!("Caler sur la grille", "Snap to the grid"),
+        tr!(
+            "Étire le son entre les attaques, sans toucher à leur son ni aux bords du clip",
+            "Stretches the sound between attacks, without touching their sound or \
+             the edges of the clip"
+        ),
         HitEdit::Quantize,
     );
     button(
         ui,
-        "Scinder aux attaques",
-        "Un clip par coup",
+        tr!("Scinder aux attaques", "Split at attacks"),
+        tr!("Un clip par coup", "One clip per hit"),
         HitEdit::Split,
     );
     button(
         ui,
-        "Envoyer dans un kit",
-        "Un son par coup dans l'échantillonneur, et les notes qui refont le rythme",
+        tr!("Envoyer dans un kit", "Send to a kit"),
+        tr!(
+            "Un son par coup dans l'échantillonneur, et les notes qui refont le rythme",
+            "One sound per hit in the sampler, and the notes that rebuild the rhythm"
+        ),
         HitEdit::Slice,
     );
     ui.separator();
     button(
         ui,
-        "Poser un point d'ancrage ici",
-        "Sur l'attaque la plus proche. Tirez ensuite son repère, en bas du clip ; Alt : sans grille",
+        tr!("Poser un point d'ancrage ici", "Add an anchor point here"),
+        tr!(
+            "Sur l'attaque la plus proche. Tirez ensuite son repère, en bas du \
+             clip ; Alt : sans grille",
+            "On the nearest attack. Then drag its handle, at the bottom of the \
+             clip; Alt: no grid"
+        ),
         HitEdit::Anchor(at),
     );
     if clip.anchors().next().is_some() {
         button(
             ui,
-            "Retirer le point le plus proche",
-            "Le son s'étire alors entre ses voisins",
+            tr!(
+                "Retirer le point le plus proche",
+                "Remove the nearest point"
+            ),
+            tr!(
+                "Le son s'étire alors entre ses voisins",
+                "The sound then stretches between its neighbours"
+            ),
             HitEdit::Release(at),
         );
         button(
             ui,
-            "Retirer tous les points",
-            "Rend au son sa vitesse",
+            tr!("Retirer tous les points", "Remove all points"),
+            tr!("Rend au son sa vitesse", "Gives the sound its speed back"),
             HitEdit::ReleaseAll,
         );
     }

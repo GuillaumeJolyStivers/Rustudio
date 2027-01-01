@@ -1,5 +1,7 @@
 //! Kit de l'échantillonneur : les sons d'une piste et les touches qui les jouent.
 
+use daw_core::lang::percent_sign;
+use daw_core::tr;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harmony::NOTE_NAMES;
 use crate::media::{Media, file_name};
+use crate::names::Says;
 use crate::pad_loop::{self, PadLoop};
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, fader_gain};
 use crate::sample_names;
@@ -46,16 +49,16 @@ impl Sound {
 
 fn drum_name(drum: Drum) -> &'static str {
     match drum {
-        Drum::Kick => "Grosse caisse",
-        Drum::Snare => "Caisse claire",
-        Drum::Rim => "Bord de caisse",
-        Drum::Clap => "Claquement",
-        Drum::ClosedHat => "Charleston fermé",
-        Drum::OpenHat => "Charleston ouvert",
+        Drum::Kick => tr!("Grosse caisse", "Kick drum"),
+        Drum::Snare => tr!("Caisse claire", "Snare"),
+        Drum::Rim => tr!("Bord de caisse", "Rim"),
+        Drum::Clap => tr!("Claquement", "Clap"),
+        Drum::ClosedHat => tr!("Charleston fermé", "Closed hi-hat"),
+        Drum::OpenHat => tr!("Charleston ouvert", "Open hi-hat"),
         Drum::Tom => "Tom",
         Drum::Crash => "Crash",
         Drum::Ride => "Ride",
-        Drum::Cowbell => "Cloche",
+        Drum::Cowbell => tr!("Cloche", "Cowbell"),
     }
 }
 
@@ -479,9 +482,9 @@ fn clamp(value: f32, range: RangeInclusive<f32>) -> f32 {
     value.clamp(*range.start(), *range.end())
 }
 
-/// Nom français d'une touche : 60 est le do 3.
+/// Nom d'une touche : 60 est le do 3.
 pub fn key_name(key: u8) -> String {
-    let name = NOTE_NAMES[usize::from(key % 12)];
+    let name = NOTE_NAMES[usize::from(key % 12)].get();
     format!("{name}{}", i32::from(key) / 12 - 2)
 }
 
@@ -509,8 +512,8 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     let unnamed = ui.scope_id().with("unnamed");
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button("Ajouter…")
-            .on_hover_text("Un fichier audio par touche")
+            .button(tr!("Ajouter…", "Add…"))
+            .on_hover_text(tr!("Un fichier audio par touche", "One audio file per key"))
             .clicked()
             && let Some(paths) = pick_sounds()
             && let Some(first) = kit.receive(paths, None)
@@ -519,10 +522,13 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
         }
         if ui
             .button("Instrument…")
-            .on_hover_text(
-                "Remplace tout par un instrument échantillonné. Le nom des fichiers donne \
-                 la note et la force : « Piano C4 mf », « A0v12 », « sol#2 fort »",
-            )
+            .on_hover_text(tr!(
+                "Remplace tout par un instrument échantillonné. Le nom des fichiers \
+                 donne la note et la force : « Piano C4 mf », « A0v12 », « sol#2 fort \
+                 »",
+                "Replaces everything with a sampled instrument. File names give the \
+                 note and the velocity: “Piano C4 mf”, “A0v12”, “G#2 loud”"
+            ))
             .clicked()
             && let Some(paths) = pick_sounds()
         {
@@ -533,8 +539,11 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
             }
         }
         if ui
-            .button("Batterie")
-            .on_hover_text("Remplace tout par la batterie intégrée")
+            .button(tr!("Batterie", "Drums"))
+            .on_hover_text(tr!(
+                "Remplace tout par la batterie intégrée",
+                "Replaces everything with the built-in drums"
+            ))
             .clicked()
         {
             *kit = Kit::drums();
@@ -543,10 +552,16 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     if ui.data(|data| data.get_temp(unnamed).unwrap_or(false)) {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            "Aucune note lue dans ces noms : utilisez « Ajouter… ».",
+            tr!(
+                "Aucune note lue dans ces noms : utilisez « Ajouter… ».",
+                "No notes read from these names: use “Add…”."
+            ),
         );
     }
-    ui.weak("Ou déposez ici des fichiers audio, sur une touche ou sur cette liste.");
+    ui.weak(tr!(
+        "Ou déposez ici des fichiers audio, sur une touche ou sur cette liste.",
+        "Or drop audio files here, on a key or on this list."
+    ));
     let mut asked = None;
     if let Some(pad) = kit.pads.get_mut(*selected) {
         ui.group(|ui| asked = pad_editor(ui, pad, media));
@@ -566,9 +581,14 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     }
     if kit.pads.len() > 1 {
         ui.horizontal(|ui| {
-            ui.label("Octave du kit");
-            for (shift, name) in [(-12, "−"), (12, "+")] {
-                let button = ui.add_enabled(kit.can_shift(shift), Button::new(name).small());
+            ui.label(tr!("Octave du kit", "Octave of the kit"));
+            for (shift, name, hint) in [
+                (-12, "−", tr!("Octave plus bas", "Octave down")),
+                (12, "+", tr!("Octave plus haut", "Octave up")),
+            ] {
+                let button = ui
+                    .add_enabled(kit.can_shift(shift), Button::new(name).small())
+                    .says(hint);
                 if button.clicked() {
                     kit.shift(shift);
                 }
@@ -582,7 +602,7 @@ pub fn editor(ui: &mut Ui, kit: &mut Kit, selected: &mut usize, media: &Media) -
     {
         ui.horizontal(|ui| {
             ui.spacing_mut().slider_width = 70.0;
-            ui.label("Extinction");
+            ui.label(tr!("Extinction", "Release"));
             ui.add(
                 Slider::new(&mut kit.release_ms, ENVELOPE_RANGE)
                     .logarithmic(true)
@@ -658,14 +678,16 @@ fn problem(pad: &Pad, media: &Media) -> Option<&'static str> {
         return None;
     };
     if media.has_failed(path) {
-        return Some("Fichier illisible ou introuvable");
+        return Some(tr!(
+            "Fichier illisible ou introuvable",
+            "File unreadable or not found"
+        ));
     }
     let audio = media.get(path)?;
-    audio
-        .clip
-        .samples()
-        .is_none()
-        .then_some("Trop long : 30 secondes au plus")
+    audio.clip.samples().is_none().then_some(tr!(
+        "Trop long : 30 secondes au plus",
+        "Too long: 30 seconds at most"
+    ))
 }
 
 /// Ce que l'éditeur d'un son demande au kit.
@@ -678,7 +700,7 @@ fn percent(value: &mut f32, range: RangeInclusive<f32>) -> DragValue<'_> {
     DragValue::new(value)
         .range(range)
         .speed(0.005)
-        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+        .custom_formatter(|value, _| format!("{:.0}{}", value * 100.0, percent_sign()))
         .custom_parser(|text| {
             let number = text.trim().trim_end_matches('%').trim_end();
             Some(number.parse::<f64>().ok()? / 100.0)
@@ -690,7 +712,7 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
     ui.horizontal(|ui| {
         if ui
             .small_button("×")
-            .on_hover_text("Retirer ce son")
+            .says(tr!("Retirer ce son", "Remove this sound"))
             .clicked()
         {
             asked = Some(Asked::Remove);
@@ -706,7 +728,7 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
         .num_columns(2)
         .spacing(spacing)
         .show(ui, |ui| {
-            ui.label("Touches");
+            ui.label(tr!("Touches", "Keys"));
             ui.horizontal(|ui| {
                 let single = pad.low == pad.high;
                 let before = pad.low;
@@ -719,29 +741,31 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
                     }
                     pad.high = pad.high.max(pad.low);
                 }
-                ui.label("à");
+                ui.label(tr!("à", "to"));
                 ui.add(key_control(&mut pad.high, pad.low..=MAX_PITCH));
             });
             ui.end_row();
-            ui.label("Origine");
+            ui.label(tr!("Origine", "Root"));
             ui.horizontal(|ui| {
                 ui.add(key_control(&mut pad.root, 0..=MAX_PITCH))
-                    .on_hover_text("Touche où le son garde sa hauteur");
+                    .on_hover_text(tr!("Touche où le son garde sa hauteur", "Key at which the sound keeps its pitch"));
             });
             ui.end_row();
-            ui.label("Forces");
+            ui.label(tr!("Forces", "Velocities"));
             ui.horizontal(|ui| {
                 let loud = pad.velocities[1];
                 ui.add(percent(&mut pad.velocities[0], 0.0..=loud))
-                    .on_hover_text("Force à partir de laquelle ce son est joué");
-                ui.label("à");
+                    .on_hover_text(tr!("Force à partir de laquelle ce son est joué", "Velocity from which this sound is played"));
+                ui.label(tr!("à", "to"));
                 let soft = pad.velocities[0];
                 ui.add(percent(&mut pad.velocities[1], soft..=1.0));
             });
             ui.end_row();
-            ui.label("Nuance");
+            ui.label(tr!("Nuance", "Dynamics"));
             ui.add(percent(&mut pad.dynamics, 0.0..=1.0)).on_hover_text(
-                "Part de la force dans le volume : à 0 %, le son garde toujours le même niveau",
+                tr!("Part de la force dans le volume : à 0 %, le son garde toujours le \
+                     même niveau", "Share of the velocity in the volume: at 0%, the sound always \
+                                    keeps the same level"),
             );
             ui.end_row();
             ui.label("Volume");
@@ -753,7 +777,7 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
                     .suffix(" dB"),
             );
             ui.end_row();
-            ui.label("Panoramique");
+            ui.label(tr!("Panoramique", "Pan"));
             let mut pan = pad.pan * 100.0;
             if ui
                 .add(
@@ -766,9 +790,9 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
                 pad.pan = pan / 100.0;
             }
             ui.end_row();
-            ui.label("Groupe");
+            ui.label(tr!("Groupe", "Group"));
             let name = |group: u8| match group {
-                0 => "Aucun".to_owned(),
+                0 => tr!("Aucun", "None").to_owned(),
                 group => group.to_string(),
             };
             ComboBox::from_id_salt("choke")
@@ -780,22 +804,28 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
                     }
                 })
                 .response
-                .on_hover_text("Deux sons du même groupe se coupent, comme un charleston");
+                .on_hover_text(tr!("Deux sons du même groupe se coupent, comme un charleston", "Two sounds of the same group cut each \
+                                                                                                other off, like a hi-hat"));
             ui.end_row();
         });
     if ui
-        .small_button("Ajouter une couche…")
-        .on_hover_text(
-            "D'autres sons pour ces touches, du plus doux au plus fort. Les forces sont \
-             partagées entre eux",
-        )
+        .small_button(tr!("Ajouter une couche…", "Add a layer…"))
+        .on_hover_text(tr!(
+            "D'autres sons pour ces touches, du plus doux au plus fort. Les \
+             forces sont partagées entre eux",
+            "Other sounds for these keys, from softest to loudest. Velocities are \
+             shared between them"
+        ))
         .clicked()
     {
         asked = Some(Asked::Layers);
     }
     if ui
-        .small_button("Tout le clavier")
-        .on_hover_text("Transpose le son sur tout le clavier, tant que la touche est tenue")
+        .small_button(tr!("Tout le clavier", "Whole keyboard"))
+        .on_hover_text(tr!(
+            "Transpose le son sur tout le clavier, tant que la touche est tenue",
+            "Transposes the sound over the whole keyboard, as long as the key is held"
+        ))
         .clicked()
     {
         (pad.low, pad.high, pad.root) = (0, MAX_PITCH, MIDDLE_KEY);
@@ -803,9 +833,12 @@ fn pad_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) -> Option<Asked> {
     }
     ui.add_enabled(
         pad.looped.is_none(),
-        Checkbox::new(&mut pad.one_shot, "Jouer en entier"),
+        Checkbox::new(&mut pad.one_shot, tr!("Jouer en entier", "Play in full")),
     )
-    .on_hover_text("Même si la touche est relâchée");
+    .on_hover_text(tr!(
+        "Même si la touche est relâchée",
+        "Even if the key is released"
+    ));
     loop_editor(ui, pad, media);
     envelope_editor(ui, pad);
     asked
@@ -816,8 +849,14 @@ fn loop_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) {
     let rate = media.sample_rate();
     let mut on = pad.looped.is_some();
     let toggle = ui
-        .add_enabled(on || clip.is_some(), Checkbox::new(&mut on, "En boucle"))
-        .on_hover_text("Répète une partie du son tant que la touche est tenue");
+        .add_enabled(
+            on || clip.is_some(),
+            Checkbox::new(&mut on, tr!("En boucle", "Looped")),
+        )
+        .on_hover_text(tr!(
+            "Répète une partie du son tant que la touche est tenue",
+            "Repeats part of the sound as long as the key is held"
+        ));
     if toggle.changed() {
         let suggested = clip.as_ref().map(|clip| PadLoop::suggested(clip, rate));
         pad.looped = suggested.filter(|_| on);
@@ -839,22 +878,25 @@ fn loop_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) {
         }
         let end = looped.end;
         ui.add(time(&mut looped.start, 0.0..=(end - 0.005).max(0.0)));
-        ui.label("à");
+        ui.label(tr!("à", "to"));
         let start = looped.start;
         ui.add(time(
             &mut looped.end,
             start + 0.005..=seconds.max(start + 0.005),
         ));
         if ui
-            .small_button("Caler")
-            .on_hover_text("Déplace un peu la fin, là où le raccord s'entend le moins")
+            .small_button(tr!("Caler", "Adjust"))
+            .on_hover_text(tr!(
+                "Déplace un peu la fin, là où le raccord s'entend le moins",
+                "Moves the end slightly, where the join is least audible"
+            ))
             .clicked()
         {
             looped.fit(&clip, rate);
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Fondu");
+        ui.label(tr!("Fondu", "Fade"));
         let mut fade = looped.fade * 1_000.0;
         let most = looped.start.min(looped.end - looped.start) * 1_000.0;
         let drag = DragValue::new(&mut fade)
@@ -863,7 +905,10 @@ fn loop_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) {
             .suffix(" ms");
         if ui
             .add(drag)
-            .on_hover_text("De la fin de la boucle vers son début")
+            .on_hover_text(tr!(
+                "De la fin de la boucle vers son début",
+                "From the end of the loop towards its start"
+            ))
             .changed()
         {
             looped.fade = fade / 1_000.0;
@@ -874,8 +919,11 @@ fn loop_editor(ui: &mut Ui, pad: &mut Pad, media: &Media) {
 fn envelope_editor(ui: &mut Ui, pad: &mut Pad) {
     let mut on = pad.envelope.is_some();
     if ui
-        .checkbox(&mut on, "Enveloppe propre")
-        .on_hover_text("Volume de ce son dans le temps, à la place de l'extinction du kit")
+        .checkbox(&mut on, tr!("Enveloppe propre", "Own envelope"))
+        .on_hover_text(tr!(
+            "Volume de ce son dans le temps, à la place de l'extinction du kit",
+            "Volume of this sound over time, instead of the kit's release"
+        ))
         .changed()
     {
         pad.envelope = on.then(PadEnvelope::default);
@@ -891,16 +939,16 @@ fn envelope_editor(ui: &mut Ui, pad: &mut Pad) {
                 .fixed_decimals(0)
                 .suffix(" ms")
         };
-        ui.label("Attaque");
+        ui.label(tr!("Attaque", "Attack"));
         ui.add(time(&mut envelope.attack_ms));
         ui.end_row();
-        ui.label("Déclin");
+        ui.label(tr!("Déclin", "Decay"));
         ui.add(time(&mut envelope.decay_ms));
         ui.end_row();
-        ui.label("Maintien");
+        ui.label(tr!("Maintien", "Sustain"));
         ui.add(percent(&mut envelope.sustain, 0.0..=1.0));
         ui.end_row();
-        ui.label("Extinction");
+        ui.label(tr!("Extinction", "Release"));
         ui.add(time(&mut envelope.release_ms));
         ui.end_row();
     });

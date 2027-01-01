@@ -49,6 +49,7 @@
 | 42. Voix | Double-clic sur un clip audio : ses notes chantées, leur hauteur et son mouvement. Une note se tire à la main ou va à la hauteur juste la plus proche, gamme du projet ou demi-ton, avec une force et une stabilité au choix ; elle se scinde, et reprend sa hauteur d'origine. Le timbre ne change pas. Sur une phrase parlée de synthèse, les notes corrigées arrivent presque toutes à moins de 5 centièmes de demi-ton, et les autres sont identiques échantillon par échantillon. Volume dessiné sur le clip. Accordeur sur l'entrée, de la basse à cinq cordes à la voix |
 | 43. Plusieurs cœurs | Un projet de 128 pistes, avec 40 instruments chargés et autant de réverbérations, demandait 171 % du temps disponible sur un cœur ; réparti sur huit threads, il en prend 29 %. Sur une vraie sortie son, la lecture avance de 21 s en 21 s, contre 11 s sur un seul cœur. Même son à l'échantillon près quel que soit le nombre de threads, et l'export en profite. Charge totale en bas de la fenêtre ; un clic montre celle de chaque piste |
 | 44. Contrôleurs et synchronisation | Clic droit sur un volume ou un panoramique, ou bouton A pour tout autre réglage, plugins compris : « Lier à un bouton du contrôleur », puis le tourner. Le réglage attend que le bouton passe par sa valeur, donc sans saut. « Écrire » (touche W) : pendant la lecture, chaque réglage bougé dessine sa courbe, datée par ce qui s'entendait ; une prise de volume se relit à moins de 0,15 dB, ou d'un cran de contrôleur. Une piste MIDI joue un appareil extérieur, au clavier comme dans les clips. Horloge MIDI envoyée, avec départ, arrêt et position : sur une vraie sortie son, 99 % des battements partent à moins de 2 ms de ce qui s'entend, et rien ne dérive en dix minutes, même avec une carte son qui va plus vite que l'ordinateur |
+| 45. Interface pour tous | Anglais en plus du français, d'après la langue du système ou au choix : environ 1 450 textes, et les noms des sons fournis. Fenêtre « Préférences » : langue, thème clair ou sombre, taille de 75 à 200 %, raccourcis à changer un par un. Menu « Aide » : neuf pages, des premiers pas aux pannes courantes. Au clavier seul : pistes, clips, notes, frappes, réglages, menus du clic droit et export ; les courbes et la retouche d'une voix restent à la souris. Un test parcourt toutes les fenêtres et refuse un bouton sans nom pour un lecteur d'écran, un autre un mot français resté dans l'interface anglaise |
 
 ## À valider avec du vrai matériel
 
@@ -63,6 +64,8 @@
   boîte à rythme extérieurs, calés dix minutes sur l'horloge (étape 44) ;
 - l'accordeur avec un micro ou une guitare, et la correction d'une vraie voix chantée (étape 42) ;
 - deux micros ou plus sur une interface audio, une piste chacun (étape 26) ;
+- l'interface avec un vrai lecteur d'écran (Narrateur, NVDA, VoiceOver ou Orca), et un premier
+  morceau enregistré et exporté en anglais par une personne qui ne parle pas français (étape 45) ;
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
 - la mise à jour en un clic, avec les deux versions publiées après la 0.6.0, sous Windows,
@@ -82,7 +85,6 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
 |---|---|---|
 | **Version 0.7 : retoucher et mixer** | | |
 | **Version 0.8 : matériel et solidité** | | |
-| 45. Interface pour tous | Anglais en plus du français ; thème et taille de l'interface au choix ; raccourcis modifiables ; aide intégrée ; parcours complet au clavier et au lecteur d'écran | Une personne qui ne parle pas français enregistre et exporte un morceau sans aide |
 | 46. Solidité | Projet rouvert sans le plugin qui l'a fait planter ; versions précédentes du projet gardées et comparables ; fichiers manquants à retrouver ; essai continu de plusieurs heures ; format du projet figé pour la version 1.0 | Aucun plantage de plugin ne fait perdre plus de quelques secondes, et tous les projets depuis la 0.1 s'ouvrent |
 | **Version 0.9 : intelligence artificielle** | | |
 | 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
@@ -372,3 +374,13 @@ mixer, puis le matériel et la solidité, enfin l'intelligence artificielle. Cha
   le moteur n'est pas réglé pendant qu'il sonne.
 - Les lettres du pas à pas comptent par leur place, pas par leur nom : la même disposition
   sert en AZERTY et en QWERTY. `PianoRoll::keys` passe donc avant les raccourcis.
+- Un texte montré passe toujours par `tr!`, `trf!` ou `Text` (`daw-core/lang.rs`), français puis
+  anglais. Un nom écrit dans un fichier ou qui sert de clé reste en français : seul son affichage
+  change (`sounds::shown`).
+- Un raccourci est un `Gesture` (`shortcuts.rs`), jamais une touche lue ailleurs ; menus, bulles et
+  aide affichent le sien. Font exception les touches d'un éditeur qui a le focus.
+- Flèches et Entrée vont d'abord à ce qui a le focus ; les raccourcis ne les prennent que sur une
+  piste, un clip, ou quand rien n'a le focus (`Timeline::owns`).
+- Un réglage prend son nom, pour un lecteur d'écran, dans le texte à sa gauche (`names.rs`). Un
+  bouton qui ne montre qu'un signe utilise `says`, une zone dessinée `region`.
+- `App::with` ouvre la fenêtre entière sans son ni plugins : `app/trial.rs` la conduit au clavier.

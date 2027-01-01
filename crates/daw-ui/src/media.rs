@@ -1,5 +1,6 @@
 //! Fichiers audio décodés, partagés par tous les clips qui les utilisent.
 
+use daw_core::tr;
 use std::collections::{HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
@@ -311,7 +312,9 @@ impl Media {
                     workers += 1;
                     continue;
                 }
-                Err(TryRecvError::Disconnected) => Err("le décodeur s'est arrêté".to_owned()),
+                Err(TryRecvError::Disconnected) => {
+                    Err(tr!("le décodeur s'est arrêté", "the decoder has stopped").to_owned())
+                }
             };
             *source = match result {
                 Ok(audio) => Source::Ready(audio),

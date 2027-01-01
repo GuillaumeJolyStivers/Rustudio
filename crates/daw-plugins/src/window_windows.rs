@@ -1,6 +1,7 @@
 //! Fenêtre Windows qui accueille l'interface d'un plugin. Les messages sont
 //! distribués par la boucle de Rustudio, sur le même thread.
 
+use daw_core::tr;
 use std::cell::Cell;
 use std::ptr::{null, null_mut};
 use std::sync::Once;
@@ -72,7 +73,9 @@ impl PluginWindow {
             );
             let window = Self { handle, shared };
             if handle.is_null() {
-                return Err("Windows a refusé la fenêtre".to_owned());
+                return Err(
+                    tr!("Windows a refusé la fenêtre", "Windows refused the window").to_owned(),
+                );
             }
             SetWindowLongPtrW(
                 handle,

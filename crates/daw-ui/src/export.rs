@@ -1,6 +1,8 @@
 //! Export du projet : ce qu'on en garde, sa répartition en fichiers et le suivi du
 //! rendu.
 
+use daw_core::lang::percent_sign;
+use daw_core::{tr, trf};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -237,9 +239,17 @@ pub fn show_window(
     let mut confirmed = false;
     let selected = project.clips().any(|clip| selection.contains(&clip.id));
     let spans = [
-        (Span::All, "Tout le projet", true),
-        (Span::Loop, "La boucle", project.loop_range.is_set()),
-        (Span::Selection, "Les clips choisis, seuls", selected),
+        (Span::All, tr!("Tout le projet", "Whole project"), true),
+        (
+            Span::Loop,
+            tr!("La boucle", "The loop"),
+            project.loop_range.is_set(),
+        ),
+        (
+            Span::Selection,
+            tr!("Les clips choisis, seuls", "Selected clips only"),
+            selected,
+        ),
     ];
     if !spans
         .iter()
@@ -247,83 +257,148 @@ pub fn show_window(
     {
         choice.span = Span::All;
     }
-    Window::new("Exporter")
+    Window::new(tr!("Exporter", "Export"))
         .open(open)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            Grid::new("export").num_columns(2).spacing(vec2(16.0, 10.0)).show(ui, |ui| {
-                ui.label("Étendue");
-                ui.vertical(|ui| {
-                    for (span, name, usable) in spans {
-                        ui.add_enabled_ui(usable, |ui| {
-                            ui.radio_value(&mut choice.span, span, name);
-                        });
-                    }
-                });
-                ui.end_row();
-                ui.label("Fichiers");
-                ui.vertical(|ui| {
-                    ui.radio_value(&mut choice.division, Division::Mix, "Un seul, le mixage");
-                    ui.radio_value(&mut choice.division, Division::Tracks, "Un par piste, effets de bus compris")
-                        .on_hover_text("Chaque piste emporte sa part de l'écho et de la réverbération des bus.");
-                    ui.radio_value(&mut choice.division, Division::Buses, "Un par piste directe et un par bus")
-                        .on_hover_text("Les pistes envoyées dans un bus sont réunies dans son fichier. Additionnés, ces fichiers redonnent le mixage, sans les effets du mixage général ni le limiteur.");
-                });
-                ui.end_row();
-                ui.label("Format");
-                ComboBox::from_id_salt("encoding")
-                    .selected_text(choice.encoding.name())
-                    .height(300.0)
-                    .show_ui(ui, |ui| {
-                        for encoding in Encoding::ALL {
-                            ui.selectable_value(&mut choice.encoding, encoding, encoding.name());
+            Grid::new("export")
+                .num_columns(2)
+                .spacing(vec2(16.0, 10.0))
+                .show(ui, |ui| {
+                    ui.label(tr!("Étendue", "Range"));
+                    ui.vertical(|ui| {
+                        for (span, name, usable) in spans {
+                            ui.add_enabled_ui(usable, |ui| {
+                                ui.radio_value(&mut choice.span, span, name);
+                            });
                         }
                     });
-                ui.end_row();
-                if choice.encoding.is_lossy() {
-                    ui.label("Débit");
-                    ComboBox::from_id_salt("kbps")
-                        .selected_text(format!("{} kbit/s", choice.kbps))
+                    ui.end_row();
+                    ui.label(tr!("Fichiers", "Files"));
+                    ui.vertical(|ui| {
+                        ui.radio_value(
+                            &mut choice.division,
+                            Division::Mix,
+                            tr!("Un seul, le mixage", "Just one, the mix"),
+                        );
+                        ui.radio_value(
+                            &mut choice.division,
+                            Division::Tracks,
+                            tr!(
+                                "Un par piste, effets de bus compris",
+                                "One per track, bus effects included"
+                            ),
+                        )
+                        .on_hover_text(tr!(
+                            "Chaque piste emporte sa part de l'écho et de la réverbération des \
+                             bus.",
+                            "Each track carries its share of the echo and reverb of the buses."
+                        ));
+                        ui.radio_value(
+                            &mut choice.division,
+                            Division::Buses,
+                            tr!(
+                                "Un par piste directe et un par bus",
+                                "One per direct track and one per bus"
+                            ),
+                        )
+                        .on_hover_text(tr!(
+                            "Les pistes envoyées dans un bus sont réunies dans son fichier. \
+                             Additionnés, ces fichiers redonnent le mixage, sans les effets du \
+                             mixage général ni le limiteur.",
+                            "Tracks sent to a bus are gathered in its file. Added together, these \
+                             files give the mix back, without the master effects or the limiter."
+                        ));
+                    });
+                    ui.end_row();
+                    ui.label("Format");
+                    ComboBox::from_id_salt("encoding")
+                        .selected_text(choice.encoding.name())
+                        .height(300.0)
                         .show_ui(ui, |ui| {
-                            for kbps in KBPS {
-                                ui.selectable_value(&mut choice.kbps, kbps, format!("{kbps} kbit/s"));
+                            for encoding in Encoding::ALL {
+                                ui.selectable_value(
+                                    &mut choice.encoding,
+                                    encoding,
+                                    encoding.name(),
+                                );
                             }
                         });
                     ui.end_row();
-                }
-                ui.label("Crêtes");
-                let mut capped = choice.capped || choice.target().is_some();
-                let ceiling = ui.add_enabled(
-                    choice.target().is_none(),
-                    Checkbox::new(&mut capped, "Jamais au-dessus de -1 dB en crête vraie"),
-                );
-                if ceiling
-                    .on_hover_text("Le fichier est mesuré une fois écrit, et décodé s'il est compressé. S'il dépasse, un limiteur retient ses crêtes ; sinon, le son n'est pas modifié.")
-                    .on_disabled_hover_text("Toujours, quand un niveau est visé.")
-                    .changed()
-                {
-                    choice.capped = capped;
-                }
-                ui.end_row();
-                ui.label("Niveau");
-                ui.add_enabled_ui(choice.division == Division::Mix, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut choice.leveled, "Viser")
-                            .on_hover_text("Règle le volume du fichier. Ses crêtes vraies restent sous -1 dB.")
-                            .on_disabled_hover_text("Des fichiers séparés gardent leurs rapports de volume.");
-                        let value = DragValue::new(&mut choice.target_lufs)
-                            .range(TARGET_LUFS)
-                            .speed(0.1)
-                            .fixed_decimals(1)
-                            .suffix(" LUFS");
-                        ui.add_enabled(choice.leveled, value);
+                    if choice.encoding.is_lossy() {
+                        ui.label(tr!("Débit", "Bitrate"));
+                        ComboBox::from_id_salt("kbps")
+                            .selected_text(format!("{} kbit/s", choice.kbps))
+                            .show_ui(ui, |ui| {
+                                for kbps in KBPS {
+                                    ui.selectable_value(
+                                        &mut choice.kbps,
+                                        kbps,
+                                        format!("{kbps} kbit/s"),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    }
+                    ui.label(tr!("Crêtes", "Peaks"));
+                    let mut capped = choice.capped || choice.target().is_some();
+                    let ceiling = ui.add_enabled(
+                        choice.target().is_none(),
+                        Checkbox::new(
+                            &mut capped,
+                            tr!(
+                                "Jamais au-dessus de -1 dB en crête vraie",
+                                "Never above -1 dB true peak"
+                            ),
+                        ),
+                    );
+                    if ceiling
+                        .on_hover_text(tr!(
+                            "Le fichier est mesuré une fois écrit, et décodé s'il est compressé. \
+                             S'il dépasse, un limiteur retient ses crêtes ; sinon, le son n'est \
+                             pas modifié.",
+                            "The file is measured once written, and decoded if it is compressed. \
+                             If it goes over, a limiter holds its peaks back; otherwise the sound \
+                             is left untouched."
+                        ))
+                        .on_disabled_hover_text(tr!(
+                            "Toujours, quand un niveau est visé.",
+                            "Always, when a level is targeted."
+                        ))
+                        .changed()
+                    {
+                        choice.capped = capped;
+                    }
+                    ui.end_row();
+                    ui.label(tr!("Niveau", "Level"));
+                    ui.add_enabled_ui(choice.division == Division::Mix, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut choice.leveled, tr!("Viser", "Target"))
+                                .on_hover_text(tr!(
+                                    "Règle le volume du fichier. Ses crêtes vraies restent sous \
+                                     -1 dB.",
+                                    "Sets the volume of the file. Its true peaks stay below -1 \
+                                     dB."
+                                ))
+                                .on_disabled_hover_text(tr!(
+                                    "Des fichiers séparés gardent leurs rapports de volume.",
+                                    "Separate files keep their relative volumes."
+                                ));
+                            let value = DragValue::new(&mut choice.target_lufs)
+                                .range(TARGET_LUFS)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix(" LUFS");
+                            ui.add_enabled(choice.leveled, value);
+                        });
                     });
+                    ui.end_row();
                 });
-                ui.end_row();
-            });
             ui.add_space(6.0);
-            confirmed = ui.add_enabled_ui(ready, |ui| ui.button("Exporter…").clicked()).inner;
+            confirmed = ui
+                .add_enabled_ui(ready, |ui| ui.button(tr!("Exporter…", "Export…")).clicked())
+                .inner;
         });
     if confirmed {
         *open = false;
@@ -402,15 +477,15 @@ impl Exporting {
         };
         let done = current.progress.frames() * 100 / current.frames.max(1);
         let state = if done < 100 {
-            format!("{done} %")
+            format!("{done}{}", percent_sign())
         } else {
-            "finition".to_owned()
+            tr!("finition", "finishing").to_owned()
         };
         if self.total == 1 {
-            format!("Export : {state}")
+            trf!("Export : {state}", "Export: {state}")
         } else {
             let number = self.total - self.waiting.len();
-            format!("Export {number}/{} : {state}", self.total)
+            trf!("Export {number}/{} : {state}", "Export {number}/{}: {state}"; self.total)
         }
     }
 
@@ -433,14 +508,18 @@ impl Exporting {
                     self.current = None;
                 }
                 Ok(Err(ExportError::Cancelled)) => {
-                    return Some(Ok("Export abandonné.".to_owned()));
+                    return Some(Ok(tr!("Export abandonné.", "Export cancelled.").to_owned()));
                 }
                 Ok(Err(error)) => {
                     let name = file_name(&current.path);
                     return Some(Err(format!("{name} : {error}.")));
                 }
                 Err(TryRecvError::Disconnected) => {
-                    return Some(Err("L'export s'est arrêté.".to_owned()));
+                    return Some(Err(tr!(
+                        "L'export s'est arrêté.",
+                        "The export has stopped."
+                    )
+                    .to_owned()));
                 }
             }
         }
@@ -449,7 +528,10 @@ impl Exporting {
         };
         match self.start(ctx, path, &project, media, plugins, rate) {
             Ok(()) => None,
-            Err(error) => Some(Err(format!("Export refusé : {error}."))),
+            Err(error) => Some(Err(trf!(
+                "Export refusé : {error}.",
+                "Export refused: {error}."
+            ))),
         }
     }
 
@@ -463,14 +545,16 @@ impl Exporting {
         rate: Option<u32>,
     ) -> Result<(), String> {
         if rate != Some(self.sample_rate) {
-            return Err("la sortie audio a changé".to_owned());
+            return Err(tr!("la sortie audio a changé", "the audio output has changed").to_owned());
         }
         // Un export où il manque des sons doit être refusé, pas incomplet.
         let missing = project.files().find(|file| media.get(file).is_none());
         let mut clips = project.clips().filter(|clip| !clip.is_midi());
         let unready = clips.find(|clip| media.of_clip(clip).is_none());
         if let Some(file) = missing.or(unready.map(|clip| clip.source.as_path())) {
-            return Err(format!("{} est illisible ou introuvable", file_name(file)));
+            return Err(
+                trf!("{} est illisible ou introuvable", "{} is unreadable or not found"; file_name(file)),
+            );
         }
         let mut setup = full_setup(project, media, self.sample_rate);
         setup.extend(plugins.offline(project, self.sample_rate)?);
@@ -511,28 +595,37 @@ impl Exporting {
         let true_peak = gain_to_db(self.true_peak);
         let capped = self.choice.capped || self.choice.target().is_some();
         if capped && true_peak > CEILING_DB {
-            return Err(format!(
-                "Exporté : {place}, mais la crête vraie atteint {true_peak:.1} dB. Choisissez un débit plus élevé."
+            return Err(trf!(
+                "Exporté : {place}, mais la crête vraie atteint {true_peak:.1} dB. \
+                 Choisissez un débit plus élevé.",
+                "Exported: {place}, but the true peak reaches {true_peak:.1} dB. \
+                 Choose a higher bitrate."
             ));
         }
         let clips = !capped && self.choice.encoding != Encoding::Wav32;
         if clips && self.peak > 1.0 {
-            return Err(format!(
-                "Exporté : {place}, mais saturé de {:.1} dB. Baissez le volume général.",
+            return Err(trf!(
+                "Exporté : {place}, mais saturé de {:.1} dB. Baissez le volume général.", "Exported: {place}, but clipped by {:.1} \
+                                                                                           dB. Turn the master volume down.";
                 gain_to_db(self.peak)
             ));
         }
         if self.total > 1 {
-            return Ok(format!("{} fichiers exportés : {place}", self.total));
+            return Ok(
+                trf!("{} fichiers exportés : {place}", "{} files exported: {place}"; self.total),
+            );
         }
         let Some(loudness) = self.loudness else {
-            return Ok(format!("Exporté : {place}"));
+            return Ok(trf!("Exporté : {place}", "Exported: {place}"));
         };
         let target = self.choice.target().map(f64::from);
         let missed = target.filter(|target| (target - loudness).abs() > FAR_LU);
-        let missed = missed.map_or(String::new(), |target| format!(", au lieu de {target:.1}"));
-        Ok(format!(
-            "Exporté : {place} ({loudness:.1} LUFS{missed}, crête vraie {true_peak:.1} dB)"
+        let missed = missed.map_or(String::new(), |target| {
+            trf!(", au lieu de {target:.1}", ", instead of {target:.1}")
+        });
+        Ok(trf!(
+            "Exporté : {place} ({loudness:.1} LUFS{missed}, crête vraie {true_peak:.1} dB)",
+            "Exported: {place} ({loudness:.1} LUFS{missed}, true peak {true_peak:.1} dB)"
         ))
     }
 }

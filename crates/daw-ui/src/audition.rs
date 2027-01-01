@@ -1,6 +1,7 @@
 //! Écoute d'un fichier avant de l'ajouter au projet : tempo d'une boucle, décodage à
 //! part, et envoi au moteur.
 
+use daw_core::trf;
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -227,8 +228,8 @@ impl Audition {
                 Err(TryRecvError::Disconnected) => {
                     self.loading = None;
                     self.wanted = None;
-                    return Err(format!(
-                        "{} : le décodeur s'est arrêté",
+                    return Err(trf!(
+                        "{} : le décodeur s'est arrêté", "{}: the decoder has stopped";
                         file_name(&order.path)
                     ));
                 }

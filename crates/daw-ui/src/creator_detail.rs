@@ -1,5 +1,6 @@
 //! Réglages détaillés du créateur de sons : sources, filtres, mouvements et liaisons.
 
+use daw_core::{lang::Text, tr, trf};
 use std::path::PathBuf;
 
 use daw_core::sound::{
@@ -16,6 +17,7 @@ use crate::browser::Dragged;
 use crate::kit::key_control;
 use crate::knob::{Knobs, LINK_COLOR, amount, handle};
 use crate::media::{Media, file_name};
+use crate::names::{Says, region};
 use crate::sound_params::{
     BEATS, FILTER_KINDS, Family, LFO_SHAPES, SHAPES, TABLES, WARPS, envelope_name, full_name,
     motion_name, name_in, of_source,
@@ -48,7 +50,10 @@ impl Detail {
         };
         let name = file_name(&path);
         if media.has_failed(&path) {
-            self.error = Some(format!("{name} est illisible ou introuvable."));
+            self.error = Some(trf!(
+                "{name} est illisible ou introuvable.",
+                "{name} is unreadable or not found."
+            ));
             return;
         }
         let Some(audio) = media.get(&path) else {
@@ -56,7 +61,10 @@ impl Detail {
             return;
         };
         let Some((left, right)) = audio.clip.samples() else {
-            self.error = Some(format!("{name} est trop long : 30 secondes au plus."));
+            self.error = Some(trf!(
+                "{name} est trop long : 30 secondes au plus.",
+                "{name} is too long: 30 seconds at most."
+            ));
             return;
         };
         let mono: Vec<f32> = left.iter().zip(right).map(|(l, r)| (l + r) / 2.0).collect();
@@ -68,7 +76,12 @@ impl Detail {
                     warp: daw_core::sound::Warp::None,
                 };
             }
-            None => self.error = Some(format!("{name} : aucune onde à en tirer.")),
+            None => {
+                self.error = Some(trf!(
+                    "{name} : aucune onde à en tirer.",
+                    "{name}: no wave to get from it."
+                ))
+            }
         }
     }
 
@@ -108,7 +121,10 @@ impl Detail {
     ) {
         let (curves, curve) = knobs;
         ui.horizontal(|ui| {
-            ui.weak("Mouvements à tirer vers un réglage :");
+            ui.weak(tr!(
+                "Mouvements à tirer vers un réglage :",
+                "Movements to drag onto a setting:"
+            ));
             for motion in Motion::all() {
                 if !matches!(motion, Motion::Envelope(_) | Motion::Lfo(_)) {
                     handle(ui, motion);
@@ -140,7 +156,7 @@ impl Detail {
             for rank in 0..FILTERS {
                 block(ui, SMALL_WIDTH, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong(format!("Filtre {}", rank + 1));
+                        ui.strong(trf!("Filtre {}", "Filter {}"; rank + 1));
                         let kind = &mut sound.filters[rank];
                         choice(ui, ("filtre", rank), &FILTER_KINDS, kind);
                     });
@@ -161,10 +177,16 @@ impl Detail {
             }
             block(ui, BLOCK_WIDTH + 124.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong("Son");
+                    ui.strong(tr!("Son", "Sound"));
                     play_choice(ui, &mut sound.play);
-                    ui.checkbox(&mut sound.parallel, "Filtres côte à côte")
-                        .on_hover_text("Au lieu de l'un après l'autre");
+                    ui.checkbox(
+                        &mut sound.parallel,
+                        tr!("Filtres côte à côte", "Filters side by side"),
+                    )
+                    .on_hover_text(tr!(
+                        "Au lieu de l'un après l'autre",
+                        "Instead of one after the other"
+                    ));
                 });
                 let params = GlobalParam::ALL.iter().copied();
                 let (play, parallel) = (sound.play, sound.parallel);
@@ -195,8 +217,11 @@ impl Detail {
                     });
                     envelope_picture(ui, sound, rank);
                     let whole = &mut sound.one_shot[usize::from(rank)];
-                    ui.checkbox(whole, "Va à son terme")
-                        .on_hover_text("Même si la touche est relâchée, comme une percussion");
+                    ui.checkbox(whole, tr!("Va à son terme", "Runs to its end"))
+                        .on_hover_text(tr!(
+                            "Même si la touche est relâchée, comme une percussion",
+                            "Even if the key is released, like a percussion"
+                        ));
                     let params = EnvelopeParam::ALL.iter();
                     let params = params.map(|param| Param::Envelope(rank, *param));
                     grid(
@@ -218,25 +243,40 @@ impl Detail {
                     let lfo = &mut sound.lfos[usize::from(rank)];
                     choice(ui, ("forme", rank), &LFO_SHAPES, &mut lfo.shape);
                     shape_picture(ui, lfo.shape);
-                    let current = lfo.beats.map_or("Vitesse libre", |beats| {
-                        let near = |known: &&(f32, &str)| (known.0 - beats).abs() < 1.0e-3;
-                        BEATS
-                            .iter()
-                            .find(near)
-                            .map_or("Autre durée", |(_, name)| name)
-                    });
+                    let current = lfo
+                        .beats
+                        .map_or(tr!("Vitesse libre", "Free speed"), |beats| {
+                            let near = |known: &&(f32, Text)| (known.0 - beats).abs() < 1.0e-3;
+                            BEATS
+                                .iter()
+                                .find(near)
+                                .map_or(tr!("Autre durée", "Other length"), |(_, name)| name.get())
+                        });
                     ComboBox::from_id_salt(("cycle", rank))
                         .selected_text(current)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut lfo.beats, None, "Vitesse libre");
+                            ui.selectable_value(
+                                &mut lfo.beats,
+                                None,
+                                tr!("Vitesse libre", "Free speed"),
+                            );
                             for (beats, name) in BEATS {
-                                ui.selectable_value(&mut lfo.beats, Some(beats), name);
+                                ui.selectable_value(&mut lfo.beats, Some(beats), name.get());
                             }
                         })
                         .response
-                        .on_hover_text("Durée d'un cycle, calée sur le tempo ou non");
-                    ui.checkbox(&mut lfo.free, "Continue entre les notes")
-                        .on_hover_text("Sinon, chaque note la fait repartir du début");
+                        .on_hover_text(tr!(
+                            "Durée d'un cycle, calée sur le tempo ou non",
+                            "Length of a cycle, locked to the tempo or not"
+                        ));
+                    ui.checkbox(
+                        &mut lfo.free,
+                        tr!("Continue entre les notes", "Continues between notes"),
+                    )
+                    .on_hover_text(tr!(
+                        "Sinon, chaque note la fait repartir du début",
+                        "Otherwise, each note restarts it from the beginning"
+                    ));
                     let synced = lfo.beats.is_some();
                     let params = LfoParam::ALL.iter();
                     let params = params.filter(|param| !(synced && **param == LfoParam::Rate));
@@ -284,7 +324,7 @@ impl Detail {
                 });
             }
             SourceKind::Fm { algorithm } => {
-                let name = |rank: u8| format!("Montage {}", rank + 1);
+                let name = |rank: u8| trf!("Montage {}", "Layout {}"; rank + 1);
                 ComboBox::from_id_salt(("montage", id))
                     .selected_text(name(*algorithm))
                     .show_ui(ui, |ui| {
@@ -293,7 +333,10 @@ impl Detail {
                         }
                     })
                     .response
-                    .on_hover_text("Façon dont les quatre opérateurs se modulent");
+                    .on_hover_text(tr!(
+                        "Façon dont les quatre opérateurs se modulent",
+                        "How the four operators modulate each other"
+                    ));
             }
             SourceKind::Sample {
                 grains,
@@ -301,11 +344,15 @@ impl Detail {
                 root,
             } => {
                 ui.horizontal(|ui| {
-                    ui.checkbox(grains, "Grains")
-                        .on_hover_text("Découpe le son en grains, joués en nuage");
-                    ui.checkbox(looped, "En boucle");
-                    ui.add(key_control(root, 0..=127))
-                        .on_hover_text("Touche où le son garde sa hauteur");
+                    ui.checkbox(grains, "Grains").on_hover_text(tr!(
+                        "Découpe le son en grains, joués en nuage",
+                        "Cuts the sound into grains, played as a cloud"
+                    ));
+                    ui.checkbox(looped, tr!("En boucle", "Looped"));
+                    ui.add(key_control(root, 0..=127)).on_hover_text(tr!(
+                        "Touche où le son garde sa hauteur",
+                        "Key at which the sound keeps its pitch"
+                    ));
                 });
             }
         }
@@ -320,8 +367,12 @@ impl Detail {
         let (text, hint) = match &slot.files[rank] {
             Some(path) => (file_name(path), path.display().to_string()),
             None => (
-                "Choisir un fichier audio…".to_owned(),
-                "Ou tirez-le ici depuis le volet de fichiers".to_owned(),
+                tr!("Choisir un fichier audio…", "Choose an audio file…").to_owned(),
+                tr!(
+                    "Ou tirez-le ici depuis le volet de fichiers",
+                    "Or drag it here from the file panel"
+                )
+                .to_owned(),
             ),
         };
         let button = eframe::egui::Button::new(text).truncate();
@@ -340,11 +391,14 @@ impl Detail {
         }
         if let Some(path) = &slot.files[rank] {
             let problem = if media.has_failed(path) {
-                Some("Illisible ou introuvable")
+                Some(tr!("Illisible ou introuvable", "Unreadable or not found"))
             } else {
                 let audio = media.get(path);
                 let long = audio.is_some_and(|audio| audio.clip.samples().is_none());
-                long.then_some("Trop long : 30 secondes au plus")
+                long.then_some(tr!(
+                    "Trop long : 30 secondes au plus",
+                    "Too long: 30 seconds at most"
+                ))
             };
             if let Some(problem) = problem {
                 ui.colored_label(ui.visuals().error_fg_color, problem);
@@ -364,6 +418,7 @@ impl Detail {
         );
         let size = vec2(BLOCK_WIDTH, 84.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+        region(&response, tr!("Forme de l'onde", "Shape of the wave"), "");
         let place = Param::Source(rank as u8, SourceParam::Position);
         let position = slot.settings.get(place);
         let accent = ui.visuals().selection.bg_fill;
@@ -406,12 +461,14 @@ impl Detail {
             }
             let mut traced = response.drag_started();
             if !response.dragged() {
-                response.on_hover_text(
-                    "Dessinez l'onde à la souris. En gris, ce que « Position » en laisse entendre.",
-                );
+                response.on_hover_text(tr!(
+                    "Dessinez l'onde à la souris. En gris, ce que « Position » en laisse \
+                     entendre.",
+                    "Draw the wave with the mouse. In grey, what “Position” lets you hear of it."
+                ));
             }
             ui.horizontal(|ui| {
-                ui.menu_button("Partir de…", |ui| {
+                ui.menu_button(tr!("Partir de…", "Start from…"), |ui| {
                     for shape in [Shape::Sine, Shape::Triangle, Shape::Saw, Shape::Pulse] {
                         if ui.button(name_in(&SHAPES, &shape)).clicked() {
                             slot.settings.drawn = plain(shape);
@@ -420,8 +477,11 @@ impl Detail {
                     }
                 });
                 if ui
-                    .button("Adoucir")
-                    .on_hover_text("Arrondit les angles : le son perd des aigus")
+                    .button(tr!("Adoucir", "Smooth"))
+                    .on_hover_text(tr!(
+                        "Arrondit les angles : le son perd des aigus",
+                        "Rounds the corners: the sound loses highs"
+                    ))
                     .clicked()
                 {
                     smooth(&mut slot.settings.drawn);
@@ -435,13 +495,14 @@ impl Detail {
         if matches!(kind, SourceKind::Table { .. }) {
             let waiting = matches!(&self.waves_of, Some((known, _)) if *known == rank);
             let label = if waiting {
-                "Lecture du fichier…"
+                tr!("Lecture du fichier…", "Reading the file…")
             } else {
-                "Tirer d'un fichier audio…"
+                tr!("Tirer d'un fichier audio…", "Get from an audio file…")
             };
-            let button = ui
-                .small_button(label)
-                .on_hover_text("Une note tenue devient une table d'ondes : voix, violon, moteur");
+            let button = ui.small_button(label).on_hover_text(tr!(
+                "Une note tenue devient une table d'ondes : voix, violon, moteur",
+                "A held note becomes a wavetable: voice, violin, engine"
+            ));
             let dropped = button.dnd_release_payload::<Dragged>();
             let picked = match dropped {
                 Some(dragged) => Some(dragged.0.clone()),
@@ -482,7 +543,7 @@ fn grid(ui: &mut Ui, mut knobs: Knobs, params: impl Iterator<Item = Param>) {
 fn choice<T: PartialEq + Copy>(
     ui: &mut Ui,
     salt: impl std::hash::Hash + std::fmt::Debug,
-    list: &[(T, &'static str)],
+    list: &[(T, Text)],
     value: &mut T,
 ) {
     ComboBox::from_id_salt(salt)
@@ -491,7 +552,7 @@ fn choice<T: PartialEq + Copy>(
         .height(420.0)
         .show_ui(ui, |ui| {
             for (each, name) in list {
-                ui.selectable_value(value, *each, *name);
+                ui.selectable_value(value, *each, name.get());
             }
         });
 }
@@ -633,9 +694,12 @@ fn shape_picture(ui: &mut Ui, shape: LfoShape) {
 
 fn links(ui: &mut Ui, sound: &mut SoundSettings) {
     ui.group(|ui| {
-        ui.strong("Liaisons");
+        ui.strong(tr!("Liaisons", "Links"));
         if sound.links.is_empty() {
-            ui.weak("Aucune. Tirez un mouvement jusqu'à un réglage pour qu'il le conduise.");
+            ui.weak(tr!(
+                "Aucune. Tirez un mouvement jusqu'à un réglage pour qu'il le conduise.",
+                "None. Drag a movement onto a setting to have it driven."
+            ));
             return;
         }
         let mut removed = None;
@@ -654,20 +718,21 @@ fn links(ui: &mut Ui, sound: &mut SoundSettings) {
                         });
                     ui.label(full_name(link.to));
                     amount(ui, &mut link.amount);
-                    let dose = link.via.map_or("Toujours".to_owned(), |motion| {
-                        format!("Dosée par : {}", motion_name(motion))
-                    });
+                    let dose = link.via.map_or(
+                        tr!("Toujours", "Always").to_owned(),
+                        |motion| trf!("Dosée par : {}", "Scaled by: {}"; motion_name(motion)),
+                    );
                     ComboBox::from_id_salt(("dose", rank))
                         .selected_text(dose)
                         .width(190.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut link.via, None, "Toujours");
+                            ui.selectable_value(&mut link.via, None, tr!("Toujours", "Always"));
                             for motion in Motion::all() {
                                 let name = motion_name(motion);
                                 ui.selectable_value(&mut link.via, Some(motion), name);
                             }
                         });
-                    if ui.small_button("×").on_hover_text("Délier").clicked() {
+                    if ui.small_button("×").says(tr!("Délier", "Unlink")).clicked() {
                         removed = Some(rank);
                     }
                     ui.end_row();

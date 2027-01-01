@@ -2,6 +2,7 @@
 //! notes ordinaire : ses notes sont récrites dès que le motif, le tempo ou la place du
 //! clip changent.
 
+use daw_core::{lang::Text, trf};
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
 
@@ -57,12 +58,12 @@ pub fn swung_steps(map: &TempoMap, quarters: f64, step: f64, swing: f32) -> Vec<
     steps
 }
 /// Pas par noire, et nom de la valeur d'un pas.
-pub const DIVISIONS: [(u8, &str); 5] = [
-    (2, "1/8"),
-    (3, "1/8 triolet"),
-    (4, "1/16"),
-    (6, "1/16 triolet"),
-    (8, "1/32"),
+pub const DIVISIONS: [(u8, Text); 5] = [
+    (2, Text::same("1/8")),
+    (3, Text("1/8 triolet", "1/8 triplet")),
+    (4, Text::same("1/16")),
+    (6, Text("1/16 triolet", "1/16 triplet")),
+    (8, Text::same("1/32")),
 ];
 /// Longueur d'un cycle au-delà de laquelle il n'est plus proposé en entier.
 pub const MAX_CYCLE_BARS: usize = 64;
@@ -455,7 +456,7 @@ impl Track {
     /// Premier nom libre : « A », « B »… puis « Motif 27 ».
     pub fn pattern_name(&self) -> String {
         let letters = ('A'..='Z').map(String::from);
-        let numbers = (27..).map(|number| format!("Motif {number}"));
+        let numbers = (27..).map(|number| trf!("Motif {number}", "Pattern {number}"));
         let taken = |name: &String| self.patterns.iter().any(|pattern| pattern.name == *name);
         letters
             .chain(numbers)
@@ -516,7 +517,7 @@ impl Project {
         let count = self.tracks.len();
         self.add_midi_track();
         let track = self.tracks.get_mut(count)?;
-        track.name = format!("Rythme {}", count + 1);
+        track.name = trf!("Rythme {}", "Rhythm {}"; count + 1);
         let kit = track.kit.insert(Kit::drums());
         let pattern = Pattern::new("A".to_owned(), Some(kit));
         let id = pattern.id;

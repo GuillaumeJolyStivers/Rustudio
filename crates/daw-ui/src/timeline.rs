@@ -1,6 +1,7 @@
 //! Timeline multipiste : règle, couloirs, clips, tête de lecture. Modifie
 //! directement le projet ; l'annulation et le moteur suivent d'eux-mêmes.
 
+use daw_core::{tr, trf};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -8,8 +9,8 @@ use std::ops::Range;
 use daw_core::{GridLine, LineKind, Strip, TempoMap};
 use eframe::egui::{
     Align2, Button, Color32, CornerRadius, CursorIcon, DragValue, FontId, Id, InputState, Mesh,
-    Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Painter, PointerButton, Popup, PopupCloseBehavior, Pos2, Rect, Response, Role, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
 use crate::arrange::{self, Arrange};
@@ -19,6 +20,7 @@ use crate::folders::Spot;
 use crate::hits::{self, HitEdit, HitSettings};
 use crate::joints::Crossed;
 use crate::media::Media;
+use crate::names::{Says, keep_arrows, region};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{
@@ -324,6 +326,13 @@ pub struct Place {
 }
 
 /// Zoom, défilement et geste en cours.
+/// Piste ou clip choisi au clavier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wanted {
+    Track(usize),
+    Clip(u64),
+}
+
 pub struct Timeline {
     /// Pixels par seconde.
     scale: f64,
@@ -350,6 +359,12 @@ pub struct Timeline {
     /// Lignes visibles, dans l'ordre : sans les pistes des dossiers repliés.
     rows: Vec<Row>,
     pub selected: Selection,
+    /// Piste sur laquelle agit le clavier.
+    track: Option<usize>,
+    /// Noms de pistes et clips dessinés, qui laissent les flèches aux raccourcis.
+    owned: Vec<Id>,
+    /// Ce qui doit prendre le focus dès qu'il est dessiné.
+    wanted: Option<Wanted>,
     /// Pistes qui recevront la prochaine prise, dans l'ordre où elles ont été armées.
     /// Une seule piste MIDI à la fois : les claviers n'en jouent qu'une.
     pub armed: Vec<usize>,
@@ -414,6 +429,9 @@ impl Timeline {
             rows_top: 0.0,
             rows: Vec::new(),
             selected: Selection::new(),
+            track: None,
+            owned: Vec::new(),
+            wanted: None,
             armed: Vec::new(),
             unfolded: BTreeSet::new(),
             inputs: 0,
@@ -439,6 +457,145 @@ impl Timeline {
             crossfade: false,
             lanes: Rect::NOTHING,
         }
+    }
+
+    /// Vrai si ce qui a le focus est une piste ou un clip.
+    pub fn owns(&self, id: Id) -> bool {
+        self.owned.contains(&id)
+    }
+
+    /// Piste sur laquelle agit le clavier : la dernière touchée, ou la première.
+    pub fn current(&self, project: &Project) -> Option<usize> {
+        let last = project.tracks.len().checked_sub(1)?;
+        Some(self.track.unwrap_or(0).min(last))
+    }
+
+    /// Passe à la piste voisine, sans entrer dans les dossiers repliés.
+    pub fn step_track(&mut self, project: &Project, down: bool) {
+        let shown = self.rows.iter().filter_map(|row| match row.kind {
+            RowKind::Track(index) => Some(index),
+            RowKind::Folder(_) => None,
+        });
+        let shown: Vec<_> = shown
+            .filter(|index| *index < project.tracks.len())
+            .collect();
+        let place = self
+            .track
+            .and_then(|track| shown.iter().position(|shown| *shown == track));
+        let place = match place {
+            Some(place) if down => (place + 1).min(shown.len() - 1),
+            Some(place) => place.saturating_sub(1),
+            None => 0,
+        };
+        if let Some(track) = shown.get(place) {
+            self.track = Some(*track);
+            self.wanted = Some(Wanted::Track(*track));
+        }
+    }
+
+    /// Choisit le clip voisin sur la piste du clavier. Renvoie son début.
+    pub fn step_clip(&mut self, project: &Project, forward: bool) -> Option<f64> {
+        let held = self.selected.iter().find_map(|id| project.find(*id));
+        let held = held.filter(|(track, _)| self.track.is_none_or(|current| current == *track));
+        let track = held.map(|(track, _)| track).or(self.current(project))?;
+        let clips = &project.tracks[track].clips;
+        let mut order: Vec<_> = clips.iter().map(|clip| (clip.start, clip.id)).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let held = held.map(|(track, rank)| project.tracks[track].clips[rank].id);
+        let place = held.and_then(|held| order.iter().position(|(_, id)| *id == held));
+        let place = match place {
+            Some(place) if forward => place + 1,
+            Some(place) => place.checked_sub(1)?,
+            None => 0,
+        };
+        let (start, id) = *order.get(place)?;
+        self.track = Some(track);
+        self.select(id, false);
+        self.wanted = Some(Wanted::Clip(id));
+        self.reveal(start);
+        Some(start)
+    }
+
+    /// Ramène cet instant dans la vue s'il en est sorti.
+    fn reveal(&mut self, time: f64) {
+        let shown = self.width / self.scale;
+        if !(self.origin..self.origin + shown * 0.95).contains(&time) {
+            self.origin = (time - shown * 0.1).max(0.0);
+        }
+    }
+
+    /// Ouvre le clip choisi dans son éditeur.
+    pub fn open_selected(&mut self, project: &Project) {
+        let first = self.selected.iter().find_map(|id| project.find(*id));
+        let Some((track, rank)) = first else {
+            return;
+        };
+        let clip = &project.tracks[track].clips[rank];
+        if clip.is_midi() {
+            self.opened = Some(clip.id);
+        } else {
+            self.sung = Some(clip.id);
+        }
+    }
+
+    /// Décale les clips choisis de tant de temps.
+    pub fn nudge(&mut self, project: &mut Project, beats: i32) {
+        let map = project.tempo_map();
+        self.shift(
+            project,
+            |first| {
+                let quarters = map.quarters(first);
+                let beat = map.section(quarters).signature.beat() * f64::from(beats);
+                map.seconds((quarters + beat).max(0.0)) - first
+            },
+            0,
+        );
+    }
+
+    /// Passe les clips choisis sur la piste voisine qui les accepte.
+    pub fn change_track(&mut self, project: &mut Project, down: bool) {
+        self.shift(project, |_| 0.0, if down { 1 } else { -1 });
+    }
+
+    /// Comme si l'on tirait le premier clip choisi.
+    fn shift(&mut self, project: &mut Project, by: impl Fn(f64) -> f64, rows: isize) {
+        let group = project.selected_clips(&self.selected);
+        let first = group.iter().min_by(|a, b| a.1.start.total_cmp(&b.1.start));
+        let Some((track, original)) = first.cloned() else {
+            return;
+        };
+        let id = original.id;
+        let drag = ClipDrag {
+            kind: DragKind::Move,
+            crossed: None,
+            copies: Vec::new(),
+            grabbed: original.start,
+            original,
+            group,
+        };
+        let moved = by(drag.original.start);
+        let row = track.checked_add_signed(rows).unwrap_or(0);
+        drag.move_clips(project, &project.tempo_map(), moved, Some(row));
+        if let Some((track, rank)) = project.find(id) {
+            self.track = Some(track);
+            self.wanted = Some(Wanted::Clip(id));
+            self.reveal(project.tracks[track].clips[rank].start);
+        }
+    }
+
+    /// Une piste ou un clip garde les flèches, et prend le focus si le clavier l'a choisi.
+    /// Vrai s'il vient de le recevoir autrement que par la souris.
+    fn take_focus(&mut self, response: &Response, kind: Wanted) -> bool {
+        self.owned.push(response.id);
+        if self.wanted == Some(kind) {
+            self.wanted = None;
+            response.request_focus();
+        }
+        if response.has_focus() {
+            keep_arrows(response);
+        }
+        let clicking = response.ctx.input(|input| input.pointer.any_down());
+        response.gained_focus() && !clicking
     }
 
     /// Attaques retenues dans les clips, de 0 à 1.
@@ -642,6 +799,7 @@ impl Timeline {
         self.edit_loop(ui, loop_bar, project);
         let ruler_response =
             ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
+        region(&ruler_response, tr!("Règle", "Ruler"), "");
         // Au clic ou au relâchement : un seul saut par geste.
         if (ruler_response.clicked() || ruler_response.drag_stopped())
             && let Some(pointer) = ruler_response.interact_pointer_pos()
@@ -669,6 +827,7 @@ impl Timeline {
 
         let mut chosen = None;
         let mut moved = None;
+        self.owned.clear();
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -686,6 +845,14 @@ impl Timeline {
                     };
                     let size = vec2(ui.available_width(), row.height);
                     let (whole, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let aimed = match self.wanted {
+                        Some(Wanted::Track(track)) => track == index,
+                        Some(Wanted::Clip(id)) => project.find(id).is_some_and(|f| f.0 == index),
+                        None => false,
+                    };
+                    if aimed {
+                        ui.scroll_to_rect(whole, None);
+                    }
                     if !ui.is_rect_visible(whole) {
                         continue;
                     }
@@ -720,7 +887,20 @@ impl Timeline {
                     };
                     let action =
                         strip::show(strip_ui, project, index, meter, &mut armed, &mut panel);
+                    let (action, name) = action;
                     chosen = action.map(|action| (index, action)).or(chosen);
+                    if let Some(name) = name {
+                        if name.clicked() {
+                            self.track = Some(index);
+                        }
+                        if self.take_focus(&name, Wanted::Track(index)) {
+                            self.track = Some(index);
+                        }
+                    }
+                    if self.track == Some(index) {
+                        let line = Stroke::new(1.5, ui.visuals().selection.stroke.color);
+                        ui.painter().rect_stroke(place, 3, line, StrokeKind::Inside);
+                    }
                     if armed != was_armed {
                         self.arm(project, index, armed);
                     }
@@ -848,7 +1028,7 @@ impl Timeline {
                 if !chosen.contains(&index) {
                     chosen = vec![index];
                 }
-                let name = format!("Dossier {}", project.folders.len() + 1);
+                let name = trf!("Dossier {}", "Folder {}"; project.folders.len() + 1);
                 let (_, moves) = project.add_folder(name, &chosen);
                 self.renumber(editing, |track| Some(moves.rank(track)));
             }
@@ -912,6 +1092,7 @@ impl Timeline {
         *editing = editing.and_then(strip);
         self.armed = self.armed.iter().copied().filter_map(&new).collect();
         self.unfolded = self.unfolded.iter().copied().filter_map(&new).collect();
+        self.track = self.track.and_then(&new);
     }
 
     fn toggle_takes(&mut self, track: usize) {
@@ -948,6 +1129,14 @@ impl Timeline {
             .with_min_x(head.left() + BAND)
             .with_max_x(head.left() + 24.0);
         let response = ui.interact(arrow, ui.scope_id().with(("fold", id)), Sense::click());
+        response.widget_info(|| {
+            let what = if folded {
+                tr!("Déplier le dossier", "Unfold the folder")
+            } else {
+                tr!("Replier le dossier", "Fold the folder")
+            };
+            WidgetInfo::labeled(Role::Button, true, what)
+        });
         let center = arrow.center();
         let corner = |x: f32, y: f32| center + if folded { vec2(y, x) } else { vec2(x, y) };
         let shape = vec![corner(-5.0, -3.0), corner(5.0, -3.0), corner(0.0, 4.0)];
@@ -955,9 +1144,9 @@ impl Timeline {
         ui.painter()
             .add(Shape::convex_polygon(shape, ink, Stroke::NONE));
         let hint = if folded {
-            "Montrer ses pistes"
+            tr!("Montrer ses pistes", "Show its tracks")
         } else {
-            "Cacher ses pistes"
+            tr!("Cacher ses pistes", "Hide its tracks")
         };
         if response.on_hover_text(hint).clicked() {
             folder.folded = !folded;
@@ -972,26 +1161,35 @@ impl Timeline {
             let name_width = ui.available_width() - 84.0;
             ui.scope(|ui| {
                 ui.set_width(name_width);
-                let hint = "Glisser pour déplacer le dossier, clic droit pour sa couleur";
+                let hint = tr!(
+                    "Glisser pour déplacer le dossier, clic droit pour sa couleur",
+                    "Drag to move the folder, right-click for its colour"
+                );
                 if let Some(response) = strip::name(ui, &mut folder.name, hint) {
                     if response.drag_started_by(PointerButton::Primary) {
                         self.moving = Some(RowKind::Folder(id));
                     }
                     Popup::context_menu(&response).show(|ui| {
-                        ui.menu_button("Couleur", |ui| {
+                        ui.menu_button(tr!("Couleur", "Colour"), |ui| {
                             if let Some(color) = strip::color_menu(ui, folder.color) {
                                 folder.color = color;
                             }
                         });
-                        if ui.button("Replier tous les dossiers").clicked() {
+                        if ui
+                            .button(tr!("Replier tous les dossiers", "Fold all folders"))
+                            .clicked()
+                        {
                             fold_all = Some(true);
                         }
-                        if ui.button("Déplier tous les dossiers").clicked() {
+                        if ui
+                            .button(tr!("Déplier tous les dossiers", "Unfold all folders"))
+                            .clicked()
+                        {
                             fold_all = Some(false);
                         }
                         dissolved = ui
-                            .button("Défaire le dossier")
-                            .on_hover_text("Ses pistes restent")
+                            .button(tr!("Défaire le dossier", "Undo the folder"))
+                            .on_hover_text(tr!("Ses pistes restent", "Its tracks stay"))
                             .clicked();
                     });
                 }
@@ -1233,7 +1431,11 @@ impl Timeline {
                 .max_rect(place.with_min_x((left + 4.0).min(right)));
             let inner = &mut ui.new_child(builder);
             inner.set_clip_rect(bar.intersect(ui.clip_rect()));
-            let hint = "Clic pour y aller, glisser pour déplacer, clic droit pour répéter ou déplacer la partie";
+            let hint = tr!(
+                "Clic pour y aller, glisser pour déplacer, clic droit pour répéter ou \
+                 déplacer la partie",
+                "Click to go there, drag to move, right-click to repeat or move the section"
+            );
             let Some(response) = strip::name(inner, &mut project.markers[index].name, hint) else {
                 continue;
             };
@@ -1249,7 +1451,10 @@ impl Timeline {
                 let part = project.part_at(time);
                 self.arrange = arrange::part_menu(ui, project, part).or(self.arrange);
                 ui.separator();
-                if ui.button("Supprimer le repère").clicked() {
+                if ui
+                    .button(tr!("Supprimer le repère", "Delete the marker"))
+                    .clicked()
+                {
                     removed = Some(index);
                 }
             });
@@ -1264,6 +1469,7 @@ impl Timeline {
     /// déplace ou l'étire, cliquer dessus l'active ou la coupe.
     fn edit_loop(&mut self, ui: &Ui, bar: Rect, project: &mut Project) {
         let response = ui.interact(bar, ui.scope_id().with("loop"), Sense::click_and_drag());
+        region(&response, tr!("Région de la boucle", "Loop region"), "");
         let range = project.loop_range;
         let (left, right) = (self.x(bar, range.start), self.x(bar, range.end));
         let kind_at = |x: f32| {
@@ -1309,7 +1515,11 @@ impl Timeline {
             });
         }
         if let Some(pointer) = response.hover_pos() {
-            let hint = "Glisser pour définir la boucle, cliquer dessus pour l'activer, clic droit pour en répéter les mesures";
+            let hint = tr!(
+                "Glisser pour définir la boucle, cliquer dessus pour l'activer, clic \
+                 droit pour en répéter les mesures",
+                "Drag to set the loop, click it to turn it on, right-click to repeat its bars"
+            );
             let cursor = match kind_at(pointer.x) {
                 LoopDragKind::Create => CursorIcon::Crosshair,
                 LoopDragKind::Move => CursorIcon::Grab,
@@ -1372,6 +1582,11 @@ impl Timeline {
     /// glisser pour tracer un rectangle, bouton du milieu pour défiler.
     fn background(&mut self, ui: &Ui, rect: Rect, id: Id) -> Option<f64> {
         let response = ui.interact(rect, id, Sense::click_and_drag());
+        region(
+            &response,
+            tr!("Fond des pistes", "Background of the tracks"),
+            "",
+        );
         if response.dragged_by(PointerButton::Middle) {
             self.pan(f64::from(response.drag_delta().x));
         }
@@ -1499,7 +1714,7 @@ impl Timeline {
             ui.strong(project.strip_name(strip).unwrap_or_default());
             if ui
                 .small_button("×")
-                .on_hover_text("Masquer la courbe")
+                .says(tr!("Masquer la courbe", "Hide the curve"))
                 .clicked()
             {
                 self.curves.remove(&strip);
@@ -1521,6 +1736,11 @@ impl Timeline {
         };
         let id = ui.scope_id().with(("curve", strip));
         let response = ui.interact(lane, id, Sense::click_and_drag());
+        region(
+            &response,
+            tr!("Courbe d'automation", "Automation curve"),
+            "",
+        );
         if response.dragged_by(PointerButton::Middle) {
             self.pan(f64::from(response.drag_delta().x));
         }
@@ -1578,7 +1798,11 @@ impl Timeline {
         } else if response.hovered() {
             response
                 .on_hover_cursor(CursorIcon::Crosshair)
-                .on_hover_text("Cliquer : poser un point. Glisser : le déplacer. Clic droit : l'effacer. Alt : sans grille.");
+                .on_hover_text(tr!(
+                    "Cliquer : poser un point. Glisser : le déplacer. Clic droit : \
+                     l'effacer. Alt : sans grille.",
+                    "Click: add a point. Drag: move it. Right-click: erase it. Alt: no grid."
+                ));
         }
         if changed {
             automation::set_points(project, strip, &shown, points);
@@ -1637,6 +1861,11 @@ impl Timeline {
             }
             let id = ui.scope_id().with(("volume", clip.id));
             let response = ui.interact(hit, id, Sense::click_and_drag());
+            region(
+                &response,
+                tr!("Courbe de volume du clip", "Volume curve of the clip"),
+                "",
+            );
             if response.dragged_by(PointerButton::Middle) {
                 self.pan(f64::from(response.drag_delta().x));
             }
@@ -1657,7 +1886,13 @@ impl Timeline {
             } else if near.is_none() {
                 response
                     .on_hover_cursor(CursorIcon::Crosshair)
-                    .on_hover_text("Cliquer : poser un point. Glisser : le déplacer. Clic droit sur un point : l'effacer. Alt : sans grille. Le clip se déplace par son nom.");
+                    .on_hover_text(tr!(
+                        "Cliquer : poser un point. Glisser : le déplacer. Clic droit sur un \
+                         point : l'effacer. Alt : sans grille. Le clip se déplace par son \
+                         nom.",
+                        "Click: add a point. Drag: move it. Right-click a point: erase it. \
+                         Alt: no grid. The clip moves by its name."
+                    ));
             }
         }
         let strength = if self.draws_volume { 1.0 } else { 0.7 };
@@ -1820,7 +2055,7 @@ impl Timeline {
             painter.text(
                 lane.right_top() + vec2(-8.0, 6.0),
                 Align2::RIGHT_TOP,
-                "Gelée",
+                tr!("Gelée", "Frozen"),
                 FontId::proportional(12.0),
                 ui.visuals().strong_text_color(),
             );
@@ -1851,13 +2086,14 @@ impl Timeline {
             ui.painter().text(
                 row.left_center() + vec2(16.0, 0.0),
                 Align2::LEFT_CENTER,
-                format!("Prise {}", take + 1),
+                trf!("Prise {}", "Take {}"; take + 1),
                 FontId::proportional(12.0),
                 ui.visuals().text_color(),
             );
             let lane = row.with_min_x(row.left() + STRIP_WIDTH);
             let id = ui.scope_id().with(("take", index, take));
             let mut response = ui.interact(lane, id, Sense::click_and_drag());
+            region(&response, &trf!("Prise {}", "Take {}"; take + 1), "");
             if response.dragged_by(PointerButton::Middle) {
                 self.pan(f64::from(response.drag_delta().x));
             }
@@ -1883,7 +2119,11 @@ impl Timeline {
                 }
                 response = response
                     .on_hover_cursor(CursorIcon::Text)
-                    .on_hover_text("Glisser : jouer cette prise à cet endroit. Cliquer : dans tout le morceau. Alt : sans grille.");
+                    .on_hover_text(tr!(
+                        "Glisser : jouer cette prise à cet endroit. Cliquer : dans tout le \
+                         morceau. Alt : sans grille.",
+                        "Drag: play this take there. Click: in the whole song. Alt: no grid."
+                    ));
             }
             let painter = self.grid(ui, lane, beats);
             for clip in track.clips.iter().filter(has_take) {
@@ -2017,7 +2257,8 @@ impl Timeline {
         if let Some(pointer) = response.hover_pos() {
             let kind = self.grab_at(rect, clip, pointer);
             if kind == DragKind::Repeat {
-                response = response.on_hover_text("Tirer pour répéter le clip");
+                response = response
+                    .on_hover_text(tr!("Tirer pour répéter le clip", "Drag to repeat the clip"));
             }
             response = response.on_hover_cursor(match self.drag_kind(ui, kind, clip) {
                 DragKind::Move => CursorIcon::Grab,
@@ -2045,22 +2286,43 @@ impl Timeline {
                         self.stretch_edit = stretch::menu(ui, clip).or(self.stretch_edit);
                         ui.separator();
                         if ui
-                            .button("Corriger la voix…")
-                            .on_hover_text("Double-clic - montre les notes chantées et leur hauteur")
+                            .button(tr!("Corriger la voix…", "Correct the voice…"))
+                            .on_hover_text(tr!(
+                                "Double-clic - montre les notes chantées et leur hauteur",
+                                "Double-click - shows the sung notes and their pitch"
+                            ))
                             .clicked()
                         {
                             self.sung = Some(clip.id);
                             ui.close();
                         }
-                        ui.checkbox(&mut self.draws_volume, "Dessiner le volume sur les clips")
-                            .on_hover_text("Cliquer sur un clip y pose un point du volume");
-                        ui.menu_button("Attaques, ancrage, à l'envers", |ui| {
-                            let settings = &mut self.hit_settings;
-                            let edit = hits::menu(ui, clip, self.menu_time, settings);
-                            self.hit_edit = edit.map(|edit| (clip.id, edit)).or(self.hit_edit);
-                        });
-                        let button = Button::new("Fondu enchaîné").shortcut_text("X");
-                        let hint = "Avec les clips voisins, s'ils se touchent. Sa durée se règle ensuite en tirant un des fondus";
+                        ui.checkbox(
+                            &mut self.draws_volume,
+                            tr!(
+                                "Dessiner le volume sur les clips",
+                                "Draw the volume on clips"
+                            ),
+                        )
+                        .on_hover_text(tr!(
+                            "Cliquer sur un clip y pose un point du volume",
+                            "Clicking a clip adds a volume point there"
+                        ));
+                        ui.menu_button(
+                            tr!("Attaques, ancrage, à l'envers", "Attacks, anchors, reverse"),
+                            |ui| {
+                                let settings = &mut self.hit_settings;
+                                let edit = hits::menu(ui, clip, self.menu_time, settings);
+                                self.hit_edit = edit.map(|edit| (clip.id, edit)).or(self.hit_edit);
+                            },
+                        );
+                        let button =
+                            Button::new(tr!("Fondu enchaîné", "Crossfade")).shortcut_text("X");
+                        let hint = tr!(
+                            "Avec les clips voisins, s'ils se touchent. Sa durée se règle ensuite \
+                             en tirant un des fondus",
+                            "With neighbouring clips, if they touch. Then drag one of the fades \
+                             to set its length"
+                        );
                         if ui.add(button).on_hover_text(hint).clicked() {
                             self.crossfade = true;
                             ui.close();
@@ -2099,6 +2361,14 @@ impl Timeline {
                 // Un point d'ancrage va sous la souris, sans garder l'écart.
                 grabbed: self.raw_time(lane, origin.x),
             });
+        }
+        let chosen = self.selected.contains(&clip.id);
+        response.widget_info(|| {
+            WidgetInfo::selected(Role::Button, true, chosen, clip_description(clip, project))
+        });
+        if self.take_focus(&response, Wanted::Clip(clip.id)) && !chosen {
+            self.select(clip.id, false);
+            self.track = project.find(clip.id).map(|(track, _)| track);
         }
         if response.double_clicked() {
             let editor = if clip.is_midi() {
@@ -2167,22 +2437,25 @@ impl Timeline {
             label.push_str(&format!("  {:+.1} dB", clip.gain_db));
         }
         if clip.inverted {
-            label.push_str("  phase inversée");
+            label.push_str(tr!("  phase inversée", "  phase inverted"));
         }
         label.push_str(&clip.stretch_label());
         if !clip.takes.is_empty() {
-            label.push_str(&format!("  prise {}/{}", clip.take + 1, clip.takes.len()));
+            label.push_str(&trf!("  prise {}/{}", "  take {}/{}"; clip.take + 1, clip.takes.len()));
         }
         let mut label_color = ui.visuals().strong_text_color();
         let known = media.get(&clip.source).is_some();
         if media.is_stretching(clip) {
-            label.push_str(" (calcul…)");
+            label.push_str(tr!(" (calcul…)", " (computing…)"));
         } else if media.of_clip(clip).is_none() && !clip.is_midi() {
             if media.has_failed(&clip.source) {
-                label.push_str(" (illisible ou introuvable)");
+                label.push_str(tr!(
+                    " (illisible ou introuvable)",
+                    " (unreadable or not found)"
+                ));
                 label_color = ui.visuals().error_fg_color;
             } else {
-                label.push_str(" (chargement…)");
+                label.push_str(tr!(" (chargement…)", " (loading…)"));
             }
         }
         painter
@@ -2452,16 +2725,22 @@ fn level_menu(ui: &mut Ui, clip: &Clip) -> Option<LevelEdit> {
         }
     });
     if ui
-        .button("Normaliser")
-        .on_hover_text("Amène la crête du clip à -1 dB")
+        .button(tr!("Normaliser", "Normalise"))
+        .on_hover_text(tr!(
+            "Amène la crête du clip à -1 dB",
+            "Brings the peak of the clip to -1 dB"
+        ))
         .clicked()
     {
         edit = Some(LevelEdit::Normalize);
     }
     let mut inverted = clip.inverted;
     if ui
-        .checkbox(&mut inverted, "Inverser la phase")
-        .on_hover_text("Pour deux micros qui s'annulent")
+        .checkbox(&mut inverted, tr!("Inverser la phase", "Invert the phase"))
+        .on_hover_text(tr!(
+            "Pour deux micros qui s'annulent",
+            "For two microphones that cancel each other out"
+        ))
         .clicked()
     {
         edit = Some(LevelEdit::Invert);
@@ -2475,7 +2754,7 @@ fn take_menu(ui: &mut Ui, clip: &Clip) -> Option<TakeEdit> {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         ui.set_max_width(260.0);
-        ui.label("Prise");
+        ui.label(tr!("Prise", "Take"));
         for take in 0..clip.takes.len() {
             let chosen = take == clip.take;
             if ui
@@ -2487,18 +2766,22 @@ fn take_menu(ui: &mut Ui, clip: &Clip) -> Option<TakeEdit> {
         }
     });
     if ui
-        .button("Montrer ou masquer les prises")
-        .on_hover_text("Une ligne par prise, sous la piste")
+        .button(tr!("Montrer ou masquer les prises", "Show or hide takes"))
+        .on_hover_text(tr!(
+            "Une ligne par prise, sous la piste",
+            "One line per take, below the track"
+        ))
         .clicked()
     {
         edit = Some(TakeEdit::Unfold);
         ui.close();
     }
     if ui
-        .button("Oublier les autres prises")
-        .on_hover_text(
+        .button(tr!("Oublier les autres prises", "Forget the other takes"))
+        .on_hover_text(tr!(
             "Garde ce qui est joué. Les fichiers restent dans le dossier des enregistrements.",
-        )
+            "Keeps what is played. The files stay in the recordings folder."
+        ))
         .clicked()
     {
         edit = Some(TakeEdit::Flatten);
@@ -2555,6 +2838,21 @@ pub fn region_menu(ui: &mut Ui, project: &Project) -> Option<Arrange> {
 /// Ctrl ou Maj : ajoute à la sélection au lieu de la remplacer.
 fn extends_selection(input: &InputState) -> bool {
     input.modifiers.command || input.modifiers.shift
+}
+
+/// Ce qu'un lecteur d'écran dit d'un clip.
+fn clip_description(clip: &Clip, project: &Project) -> String {
+    let map = project.tempo_map();
+    let place = map.position(clip.start);
+    let track = project
+        .find(clip.id)
+        .map_or("", |(track, _)| &project.tracks[track].name);
+    let (bar, beat, seconds) = (place.bar, place.beat, clip.length);
+    let name = clip.label();
+    trf!(
+        "Clip {name}, piste {track}, mesure {bar}, temps {beat}, {seconds:.1} secondes",
+        "Clip {name}, track {track}, bar {bar}, beat {beat}, {seconds:.1} seconds"
+    )
 }
 
 #[cfg(test)]

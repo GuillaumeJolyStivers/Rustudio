@@ -3,6 +3,7 @@
 //! Les pistes d'un même dossier se suivent toujours, et un dossier sans piste
 //! n'existe pas : sa place est celle de sa première piste.
 
+use daw_core::lang::Text;
 use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -12,19 +13,25 @@ use daw_core::MAX_TRACKS;
 use crate::project::{Project, moved_rank};
 
 /// Couleurs au choix. Sans choix, une piste prend une des premières, selon son rang.
-pub const PALETTE: [(&str, Color32); 12] = [
-    ("Bleu", Color32::from_rgb(70, 130, 180)),
-    ("Vert", Color32::from_rgb(95, 150, 95)),
-    ("Brun", Color32::from_rgb(170, 115, 70)),
-    ("Violet", Color32::from_rgb(140, 100, 165)),
-    ("Turquoise", Color32::from_rgb(60, 145, 145)),
-    ("Rose", Color32::from_rgb(175, 90, 115)),
-    ("Rouge", Color32::from_rgb(200, 75, 70)),
-    ("Orange", Color32::from_rgb(215, 130, 45)),
-    ("Jaune", Color32::from_rgb(185, 160, 50)),
-    ("Vert vif", Color32::from_rgb(70, 170, 100)),
-    ("Indigo", Color32::from_rgb(90, 100, 200)),
-    ("Gris", Color32::from_rgb(125, 130, 140)),
+pub const PALETTE: [(Text, Color32); 12] = [
+    (Text("Bleu", "Blue"), Color32::from_rgb(70, 130, 180)),
+    (Text("Vert", "Green"), Color32::from_rgb(95, 150, 95)),
+    (Text("Brun", "Brown"), Color32::from_rgb(170, 115, 70)),
+    (Text("Violet", "Purple"), Color32::from_rgb(140, 100, 165)),
+    (
+        Text("Turquoise", "Turquoise"),
+        Color32::from_rgb(60, 145, 145),
+    ),
+    (Text("Rose", "Pink"), Color32::from_rgb(175, 90, 115)),
+    (Text("Rouge", "Red"), Color32::from_rgb(200, 75, 70)),
+    (Text("Orange", "Orange"), Color32::from_rgb(215, 130, 45)),
+    (Text("Jaune", "Yellow"), Color32::from_rgb(185, 160, 50)),
+    (
+        Text("Vert vif", "Bright green"),
+        Color32::from_rgb(70, 170, 100),
+    ),
+    (Text("Indigo", "Indigo"), Color32::from_rgb(90, 100, 200)),
+    (Text("Gris", "Grey"), Color32::from_rgb(125, 130, 140)),
 ];
 /// Celles données d'office.
 const AUTOMATIC: usize = 6;

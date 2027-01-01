@@ -1,3 +1,4 @@
+use crate::tr;
 use std::f32::consts::FRAC_PI_2;
 use std::io;
 use std::ops::Range;
@@ -202,7 +203,10 @@ impl Playlist {
         for (_, clip, frames) in self.disk_parts(range) {
             for page in DiskClip::pages(frames) {
                 if clip.fetch(page, now, Duration::ZERO)? == Fetch::Full {
-                    return Err(io::Error::other("trop de clips superposés"));
+                    return Err(io::Error::other(tr!(
+                        "trop de clips superposés",
+                        "too many overlapping clips"
+                    )));
                 }
             }
         }

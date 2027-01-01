@@ -1,5 +1,6 @@
 //! Ce que les flux d'entrée et de sortie ont en commun.
 
+use daw_core::{tr, trf};
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
@@ -19,13 +20,37 @@ pub enum StreamError {
 impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoOutput => f.write_str("aucun périphérique de sortie audio"),
-            Self::NoInput => f.write_str("aucune entrée audio (micro ou interface)"),
-            Self::Missing(name) => write!(f, "« {name} » n'est pas branché"),
+            Self::NoOutput => f.write_str(tr!(
+                "aucun périphérique de sortie audio",
+                "no audio output device"
+            )),
+            Self::NoInput => f.write_str(tr!(
+                "aucune entrée audio (micro ou interface)",
+                "no audio input (microphone or interface)"
+            )),
+            Self::Missing(name) => write!(
+                f,
+                "{}",
+                trf!("« {name} » n'est pas branché", "“{name}” is not plugged in")
+            ),
             Self::UnsupportedFormat(format) => {
-                write!(f, "format d'échantillon non pris en charge : {format}")
+                write!(
+                    f,
+                    "{}",
+                    trf!(
+                        "format d'échantillon non pris en charge : {format}",
+                        "unsupported sample format: {format}"
+                    )
+                )
             }
-            Self::Backend(error) => write!(f, "erreur du pilote audio : {error}"),
+            Self::Backend(error) => write!(
+                f,
+                "{}",
+                trf!(
+                    "erreur du pilote audio : {error}",
+                    "audio driver error: {error}"
+                )
+            ),
         }
     }
 }
@@ -57,8 +82,11 @@ pub enum StreamFault {
 impl fmt::Display for StreamFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::DeviceLost => "le périphérique audio a été déconnecté ou reconfiguré",
-            Self::Failed => "le flux audio s'est interrompu",
+            Self::DeviceLost => tr!(
+                "le périphérique audio a été déconnecté ou reconfiguré",
+                "the audio device was unplugged or reconfigured"
+            ),
+            Self::Failed => tr!("le flux audio s'est interrompu", "the audio stream stopped"),
         })
     }
 }
@@ -102,9 +130,10 @@ impl Status {
 impl StreamInfo {
     pub(crate) fn new(device: &Device, config: &StreamConfig, format: SampleFormat) -> Self {
         Self {
-            device: device
-                .description()
-                .map_or_else(|_| "Périphérique audio".into(), |d| d.name().to_owned()),
+            device: device.description().map_or_else(
+                |_| tr!("Périphérique audio", "Audio device").into(),
+                |d| d.name().to_owned(),
+            ),
             sample_rate: config.sample_rate,
             channels: config.channels,
             format: format.to_string(),

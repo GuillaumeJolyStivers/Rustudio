@@ -1,6 +1,7 @@
 //! Interface d'un plugin, sans rien de propre à un système : l'ordre des appels que
 //! CLAP impose. Chaque système apporte ensuite sa `PluginWindow`.
 
+use daw_core::tr;
 use std::cell::Cell;
 use std::ffi::CStr;
 
@@ -33,13 +34,21 @@ impl Gui {
                 .is_api_supported
                 .is_some_and(|supported| supported(plugin, api.as_ptr(), false))
             {
-                return Err("ce plugin n'a pas de fenêtre pour ce système".to_owned());
+                return Err(tr!(
+                    "ce plugin n'a pas de fenêtre pour ce système",
+                    "this plugin has no window for this system"
+                )
+                .to_owned());
             }
             if !gui
                 .create
                 .is_some_and(|create| create(plugin, api.as_ptr(), false))
             {
-                return Err("le plugin n'a pas pu créer sa fenêtre".to_owned());
+                return Err(tr!(
+                    "le plugin n'a pas pu créer sa fenêtre",
+                    "the plugin could not create its window"
+                )
+                .to_owned());
             }
             Ok(Self {
                 plugin,
@@ -87,7 +96,11 @@ impl Gui {
                 .set_parent
                 .is_some_and(|set_parent| set_parent(self.plugin, parent))
             {
-                return Err("le plugin n'a pas pu s'afficher".to_owned());
+                return Err(tr!(
+                    "le plugin n'a pas pu s'afficher",
+                    "the plugin could not be shown"
+                )
+                .to_owned());
             }
             if let Some(show) = functions.show {
                 show(self.plugin);

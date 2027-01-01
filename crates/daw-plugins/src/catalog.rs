@@ -4,6 +4,7 @@
 //! bloquer. Chacun est donc examiné par un second processus de Rustudio, et le
 //! résultat est gardé tant que le fichier ne change pas.
 
+use daw_core::tr;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Read;
@@ -289,7 +290,7 @@ fn ask<T: DeserializeOwned>(argument: &str, path: &Path, timeout: Duration) -> R
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("ne répond pas".to_owned());
+                return Err(tr!("ne répond pas", "does not respond").to_owned());
             }
         }
     }
@@ -297,5 +298,11 @@ fn ask<T: DeserializeOwned>(argument: &str, path: &Path, timeout: Duration) -> R
     let output = String::from_utf8_lossy(&output);
     let line = output.lines().find_map(|line| line.strip_prefix(MARK));
     line.and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_else(|| Err("le plugin plante à l'ouverture".to_owned()))
+        .unwrap_or_else(|| {
+            Err(tr!(
+                "le plugin plante à l'ouverture",
+                "the plugin crashes when opened"
+            )
+            .to_owned())
+        })
 }

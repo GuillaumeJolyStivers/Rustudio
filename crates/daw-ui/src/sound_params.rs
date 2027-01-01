@@ -1,16 +1,18 @@
 //! Noms et unités des réglages du moteur de sons, et ceux qui servent à un son donné.
 
+use daw_core::lang::percent_sign;
 use daw_core::sound::{
     ENVELOPES, EnvelopeParam, FILTERS, FilterKind, FilterParam, GlobalParam, LFOS, LfoParam,
     LfoShape, Motion, Param, Play, SOURCES, Shape, SoundSettings, SourceKind, SourceParam,
     TableKind, Warp,
 };
+use daw_core::{lang::Text, tr, trf};
 
 /// Façon d'écrire une valeur, et facteur de ce qui est écrit à la valeur.
 pub type Unit = fn(f64) -> (String, f64);
 
 pub fn percent(value: f64) -> (String, f64) {
-    (format!("{:.0} %", value * 100.0), 0.01)
+    (format!("{:.0}{}", value * 100.0, percent_sign()), 0.01)
 }
 
 fn hertz(value: f64) -> (String, f64) {
@@ -39,9 +41,9 @@ fn decimal(value: f64) -> (String, f64) {
 
 fn semitones(value: f64) -> (String, f64) {
     if (value - value.round()).abs() < 0.005 {
-        (format!("{value:+.0} dt"), 1.0)
+        (trf!("{value:+.0} dt", "{value:+.0} st"), 1.0)
     } else {
-        (format!("{value:+.2} dt"), 1.0)
+        (trf!("{value:+.2} dt", "{value:+.2} st"), 1.0)
     }
 }
 
@@ -66,7 +68,7 @@ fn balance(value: f64) -> (String, f64) {
 }
 
 fn signed_percent(value: f64) -> (String, f64) {
-    (format!("{:+.0} %", value * 100.0), 0.01)
+    (format!("{:+.0}{}", value * 100.0, percent_sign()), 0.01)
 }
 
 /// Nom court, tel qu'écrit sous un bouton, et son unité.
@@ -75,70 +77,72 @@ pub fn label(param: Param) -> (&'static str, Unit) {
     match param {
         Param::Source(_, param) => match param {
             S::Level => ("Volume", percent),
-            S::Pan => ("Panoramique", balance),
-            S::Pitch => ("Hauteur", semitones),
-            S::Fine => ("Désaccord", cents),
-            S::Voices => ("Voix", count),
-            S::Spread => ("Écart", cents),
-            S::Width => ("Largeur", percent),
-            S::Random => ("Hasard", percent),
+            S::Pan => (tr!("Panoramique", "Pan"), balance),
+            S::Pitch => (tr!("Hauteur", "Pitch"), semitones),
+            S::Fine => (tr!("Désaccord", "Detune"), cents),
+            S::Voices => (tr!("Voix", "Voices"), count),
+            S::Spread => (tr!("Écart", "Spread"), cents),
+            S::Width => (tr!("Largeur", "Width"), percent),
+            S::Random => (tr!("Hasard", "Random"), percent),
             S::Position => ("Position", percent),
-            S::Warp => ("Déformation", percent),
-            S::PulseWidth => ("Impulsion", percent),
-            S::FmDepth => ("Métal (FM)", decimal),
-            S::FmRatio => ("Rapport FM", decimal),
-            S::Ratio1 => ("Rapport 1", decimal),
-            S::Ratio2 => ("Rapport 2", decimal),
-            S::Ratio3 => ("Rapport 3", decimal),
-            S::Ratio4 => ("Rapport 4", decimal),
-            S::Operator1 => ("Niveau 1", percent),
-            S::Operator2 => ("Niveau 2", percent),
-            S::Operator3 => ("Niveau 3", percent),
-            S::Operator4 => ("Niveau 4", percent),
-            S::Feedback => ("Retour", percent),
-            S::Ring => ("Résonne", seconds),
-            S::Damping => ("Amorti", percent),
-            S::Bright => ("Dureté", percent),
-            S::Pluck => ("Endroit", percent),
-            S::Start => ("Départ", percent),
+            S::Warp => (tr!("Déformation", "Warp"), percent),
+            S::PulseWidth => (tr!("Impulsion", "Pulse"), percent),
+            S::FmDepth => (tr!("Métal (FM)", "Metal (FM)"), decimal),
+            S::FmRatio => (tr!("Rapport FM", "FM ratio"), decimal),
+            S::Ratio1 => (tr!("Rapport 1", "Ratio 1"), decimal),
+            S::Ratio2 => (tr!("Rapport 2", "Ratio 2"), decimal),
+            S::Ratio3 => (tr!("Rapport 3", "Ratio 3"), decimal),
+            S::Ratio4 => (tr!("Rapport 4", "Ratio 4"), decimal),
+            S::Operator1 => (tr!("Niveau 1", "Level 1"), percent),
+            S::Operator2 => (tr!("Niveau 2", "Level 2"), percent),
+            S::Operator3 => (tr!("Niveau 3", "Level 3"), percent),
+            S::Operator4 => (tr!("Niveau 4", "Level 4"), percent),
+            S::Feedback => (tr!("Retour", "Feedback"), percent),
+            S::Ring => (tr!("Résonne", "Ring"), seconds),
+            S::Damping => (tr!("Amorti", "Damping"), percent),
+            S::Bright => (tr!("Dureté", "Hardness"), percent),
+            S::Pluck => (tr!("Endroit", "Spot"), percent),
+            S::Start => (tr!("Départ", "Start"), percent),
             S::GrainSize => ("Grain", milliseconds),
-            S::Density => ("Densité", hertz),
-            S::Scatter => ("Dispersion", percent),
-            S::Speed => ("Avance", signed_percent),
-            S::Color => ("Couleur", signed_percent),
+            S::Density => (tr!("Densité", "Density"), hertz),
+            S::Scatter => (tr!("Dispersion", "Scatter"), percent),
+            S::Speed => (tr!("Avance", "Advance"), signed_percent),
+            S::Color => (tr!("Couleur", "Colour"), signed_percent),
         },
         Param::Filter(_, param) => match param {
-            FilterParam::Cutoff => ("Coupure", hertz),
-            FilterParam::Resonance => ("Résonance", decimal),
-            FilterParam::Drive => ("Saturation", percent),
+            FilterParam::Cutoff => (tr!("Coupure", "Cutoff"), hertz),
+            FilterParam::Resonance => (tr!("Résonance", "Resonance"), decimal),
+            FilterParam::Drive => (tr!("Saturation", "Drive"), percent),
         },
         Param::Envelope(_, param) => match param {
-            EnvelopeParam::Delay => ("Attente", milliseconds),
-            EnvelopeParam::Attack => ("Attaque", milliseconds),
-            EnvelopeParam::Hold => ("Palier", milliseconds),
-            EnvelopeParam::Decay => ("Déclin", milliseconds),
-            EnvelopeParam::Sustain => ("Maintien", percent),
-            EnvelopeParam::Release => ("Extinction", milliseconds),
-            EnvelopeParam::AttackCurve => ("Courbe (attaque)", signed_percent),
-            EnvelopeParam::Curve => ("Courbe (chute)", signed_percent),
+            EnvelopeParam::Delay => (tr!("Attente", "Delay"), milliseconds),
+            EnvelopeParam::Attack => (tr!("Attaque", "Attack"), milliseconds),
+            EnvelopeParam::Hold => (tr!("Palier", "Hold"), milliseconds),
+            EnvelopeParam::Decay => (tr!("Déclin", "Decay"), milliseconds),
+            EnvelopeParam::Sustain => (tr!("Maintien", "Sustain"), percent),
+            EnvelopeParam::Release => (tr!("Extinction", "Release"), milliseconds),
+            EnvelopeParam::AttackCurve => {
+                (tr!("Courbe (attaque)", "Curve (attack)"), signed_percent)
+            }
+            EnvelopeParam::Curve => (tr!("Courbe (chute)", "Curve (fall)"), signed_percent),
         },
         Param::Lfo(_, param) => match param {
-            LfoParam::Rate => ("Vitesse", hertz),
-            LfoParam::Depth => ("Ampleur", percent),
-            LfoParam::Delay => ("Attente", milliseconds),
-            LfoParam::Fade => ("Montée", milliseconds),
-            LfoParam::Phase => ("Départ", percent),
+            LfoParam::Rate => (tr!("Vitesse", "Speed"), hertz),
+            LfoParam::Depth => (tr!("Ampleur", "Depth"), percent),
+            LfoParam::Delay => (tr!("Attente", "Delay"), milliseconds),
+            LfoParam::Fade => (tr!("Montée", "Fade in"), milliseconds),
+            LfoParam::Phase => (tr!("Départ", "Start"), percent),
         },
         Param::Global(param) => match param {
             GlobalParam::Level => ("Volume", percent),
-            GlobalParam::Pan => ("Panoramique", balance),
-            GlobalParam::Pitch => ("Hauteur", semitones),
-            GlobalParam::Velocity => ("Frappe", percent),
-            GlobalParam::Glide => ("Glissé", milliseconds),
-            GlobalParam::Sub => ("Sous-octave", percent),
-            GlobalParam::Breath => ("Souffle", percent),
-            GlobalParam::Balance => ("Filtre 1 / 2", percent),
-            GlobalParam::Bits => ("Résolution", bits),
+            GlobalParam::Pan => (tr!("Panoramique", "Pan"), balance),
+            GlobalParam::Pitch => (tr!("Hauteur", "Pitch"), semitones),
+            GlobalParam::Velocity => (tr!("Frappe", "Velocity"), percent),
+            GlobalParam::Glide => (tr!("Glissé", "Glide"), milliseconds),
+            GlobalParam::Sub => (tr!("Sous-octave", "Sub-octave"), percent),
+            GlobalParam::Breath => (tr!("Souffle", "Breath"), percent),
+            GlobalParam::Balance => (tr!("Filtre 1 / 2", "Filter 1 / 2"), percent),
+            GlobalParam::Bits => (tr!("Résolution", "Resolution"), bits),
         },
     }
 }
@@ -147,10 +151,10 @@ pub fn label(param: Param) -> (&'static str, Unit) {
 pub fn section(param: Param) -> String {
     match param {
         Param::Source(rank, _) => format!("Source {}", rank + 1),
-        Param::Filter(rank, _) => format!("Filtre {}", rank + 1),
+        Param::Filter(rank, _) => trf!("Filtre {}", "Filter {}"; rank + 1),
         Param::Envelope(rank, _) => envelope_name(rank),
-        Param::Lfo(rank, _) => format!("Oscillation {}", rank + 1),
-        Param::Global(_) => "Son".to_owned(),
+        Param::Lfo(rank, _) => trf!("Oscillation {}", "LFO {}"; rank + 1),
+        Param::Global(_) => tr!("Son", "Sound").to_owned(),
     }
 }
 
@@ -181,21 +185,21 @@ pub fn parse(param: Param, text: &str) -> Option<f32> {
 
 pub fn envelope_name(rank: u8) -> String {
     match rank {
-        0 => "Enveloppe du volume".to_owned(),
-        rank => format!("Enveloppe {}", rank + 1),
+        0 => tr!("Enveloppe du volume", "Volume envelope").to_owned(),
+        rank => trf!("Enveloppe {}", "Envelope {}"; rank + 1),
     }
 }
 
 pub fn motion_name(motion: Motion) -> String {
     match motion {
         Motion::Envelope(rank) => envelope_name(rank),
-        Motion::Lfo(rank) => format!("Oscillation {}", rank + 1),
-        Motion::Velocity => "Force de frappe".to_owned(),
-        Motion::Key => "Hauteur de la note".to_owned(),
-        Motion::Random => "Hasard".to_owned(),
-        Motion::Wheel => "Modulation (molette)".to_owned(),
-        Motion::Bend => "Hauteur (molette)".to_owned(),
-        Motion::Touch => "Pression".to_owned(),
+        Motion::Lfo(rank) => trf!("Oscillation {}", "LFO {}"; rank + 1),
+        Motion::Velocity => tr!("Force de frappe", "Velocity").to_owned(),
+        Motion::Key => tr!("Hauteur de la note", "Note pitch").to_owned(),
+        Motion::Random => tr!("Hasard", "Random").to_owned(),
+        Motion::Wheel => tr!("Modulation (molette)", "Modulation (wheel)").to_owned(),
+        Motion::Bend => tr!("Hauteur (molette)", "Pitch (wheel)").to_owned(),
+        Motion::Touch => tr!("Pression", "Pressure").to_owned(),
     }
 }
 
@@ -236,13 +240,13 @@ impl Family {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Off => "Éteinte",
-            Self::Wave => "Onde classique",
-            Self::Table => "Table d'ondes",
+            Self::Off => tr!("Éteinte", "Off"),
+            Self::Wave => tr!("Onde classique", "Classic wave"),
+            Self::Table => tr!("Table d'ondes", "Wavetable"),
             Self::Fm => "FM",
-            Self::String => "Corde pincée",
-            Self::Sample => "Fichier audio",
-            Self::Noise => "Bruit",
+            Self::String => tr!("Corde pincée", "Plucked string"),
+            Self::Sample => tr!("Fichier audio", "Audio file"),
+            Self::Noise => tr!("Bruit", "Noise"),
         }
     }
 
@@ -267,84 +271,96 @@ impl Family {
     }
 }
 
-pub const SHAPES: [(Shape, &str); 5] = [
-    (Shape::Sine, "Sinus"),
-    (Shape::Triangle, "Triangle"),
-    (Shape::Saw, "Dents de scie"),
-    (Shape::Pulse, "Carré / impulsion"),
-    (Shape::HalfSine, "Demi-sinus"),
+pub const SHAPES: [(Shape, Text); 5] = [
+    (Shape::Sine, Text("Sinus", "Sine")),
+    (Shape::Triangle, Text::same("Triangle")),
+    (Shape::Saw, Text("Dents de scie", "Sawtooth")),
+    (Shape::Pulse, Text("Carré / impulsion", "Square / pulse")),
+    (Shape::HalfSine, Text("Demi-sinus", "Half sine")),
 ];
 
-pub const TABLES: [(TableKind, &str); 15] = [
-    (TableKind::Analog, "Analogique"),
-    (TableKind::Harmonics, "Harmoniques"),
-    (TableKind::Formant, "Voyelles"),
-    (TableKind::PulseWidth, "Impulsions"),
-    (TableKind::Metal, "Métal"),
-    (TableKind::Digital, "Numérique"),
-    (TableKind::Sweep, "Balayage"),
-    (TableKind::Organ, "Orgue"),
-    (TableKind::Odd, "Harmoniques impaires"),
-    (TableKind::Bell, "Cloche"),
-    (TableKind::Sync, "Synchro"),
-    (TableKind::Growl, "Grognement"),
-    (TableKind::Resonance, "Résonance"),
-    (TableKind::Drawn, "Dessinée"),
-    (TableKind::Imported, "Tirée d'un fichier"),
+pub const TABLES: [(TableKind, Text); 15] = [
+    (TableKind::Analog, Text("Analogique", "Analogue")),
+    (TableKind::Harmonics, Text("Harmoniques", "Harmonics")),
+    (TableKind::Formant, Text("Voyelles", "Vowels")),
+    (TableKind::PulseWidth, Text("Impulsions", "Pulses")),
+    (TableKind::Metal, Text("Métal", "Metal")),
+    (TableKind::Digital, Text("Numérique", "Digital")),
+    (TableKind::Sweep, Text("Balayage", "Sweep")),
+    (TableKind::Organ, Text("Orgue", "Organ")),
+    (
+        TableKind::Odd,
+        Text("Harmoniques impaires", "Odd harmonics"),
+    ),
+    (TableKind::Bell, Text("Cloche", "Bell")),
+    (TableKind::Sync, Text("Synchro", "Sync")),
+    (TableKind::Growl, Text("Grognement", "Growl")),
+    (TableKind::Resonance, Text("Résonance", "Resonance")),
+    (TableKind::Drawn, Text("Dessinée", "Drawn")),
+    (
+        TableKind::Imported,
+        Text("Tirée d'un fichier", "From a file"),
+    ),
 ];
 
-pub const WARPS: [(Warp, &str); 4] = [
-    (Warp::None, "Sans déformation"),
-    (Warp::Sync, "Synchro"),
-    (Warp::Fold, "Repli"),
-    (Warp::Bend, "Torsion"),
+pub const WARPS: [(Warp, Text); 4] = [
+    (Warp::None, Text("Sans déformation", "No warp")),
+    (Warp::Sync, Text("Synchro", "Sync")),
+    (Warp::Fold, Text("Repli", "Fold")),
+    (Warp::Bend, Text("Torsion", "Bend")),
 ];
 
-pub const FILTER_KINDS: [(FilterKind, &str); 7] = [
-    (FilterKind::Off, "Éteint"),
-    (FilterKind::Low12, "Passe-bas doux"),
-    (FilterKind::Low24, "Passe-bas raide"),
-    (FilterKind::High12, "Passe-haut doux"),
-    (FilterKind::High24, "Passe-haut raide"),
-    (FilterKind::Band, "Passe-bande"),
-    (FilterKind::Notch, "Coupe-bande"),
+pub const FILTER_KINDS: [(FilterKind, Text); 7] = [
+    (FilterKind::Off, Text("Éteint", "Off")),
+    (FilterKind::Low12, Text("Passe-bas doux", "Soft low-pass")),
+    (FilterKind::Low24, Text("Passe-bas raide", "Steep low-pass")),
+    (
+        FilterKind::High12,
+        Text("Passe-haut doux", "Soft high-pass"),
+    ),
+    (
+        FilterKind::High24,
+        Text("Passe-haut raide", "Steep high-pass"),
+    ),
+    (FilterKind::Band, Text("Passe-bande", "Band-pass")),
+    (FilterKind::Notch, Text("Coupe-bande", "Band-stop")),
 ];
 
-pub const LFO_SHAPES: [(LfoShape, &str); 7] = [
-    (LfoShape::Sine, "Sinus"),
-    (LfoShape::Triangle, "Triangle"),
-    (LfoShape::RampUp, "Montée"),
-    (LfoShape::RampDown, "Descente"),
-    (LfoShape::Square, "Carré"),
-    (LfoShape::Steps, "Marches au hasard"),
-    (LfoShape::Drift, "Dérive au hasard"),
+pub const LFO_SHAPES: [(LfoShape, Text); 7] = [
+    (LfoShape::Sine, Text("Sinus", "Sine")),
+    (LfoShape::Triangle, Text::same("Triangle")),
+    (LfoShape::RampUp, Text("Montée", "Rising")),
+    (LfoShape::RampDown, Text("Descente", "Falling")),
+    (LfoShape::Square, Text("Carré", "Square")),
+    (LfoShape::Steps, Text("Marches au hasard", "Random steps")),
+    (LfoShape::Drift, Text("Dérive au hasard", "Random drift")),
 ];
 
 /// Durées d'un cycle, en noires.
-pub const BEATS: [(f32, &str); 11] = [
-    (16.0, "4 rondes"),
-    (8.0, "2 rondes"),
-    (4.0, "Ronde"),
-    (2.0, "Blanche"),
-    (1.5, "Noire pointée"),
-    (1.0, "Noire"),
-    (2.0 / 3.0, "Triolet de noires"),
-    (0.5, "Croche"),
-    (1.0 / 3.0, "Triolet de croches"),
-    (0.25, "Double croche"),
-    (0.125, "Triple croche"),
+pub const BEATS: [(f32, Text); 11] = [
+    (16.0, Text("4 rondes", "4 whole notes")),
+    (8.0, Text("2 rondes", "2 whole notes")),
+    (4.0, Text("Ronde", "Whole note")),
+    (2.0, Text("Blanche", "Half note")),
+    (1.5, Text("Noire pointée", "Dotted quarter")),
+    (1.0, Text("Noire", "Quarter note")),
+    (2.0 / 3.0, Text("Triolet de noires", "Quarter triplet")),
+    (0.5, Text("Croche", "Eighth note")),
+    (1.0 / 3.0, Text("Triolet de croches", "Eighth triplet")),
+    (0.25, Text("Double croche", "Sixteenth note")),
+    (0.125, Text("Triple croche", "Thirty-second note")),
 ];
 
-pub const PLAYS: [(Play, &str); 3] = [
-    (Play::Chords, "Accords"),
-    (Play::Mono, "Une voix"),
-    (Play::Legato, "Une voix liée"),
+pub const PLAYS: [(Play, Text); 3] = [
+    (Play::Chords, Text("Accords", "Chords")),
+    (Play::Mono, Text("Une voix", "One voice")),
+    (Play::Legato, Text("Une voix liée", "One voice, legato")),
 ];
 
 /// Nom d'un choix dans l'une de ces listes.
-pub fn name_in<T: PartialEq>(list: &[(T, &'static str)], value: &T) -> &'static str {
+pub fn name_in<T: PartialEq>(list: &[(T, Text)], value: &T) -> &'static str {
     let found = list.iter().find(|(known, _)| known == value);
-    found.map_or("", |(_, name)| name)
+    found.map_or("", |(_, name)| name.get())
 }
 
 /// Réglages qu'une source de ce genre lit.

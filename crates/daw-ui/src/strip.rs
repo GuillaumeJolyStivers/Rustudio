@@ -2,6 +2,7 @@
 
 use daw_core::effects::EffectSettings;
 use daw_core::{MAX_TRACKS, Strip};
+use daw_core::{lang::Text, tr, trf};
 use daw_io::InputChannels;
 use eframe::egui::text::{CCursor, CCursorRange};
 use eframe::egui::{
@@ -13,12 +14,16 @@ use crate::audio_panel::{channel_options, channels_label};
 use crate::automation::{self, Curves, Target};
 use crate::folders::{Folder, PALETTE};
 use crate::links;
+use crate::names::{Says, named};
 use crate::peak_meter::PeakMeter;
 use crate::plugins::Plugins;
 use crate::project::{GAIN_CEILING_DB, GAIN_FLOOR_DB, PluginSlot, Project, Track};
 
 /// Explique un curseur bloqué.
-pub const DRIVEN: &str = "Suit sa courbe : modifiez-la avec le bouton A";
+pub const DRIVEN: Text = Text(
+    "Suit sa courbe : modifiez-la avec le bouton A",
+    "Follows its curve: edit it with the A button",
+);
 
 const MUTE_COLOR: Color32 = Color32::from_rgb(215, 95, 80);
 const EFFECTS_COLOR: Color32 = Color32::from_rgb(110, 175, 230);
@@ -71,8 +76,9 @@ pub fn show(
     meter: &PeakMeter,
     armed: &mut bool,
     panel: &mut Panel,
-) -> Option<TrackAction> {
+) -> (Option<TrackAction>, Option<Response>) {
     let mut action = None;
+    let mut title = None;
     let strip = Strip::Track(index);
     let menu = TrackMenu {
         up: project.next_spot(index, true).is_some(),
@@ -89,19 +95,31 @@ pub fn show(
         let name_width = ui.available_width() - 128.0;
         ui.scope(|ui| {
             ui.set_width(name_width);
-            let hint = "Glisser pour déplacer, clic droit pour le reste";
+            let hint = tr!(
+                "Glisser pour déplacer, clic droit pour le reste",
+                "Drag to move, right-click for more"
+            );
             if let Some(response) = name(ui, &mut track.name, hint) {
                 if response.drag_started_by(PointerButton::Primary) {
                     action = Some(TrackAction::Grab);
                 }
                 Popup::context_menu(&response)
                     .show(|ui| action = track_menu(ui, track, &menu).or(action));
+                let spoken = trf!("Piste {}, {}", "Track {}, {}"; index + 1, track.name);
+                named(&response, &spoken);
+                title = Some(response);
             }
         });
         let hint = if track.is_midi() {
-            "Armer : le clavier MIDI joue cette piste et s'y enregistre"
+            tr!(
+                "Armer : le clavier MIDI joue cette piste et s'y enregistre",
+                "Arm: the MIDI keyboard plays this track and records on it"
+            )
         } else {
-            "Armer pour l'enregistrement. Clic droit : choisir l'entrée de cette piste"
+            tr!(
+                "Armer pour l'enregistrement. Clic droit : choisir l'entrée de cette piste",
+                "Arm for recording. Right-click: choose the input of this track"
+            )
         };
         let record = toggle(ui, armed, "R", hint, ARM_COLOR);
         if !track.is_midi() {
@@ -111,7 +129,7 @@ pub fn show(
         toggle(ui, &mut track.soloed, "S", "Solo", SOLO_COLOR);
         if ui
             .small_button("×")
-            .on_hover_text("Supprimer la piste")
+            .says(tr!("Supprimer la piste", "Delete the track"))
             .clicked()
         {
             action = Some(TrackAction::Remove);
@@ -138,15 +156,25 @@ pub fn show(
         automation::button(ui, project, strip, panel.plugins, panel.curves);
     });
     meter.show_compact(ui);
-    action
+    (action, title)
 }
 
 /// Entrée enregistrée par une piste audio.
 fn input_menu(ui: &mut Ui, input: &mut Option<InputChannels>, available: u16) {
-    ui.weak("Entrée de cette piste");
-    ui.selectable_value(input, None, "Celle des réglages audio");
+    ui.weak(tr!("Entrée de cette piste", "Input of this track"));
+    ui.selectable_value(
+        input,
+        None,
+        tr!(
+            "Celle des réglages audio",
+            "The one from the audio settings"
+        ),
+    );
     if available == 0 {
-        ui.weak("Armez la piste pour voir les autres");
+        ui.weak(tr!(
+            "Armez la piste pour voir les autres",
+            "Arm the track to see the others"
+        ));
     }
     for option in channel_options(available).map(Some) {
         ui.selectable_value(input, option, channels_label(option));
@@ -164,7 +192,7 @@ pub fn color_menu(ui: &mut Ui, current: Option<u8>) -> Option<Option<u8>> {
                 let line = Stroke::new(2.0, ui.visuals().strong_text_color());
                 ui.painter().rect_stroke(rect, 4, line, StrokeKind::Outside);
             }
-            if response.on_hover_text(name).clicked() {
+            if response.says(name.get()).clicked() {
                 chosen = Some(Some(rank));
                 ui.close();
             }
@@ -174,7 +202,10 @@ pub fn color_menu(ui: &mut Ui, current: Option<u8>) -> Option<Option<u8>> {
         }
     });
     if ui
-        .add_enabled(current.is_some(), Button::new("Couleur d'office"))
+        .add_enabled(
+            current.is_some(),
+            Button::new(tr!("Couleur d'office", "Automatic colour")),
+        )
         .clicked()
     {
         chosen = Some(None);
@@ -194,13 +225,16 @@ struct TrackMenu<'a> {
 
 fn track_menu(ui: &mut Ui, track: &Track, menu: &TrackMenu) -> Option<TrackAction> {
     let mut chosen = None;
-    ui.menu_button("Couleur", |ui| {
+    ui.menu_button(tr!("Couleur", "Colour"), |ui| {
         chosen = color_menu(ui, track.color).map(TrackAction::Color);
     });
-    ui.menu_button("Dossier", |ui| {
+    ui.menu_button(tr!("Dossier", "Folder"), |ui| {
         if ui
-            .button("Nouveau dossier")
-            .on_hover_text("Avec les pistes des clips choisis, si celle-ci en fait partie")
+            .button(tr!("Nouveau dossier", "New folder"))
+            .on_hover_text(tr!(
+                "Avec les pistes des clips choisis, si celle-ci en fait partie",
+                "With the tracks of the selected clips, if this one is among them"
+            ))
             .clicked()
         {
             chosen = Some(TrackAction::NewFolder);
@@ -211,7 +245,11 @@ fn track_menu(ui: &mut Ui, track: &Track, menu: &TrackMenu) -> Option<TrackActio
                 chosen = Some(TrackAction::IntoFolder(folder.id));
             }
         }
-        if track.folder.is_some() && ui.button("Sortir du dossier").clicked() {
+        if track.folder.is_some()
+            && ui
+                .button(tr!("Sortir du dossier", "Take out of the folder"))
+                .clicked()
+        {
             chosen = Some(TrackAction::LeaveFolder);
         }
     });
@@ -219,56 +257,79 @@ fn track_menu(ui: &mut Ui, track: &Track, menu: &TrackMenu) -> Option<TrackActio
     let freeze = if track.frozen.is_some() {
         (
             TrackAction::Thaw,
-            "Dégeler",
+            tr!("Dégeler", "Unfreeze"),
             true,
-            "Rejoue les clips et les effets d'origine",
+            tr!(
+                "Rejoue les clips et les effets d'origine",
+                "Plays the original clips and effects again"
+            ),
         )
     } else {
-        let hint = "Remplace la piste par son rendu audio : ses instruments et ses effets \
-                    ne demandent plus de calcul. La modifier la dégèle.";
-        (TrackAction::Freeze, "Geler", true, hint)
+        let hint = tr!(
+            "Remplace la piste par son rendu audio : ses instruments et ses \
+             effets ne demandent plus de calcul. La modifier la dégèle.",
+            "Replaces the track with its rendered audio: its instruments and \
+             effects no longer need computing. Editing it unfreezes it."
+        );
+        (TrackAction::Freeze, tr!("Geler", "Freeze"), true, hint)
     };
     for (action, name, enabled, hint) in [
         (
             TrackAction::Duplicate,
-            "Dupliquer",
+            tr!("Dupliquer", "Duplicate"),
             menu.room,
-            "Avec ses clips, ses effets et ses plugins",
+            tr!(
+                "Avec ses clips, ses effets et ses plugins",
+                "With its clips, effects and plugins"
+            ),
         ),
         (
             TrackAction::Template,
-            "Enregistrer comme modèle…",
+            tr!("Enregistrer comme modèle…", "Save as template…"),
             true,
-            "Son instrument, ses effets, ses plugins et ses bus, sans ses clips",
+            tr!(
+                "Son instrument, ses effets, ses plugins et ses bus, sans ses clips",
+                "Its instrument, effects, plugins and buses, without its clips"
+            ),
         ),
         (
             TrackAction::Takes,
             if takes == Some(true) {
-                "Masquer les prises"
+                tr!("Masquer les prises", "Hide takes")
             } else {
-                "Montrer les prises"
+                tr!("Montrer les prises", "Show takes")
             },
             takes.is_some(),
-            "Sous la piste, une ligne par prise : glisser sur l'une d'elles la fait jouer à cet endroit",
+            tr!(
+                "Sous la piste, une ligne par prise : glisser sur l'une d'elles la \
+                 fait jouer à cet endroit",
+                "Below the track, one line per take: drag over one of them to play it there"
+            ),
         ),
         freeze,
         (
             TrackAction::MoveUp,
-            "Monter",
+            tr!("Monter", "Move up"),
             menu.up,
-            "Ou glisser le nom de la piste",
+            tr!(
+                "Ou glisser le nom de la piste",
+                "Or drag the name of the track"
+            ),
         ),
         (
             TrackAction::MoveDown,
-            "Descendre",
+            tr!("Descendre", "Move down"),
             menu.down,
-            "Ou glisser le nom de la piste",
+            tr!(
+                "Ou glisser le nom de la piste",
+                "Or drag the name of the track"
+            ),
         ),
         (
             TrackAction::Remove,
-            "Supprimer",
+            tr!("Supprimer", "Delete"),
             true,
-            "Avec tous ses clips",
+            tr!("Avec tous ses clips", "With all its clips"),
         ),
     ] {
         if ui
@@ -290,7 +351,7 @@ pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) -> Response {
         .custom_parser(parse_pan);
     let response = ui
         .add_enabled(driven.is_none(), slider)
-        .on_disabled_hover_text(DRIVEN);
+        .on_disabled_hover_text(DRIVEN.get());
     if driven.is_none() {
         *pan = if response.double_clicked() {
             0.0
@@ -302,7 +363,7 @@ pub fn pan_slider(ui: &mut Ui, pan: &mut f32, driven: Option<f32>) -> Response {
 }
 
 pub fn mute_button(ui: &mut Ui, muted: &mut bool) {
-    toggle(ui, muted, "M", "Muet", MUTE_COLOR);
+    toggle(ui, muted, "M", tr!("Muet", "Mute"), MUTE_COLOR);
 }
 
 pub fn has_effects(effects: &EffectSettings, plugins: &[PluginSlot]) -> bool {
@@ -318,7 +379,10 @@ pub fn effects_button(ui: &mut Ui, active: bool, strip: Strip, editing: &mut Opt
     }
     if ui
         .add(button)
-        .on_hover_text("Plugins et effets ; pour une piste, sortie et départs")
+        .says(tr!(
+            "Plugins et effets ; pour une piste, sortie et départs",
+            "Plugins and effects; for a track, output and sends"
+        ))
         .clicked()
     {
         *editing = (*editing != Some(strip)).then_some(strip);
@@ -342,7 +406,10 @@ pub fn name(ui: &mut Ui, name: &mut String, more: &str) -> Option<Response> {
             .truncate()
             .selectable(false)
             .sense(Sense::click_and_drag());
-        let hint = format!("{name}\nDouble-clic pour renommer\n{more}");
+        let hint = trf!(
+            "{name}\nDouble-clic pour renommer\n{more}",
+            "{name}\nDouble-click to rename\n{more}"
+        );
         let response = ui.add(label).on_hover_text(hint.trim_end());
         if response.double_clicked() {
             let renaming = Renaming {
@@ -404,7 +471,7 @@ pub fn gain_slider(ui: &mut Ui, db: &mut f32) -> Response {
             format!("{db:+.1} dB")
         }
     });
-    ui.add(slider).on_disabled_hover_text(DRIVEN)
+    ui.add(slider).on_disabled_hover_text(DRIVEN.get())
 }
 
 pub fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Color32) -> Response {
@@ -413,7 +480,7 @@ pub fn toggle(ui: &mut Ui, value: &mut bool, label: &str, hint: &str, active: Co
         button = Button::selectable(true, RichText::new(label).color(Color32::BLACK).strong())
             .fill(active);
     }
-    let response = ui.add(button).on_hover_text(hint);
+    let response = ui.add(button).says(hint);
     if response.clicked() {
         *value = !*value;
     }
@@ -424,8 +491,8 @@ pub fn format_pan(pan: f64) -> String {
     let percent = (pan * 100.0).round() as i32;
     match percent {
         0 => "C".to_owned(),
-        1.. => format!("D{percent}"),
-        _ => format!("G{}", -percent),
+        1.. => trf!("D{percent}", "R{percent}"),
+        _ => trf!("G{}", "L{}"; -percent),
     }
 }
 
@@ -434,10 +501,10 @@ pub fn parse_pan(text: &str) -> Option<f64> {
     let text = text.trim().to_uppercase();
     let percent = if text == "C" {
         0.0
-    } else if let Some(left) = text.strip_prefix('G') {
+    } else if let Some(left) = text.strip_prefix(['G', 'L']) {
         -left.trim().parse::<f64>().ok()?
     } else {
-        text.strip_prefix('D')
+        text.strip_prefix(['D', 'R'])
             .unwrap_or(&text)
             .trim()
             .parse()

@@ -1,6 +1,7 @@
 //! Sons de l'utilisateur, rangés dans le dossier des réglages, et partage en un seul
 //! fichier qui contient aussi leurs enregistrements.
 
+use daw_core::tr;
 use std::path::{Path, PathBuf};
 
 use daw_core::sound::{SOURCES, SoundSettings};
@@ -78,7 +79,13 @@ impl SoundLibrary {
 
     fn folder(&self) -> Result<&Path, String> {
         let folder = self.folder.as_deref();
-        folder.ok_or_else(|| "dossier des réglages introuvable".to_owned())
+        folder.ok_or_else(|| {
+            tr!(
+                "dossier des réglages introuvable",
+                "settings folder not found"
+            )
+            .to_owned()
+        })
     }
 
     pub fn refresh(&mut self) {
@@ -119,7 +126,7 @@ impl SoundLibrary {
         let folder = self.folder()?.to_owned();
         let name = safe_name(&sound.name);
         if name.is_empty() {
-            return Err("il faut un nom".to_owned());
+            return Err(tr!("il faut un nom", "a name is needed").to_owned());
         }
         for file in sound.files.iter_mut().flatten() {
             if let Ok(inside) = file.strip_prefix(&folder) {
@@ -143,7 +150,7 @@ impl SoundLibrary {
         };
         let (mut stem, extension) = (part(original.file_stem()), part(original.extension()));
         if stem.is_empty() {
-            "Son".clone_into(&mut stem);
+            tr!("Son", "Sound").clone_into(&mut stem);
         }
         for number in 1.. {
             let name = numbered(&stem, number);
@@ -158,7 +165,7 @@ impl SoundLibrary {
                 }
             }
         }
-        Err("plus aucun nom libre".to_owned())
+        Err(tr!("plus aucun nom libre", "no free name left").to_owned())
     }
 
     /// Efface un son. Ses enregistrements restent : un projet peut s'en servir.
@@ -205,11 +212,16 @@ impl SoundLibrary {
     pub fn import(&mut self, path: &Path) -> Result<(Vec<String>, usize), String> {
         let size = std::fs::metadata(path).map_err(|error| error.to_string())?;
         if size.len() > MAX_SHARED {
-            return Err("fichier trop gros".to_owned());
+            return Err(tr!("fichier trop gros", "file too large").to_owned());
         }
         let content = std::fs::read(path).map_err(|error| error.to_string())?;
-        let file: Value = serde_json::from_slice(&content)
-            .map_err(|_| "ce n'est pas un fichier de sons".to_owned())?;
+        let file: Value = serde_json::from_slice(&content).map_err(|_| {
+            tr!(
+                "ce n'est pas un fichier de sons",
+                "this is not a sound file"
+            )
+            .to_owned()
+        })?;
         let (sounds, mut left) = if let Some(sounds) = piano_rythme::shared(&file) {
             (sounds, 0)
         } else {
@@ -217,12 +229,12 @@ impl SoundLibrary {
         };
         let mut added = Vec::new();
         for mut sound in sounds {
-            if !FAMILIES.contains(&&*sound.group) {
+            if !FAMILIES.iter().any(|family| family.0 == sound.group) {
                 sound.group.clear();
             }
             let mut name = safe_name(&sound.name);
             if name.is_empty() {
-                "Son".clone_into(&mut name);
+                tr!("Son", "Sound").clone_into(&mut name);
             }
             // Le premier nom libre, sauf si ce son est déjà là sous l'un d'eux.
             let mut number = 1;
@@ -251,11 +263,15 @@ impl SoundLibrary {
     fn read_shared(&self, mut file: Value) -> Result<(Vec<Preset>, usize), String> {
         let format = file.get("format").and_then(Value::as_str);
         if format != Some(SHARED) {
-            return Err("ce n'est pas un fichier de sons".to_owned());
+            return Err(tr!(
+                "ce n'est pas un fichier de sons",
+                "this is not a sound file"
+            )
+            .to_owned());
         }
         let sounds = file.get_mut("sounds").map(Value::take);
         let Some(Value::Array(sounds)) = sounds else {
-            return Err("aucun son dans ce fichier".to_owned());
+            return Err(tr!("aucun son dans ce fichier", "no sound in this file").to_owned());
         };
         let mut read = Vec::new();
         let whole = sounds.len();

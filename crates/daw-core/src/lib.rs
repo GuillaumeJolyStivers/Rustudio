@@ -21,6 +21,7 @@ pub mod effects;
 mod engine;
 mod equalizer;
 mod gate;
+pub mod lang;
 mod limiter;
 mod live;
 mod load;

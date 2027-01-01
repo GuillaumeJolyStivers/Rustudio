@@ -1,6 +1,7 @@
 //! Moitié « interface » d'un plugin : création, réglages, état et fenêtre. Ne
 //! quitte jamais le thread de l'interface.
 
+use daw_core::{tr, trf};
 use std::ffi::{CStr, CString, c_void};
 use std::ptr::null;
 use std::rc::Rc;
@@ -89,7 +90,7 @@ impl Instance {
                 .create_plugin
                 .map_or(null(), |create| create(factory, host.raw(), id.as_ptr()));
             if plugin.is_null() {
-                return Err("absent de ce fichier".to_owned());
+                return Err(tr!("absent de ce fichier", "missing from this file").to_owned());
             }
             let mut this = Self {
                 plugin,
@@ -107,7 +108,7 @@ impl Instance {
             };
             // En cas d'échec, `Drop` détruit le plugin, comme CLAP le demande.
             if !(*plugin).init.is_some_and(|init| init(plugin)) {
-                return Err("initialisation refusée".to_owned());
+                return Err(tr!("initialisation refusée", "initialisation refused").to_owned());
             }
             this.params = this.extension(CLAP_EXT_PARAMS);
             this.state = this.extension(CLAP_EXT_STATE);
@@ -153,7 +154,7 @@ impl Instance {
                 let name = text(info.name.as_ptr()).filter(|_| known);
                 counts.push((
                     if known { info.channel_count } else { 0 },
-                    name.unwrap_or_else(|| format!("Sortie {}", index + 1)),
+                    name.unwrap_or_else(|| trf!("Sortie {}", "Output {}"; index + 1)),
                 ));
             }
         }
@@ -195,7 +196,7 @@ impl Instance {
                 })
             };
             if !active {
-                return Err("activation refusée".to_owned());
+                return Err(tr!("activation refusée", "activation refused").to_owned());
             }
             self.active = Some(sample_rate);
             // Annoncer sa latence pendant l'activation est normal : elle est lue plus
@@ -209,14 +210,17 @@ impl Instance {
                 && ports.iter().all(|(count, _)| *count <= MAX_CHANNELS)
         };
         if !has_sound(&outputs, main_output) {
-            return Err("aucune sortie audio".to_owned());
+            return Err(tr!("aucune sortie audio", "no audio output").to_owned());
         }
         if !instrument && !has_sound(&inputs, main_input) {
-            return Err("aucune entrée audio".to_owned());
+            return Err(tr!("aucune entrée audio", "no audio input").to_owned());
         }
         let latency = self.latency();
         if latency > MAX_PLUGIN_LATENCY {
-            return Err(format!("retard trop grand ({latency} échantillons)"));
+            return Err(trf!(
+                "retard trop grand ({latency} échantillons)",
+                "delay too long ({latency} samples)"
+            ));
         }
         let (clap, midi) = self.dialects();
         let counts = |ports: &[(u32, String)]| ports.iter().map(|(count, _)| *count).collect();
@@ -360,7 +364,11 @@ impl Instance {
 
     pub fn load_preset(&mut self, preset: &Preset) -> Result<(), String> {
         if self.preset_load.is_null() {
-            return Err("ce plugin ne charge pas de préréglage".to_owned());
+            return Err(tr!(
+                "ce plugin ne charge pas de préréglage",
+                "this plugin does not load presets"
+            )
+            .to_owned());
         }
         let target = Target::new(preset)?;
         self.edited = None;
@@ -375,7 +383,7 @@ impl Instance {
             return Ok(());
         }
         let reason = self.host.take_preset_error();
-        Err(reason.unwrap_or_else(|| "préréglage refusé".to_owned()))
+        Err(reason.unwrap_or_else(|| tr!("préréglage refusé", "preset refused").to_owned()))
     }
 
     fn flush(&mut self, events: Vec<crate::processor::Event>) {

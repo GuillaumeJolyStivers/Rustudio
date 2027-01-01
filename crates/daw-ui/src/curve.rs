@@ -1,5 +1,6 @@
 //! Courbes des contrôleurs d'un clip MIDI. Une valeur tient jusqu'à la suivante.
 
+use daw_core::{tr, trf};
 use std::ops::Range;
 
 use daw_core::Controller;
@@ -112,14 +113,14 @@ impl Curve {
 /// Nom affiché.
 pub fn controller_name(controller: Controller) -> String {
     match controller {
-        Controller::PITCH_BEND => "Molette de hauteur".to_owned(),
+        Controller::PITCH_BEND => tr!("Molette de hauteur", "Pitch wheel").to_owned(),
         Controller::MODULATION => "Modulation".to_owned(),
         Controller::VOLUME => "Volume".to_owned(),
-        Controller::PAN => "Panoramique".to_owned(),
+        Controller::PAN => tr!("Panoramique", "Pan").to_owned(),
         Controller::EXPRESSION => "Expression".to_owned(),
-        Controller::PRESSURE => "Pression".to_owned(),
-        Controller::BRIGHTNESS => "Brillance".to_owned(),
-        other => format!("Contrôleur {}", other.number().unwrap_or_default()),
+        Controller::PRESSURE => tr!("Pression", "Pressure").to_owned(),
+        Controller::BRIGHTNESS => tr!("Brillance", "Brightness").to_owned(),
+        other => trf!("Contrôleur {}", "Controller {}"; other.number().unwrap_or_default()),
     }
 }
 

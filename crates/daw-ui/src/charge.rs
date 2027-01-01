@@ -1,6 +1,8 @@
 //! Charge de calcul : en bas de la fenêtre, et le détail par piste dans la sienne.
 
+use daw_core::lang::{is_english, percent_sign};
 use daw_core::{EngineHandle, Strip};
+use daw_core::{tr, trf};
 use eframe::egui::{Context, Grid, ProgressBar, ScrollArea, Ui, Window};
 
 use crate::project::Project;
@@ -17,9 +19,14 @@ pub struct LoadPanel {
 
 fn percent(load: f32) -> String {
     if load < 0.095 {
-        format!("{:.1} %", load * 100.0).replace('.', ",")
+        let text = format!("{:.1}{}", load * 100.0, percent_sign());
+        if is_english() {
+            text
+        } else {
+            text.replace('.', ",")
+        }
     } else {
-        format!("{:.0} %", load * 100.0)
+        format!("{:.0}{}", load * 100.0, percent_sign())
     }
 }
 
@@ -29,7 +36,7 @@ fn busiest(project: &Project, load: impl Fn(Strip) -> f32) -> Vec<(String, f32)>
     let tracks = tracks.map(|(index, track)| (track.name.clone(), Strip::Track(index)));
     let buses = project.buses.iter().enumerate();
     let buses = buses.map(|(index, bus)| (bus.name.clone(), Strip::Bus(index)));
-    let master = ("Mixage général".to_owned(), Strip::Master);
+    let master = (tr!("Mixage général", "Master").to_owned(), Strip::Master);
     let strips = tracks.chain(buses).chain([master]);
     let mut loads: Vec<_> = strips.map(|(name, strip)| (name, load(strip))).collect();
     loads.retain(|(_, load)| *load >= SMALLEST);
@@ -39,19 +46,22 @@ fn busiest(project: &Project, load: impl Fn(Strip) -> f32) -> Vec<(String, f32)>
 
 impl LoadPanel {
     pub fn status(&mut self, ui: &mut Ui, total: f32) {
-        let mut text = eframe::egui::RichText::new(format!("Charge : {}", percent(total))).weak();
+        let mut text =
+            eframe::egui::RichText::new(trf!("Charge : {}", "Load: {}"; percent(total))).weak();
         if total > HIGH {
             text = text.color(ui.visuals().warn_fg_color);
         }
-        ui.toggle_value(&mut self.open, text).on_hover_text(
-            "Part du temps disponible que prend le calcul du son. À 100 %, le son se coupe. \
-             Cliquez pour voir ce que demande chaque piste.",
-        );
+        ui.toggle_value(&mut self.open, text).on_hover_text(tr!(
+            "Part du temps disponible que prend le calcul du son. À 100 %, le son \
+             se coupe. Cliquez pour voir ce que demande chaque piste.",
+            "Share of the available time spent computing the sound. At 100%, the \
+             sound drops out. Click to see what each track needs."
+        ));
     }
 
     pub fn show(&mut self, ctx: &Context, project: &Project, engine: &EngineHandle) {
         let loads = |strip| engine.strip_load(strip);
-        Window::new("Charge par piste")
+        Window::new(tr!("Charge par piste", "Load per track"))
             .open(&mut self.open)
             .default_width(320.0)
             .show(ctx, |ui| table(ui, &busiest(project, loads)));
@@ -59,9 +69,15 @@ impl LoadPanel {
 }
 
 fn table(ui: &mut Ui, loads: &[(String, f32)]) {
-    ui.weak("Part d'un cœur du processeur. Les pistes se répartissent entre plusieurs.");
+    ui.weak(tr!(
+        "Part d'un cœur du processeur. Les pistes se répartissent entre plusieurs.",
+        "Share of one processor core. Tracks are spread over several."
+    ));
     if loads.is_empty() {
-        ui.label("Rien ne calcule pour l'instant : lancez la lecture.");
+        ui.label(tr!(
+            "Rien ne calcule pour l'instant : lancez la lecture.",
+            "Nothing is being computed right now: start playback."
+        ));
         return;
     }
     let highest = loads[0].1;
@@ -81,7 +97,10 @@ fn table(ui: &mut Ui, loads: &[(String, f32)]) {
                 }
             });
     });
-    ui.weak("Une piste trop lourde ? Clic droit sur son nom, « Geler ».");
+    ui.weak(tr!(
+        "Une piste trop lourde ? Clic droit sur son nom, « Geler ».",
+        "A track is too heavy? Right-click its name, “Freeze”."
+    ));
 }
 
 #[cfg(test)]

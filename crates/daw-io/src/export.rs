@@ -1,5 +1,6 @@
 //! Rendu du projet dans un fichier. Bloquant : à appeler depuis un thread de travail.
 
+use daw_core::{tr, trf};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter};
@@ -38,8 +39,12 @@ pub enum ExportError {
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("export abandonné"),
-            Self::Failed(error) => write!(f, "export impossible : {error}"),
+            Self::Cancelled => f.write_str(tr!("export abandonné", "export cancelled")),
+            Self::Failed(error) => write!(
+                f,
+                "{}",
+                trf!("export impossible : {error}", "cannot export: {error}")
+            ),
         }
     }
 }
@@ -91,11 +96,11 @@ impl Encoding {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Wav16 => "WAV 16 bits",
-            Self::Wav24 => "WAV 24 bits",
-            Self::Wav32 => "WAV 32 bits flottants",
-            Self::Flac16 => "FLAC 16 bits",
-            Self::Flac24 => "FLAC 24 bits",
+            Self::Wav16 => tr!("WAV 16 bits", "WAV 16-bit"),
+            Self::Wav24 => tr!("WAV 24 bits", "WAV 24-bit"),
+            Self::Wav32 => tr!("WAV 32 bits flottants", "WAV 32-bit float"),
+            Self::Flac16 => tr!("FLAC 16 bits", "FLAC 16-bit"),
+            Self::Flac24 => tr!("FLAC 24 bits", "FLAC 24-bit"),
             Self::Mp3 => "MP3",
             Self::Vorbis => "Ogg Vorbis",
             Self::Opus => "Opus",

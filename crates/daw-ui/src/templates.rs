@@ -2,6 +2,7 @@
 //!
 //! Un modèle de piste est un projet d'une seule piste, avec les bus qu'elle utilise.
 
+use daw_core::{lang::Text, tr, trf};
 use std::path::{Path, PathBuf};
 
 use daw_core::effects::{EchoSettings, ReverbSettings};
@@ -15,17 +16,24 @@ use crate::media::safe_name;
 use crate::project::{Bus, LoopRange, Project, Track};
 
 /// Modèles fournis : nom, contenu, description.
-type BuiltIn = (&'static str, fn() -> Project, &'static str);
+type BuiltIn = (Text, fn() -> Project, Text);
 const BUILT_IN: [BuiltIn; 2] = [
     (
-        "Chanson",
+        Text("Chanson", "Song"),
         song,
-        "Batterie, basse, claviers, guitare et voix, rangés en dossiers, avec un bus de réverbération",
+        Text(
+            "Batterie, basse, claviers, guitare et voix, rangés en dossiers, avec \
+             un bus de réverbération",
+            "Drums, bass, keys, guitar and vocals, sorted into folders, with a reverb bus",
+        ),
     ),
     (
-        "Boucle électronique",
+        Text("Boucle électronique", "Electronic loop"),
         groove,
-        "Quatre mesures en boucle : rythme, basse qui s'efface sous lui, nappe et mélodie",
+        Text(
+            "Quatre mesures en boucle : rythme, basse qui s'efface sous lui, nappe et mélodie",
+            "Four looping bars: rhythm, a bass that ducks under it, pad and melody",
+        ),
     ),
 ];
 
@@ -116,7 +124,10 @@ impl Templates {
 
     fn path(&self, kind: Kind, name: &str) -> Result<PathBuf, String> {
         let folder = self.folder.as_ref();
-        let folder = folder.ok_or("dossier des réglages introuvable")?;
+        let folder = folder.ok_or(tr!(
+            "dossier des réglages introuvable",
+            "settings folder not found"
+        ))?;
         let file = format!("{name}.{}", kind.extension());
         Ok(folder.join(kind.folder()).join(file))
     }
@@ -149,7 +160,10 @@ impl Templates {
     }
 
     fn load(&self, kind: Kind, rank: usize) -> Result<Project, String> {
-        let name = self.names(kind).get(rank).ok_or("modèle introuvable")?;
+        let name = self
+            .names(kind)
+            .get(rank)
+            .ok_or(tr!("modèle introuvable", "template not found"))?;
         let project = self.path(kind, name).and_then(|path| Project::load(&path));
         project.map_err(|error| format!("{name} : {error}"))
     }
@@ -158,7 +172,7 @@ impl Templates {
     pub fn project_buttons(&self, ui: &mut Ui) -> Option<usize> {
         let mut chosen = None;
         for (rank, (name, _, hint)) in BUILT_IN.iter().enumerate() {
-            if ui.button(*name).on_hover_text(*hint).clicked() {
+            if ui.button(name.get()).on_hover_text(hint.get()).clicked() {
                 chosen = Some(rank);
             }
         }
@@ -173,7 +187,10 @@ impl Templates {
     /// Un bouton par modèle de piste. Renvoie le rang choisi.
     pub fn track_buttons(&self, ui: &mut Ui) -> Option<usize> {
         if self.tracks.is_empty() {
-            ui.weak("Clic droit sur le nom d'une piste pour en faire un modèle");
+            ui.weak(tr!(
+                "Clic droit sur le nom d'une piste pour en faire un modèle",
+                "Right-click the name of a track to make a template from it"
+            ));
         }
         let mut chosen = None;
         for (rank, name) in self.tracks.iter().enumerate() {
@@ -209,26 +226,37 @@ impl Templates {
         let (mut confirmed, mut closed) = (false, false);
         let modal = Modal::new(Id::unique("template")).show(ctx, |ui| {
             ui.heading(match naming.kind {
-                Kind::Track => "Modèle de piste",
-                Kind::Project => "Modèle de projet",
+                Kind::Track => tr!("Modèle de piste", "Track template"),
+                Kind::Project => tr!("Modèle de projet", "Project template"),
             });
             ui.label(match naming.kind {
                 Kind::Track => {
-                    "Garde l'instrument, les effets, les plugins et les bus de la piste, sans ses clips."
+                    tr!(
+                        "Garde l'instrument, les effets, les plugins et les bus de la piste, \
+                         sans ses clips.",
+                        "Keeps the instrument, effects, plugins and buses of the track, \
+                         without its clips."
+                    )
                 }
                 Kind::Project => {
-                    "Garde tout le projet, clips compris. Les fichiers audio restent où ils sont."
+                    tr!(
+                        "Garde tout le projet, clips compris. Les fichiers audio restent où \
+                         ils sont.",
+                        "Keeps the whole project, clips included. Audio files stay where they \
+                         are."
+                    )
                 }
             });
             ui.add_space(6.0);
-            let field = TextEdit::singleline(&mut naming.name).hint_text("Nom du modèle");
+            let field = TextEdit::singleline(&mut naming.name)
+                .hint_text(tr!("Nom du modèle", "Name of the template"));
             let field = ui.add(field.desired_width(360.0));
             if !naming.focused {
                 naming.focused = true;
                 field.request_focus();
             }
-            let entered = field.lost_focus()
-                && ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
+            let entered =
+                field.lost_focus() && ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
             let name = safe_name(&naming.name);
             // Windows et macOS ne distinguent pas la casse.
             let same = |known: &String| known.to_lowercase() == name.to_lowercase();
@@ -236,26 +264,39 @@ impl Templates {
             if replaces {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    "Un modèle de ce nom existe déjà : il sera remplacé.",
+                    tr!(
+                        "Un modèle de ce nom existe déjà : il sera remplacé.",
+                        "A template with this name already exists: it will be replaced."
+                    ),
                 );
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let label = if replaces { "Remplacer" } else { "Enregistrer" };
+                let label = if replaces {
+                    tr!("Remplacer", "Replace")
+                } else {
+                    tr!("Enregistrer", "Save")
+                };
                 let clicked = ui
                     .add_enabled(!name.is_empty(), Button::new(label))
                     .clicked();
                 // Remplacer demande un vrai clic.
                 confirmed = clicked || (entered && !name.is_empty() && !replaces);
-                closed = ui.button("Annuler").clicked();
+                closed = ui.button(tr!("Annuler", "Cancel")).clicked();
             });
         });
         if confirmed {
             let name = safe_name(&naming.name);
             let saved = self.save(naming.kind, &name, &naming.content);
             return Some(match saved {
-                Ok(()) => Ok(format!("Modèle « {name} » enregistré.")),
-                Err(error) => Err(format!("Modèle non enregistré : {error}.")),
+                Ok(()) => Ok(trf!(
+                    "Modèle « {name} » enregistré.",
+                    "Template “{name}” saved."
+                )),
+                Err(error) => Err(trf!(
+                    "Modèle non enregistré : {error}.",
+                    "Template not saved: {error}."
+                )),
             });
         }
         if !closed && !modal.should_close() {
@@ -271,30 +312,33 @@ impl Templates {
         }
         let mut open = true;
         let mut deleted = None;
-        Window::new("Mes modèles")
+        Window::new(tr!("Mes modèles", "My templates"))
             .open(&mut open)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.set_min_width(260.0);
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    for (kind, title) in [(Kind::Project, "Projets"), (Kind::Track, "Pistes")] {
+                    for (kind, title) in [
+                        (Kind::Project, tr!("Projets", "Projects")),
+                        (Kind::Track, tr!("Pistes", "Tracks")),
+                    ] {
                         ui.strong(title);
                         let names = match kind {
                             Kind::Track => &self.tracks,
                             Kind::Project => &self.projects,
                         };
                         if names.is_empty() {
-                            ui.weak("Aucun");
+                            ui.weak(tr!("Aucun", "None"));
                         }
                         for name in names {
                             ui.horizontal(|ui| {
                                 let this = Some((kind, name.clone()));
                                 let doomed = self.doomed == this;
                                 let label = if doomed {
-                                    "Supprimer pour de bon"
+                                    tr!("Supprimer pour de bon", "Delete for good")
                                 } else {
-                                    "Supprimer"
+                                    tr!("Supprimer", "Delete")
                                 };
                                 if ui.button(label).clicked() {
                                     if doomed {
@@ -436,7 +480,7 @@ fn pad() -> SynthSettings {
 /// Bus de réverbération, qui ne rend que l'espace.
 fn room() -> Bus {
     let mut bus = Bus {
-        name: "Réverbération".to_owned(),
+        name: tr!("Réverbération", "Reverb").to_owned(),
         ..Default::default()
     };
     bus.effects.reverb = ReverbSettings {
@@ -466,7 +510,7 @@ fn gather(project: &mut Project, name: &str, color: u8, tracks: &[usize]) {
 
 fn song() -> Project {
     let mut project = with_drums();
-    project.tracks[0].name = "Batterie".to_owned();
+    project.tracks[0].name = tr!("Batterie", "Drums").to_owned();
     let keys = SynthSettings {
         wave: Wave::Triangle,
         sustain: 0.4,
@@ -474,11 +518,15 @@ fn song() -> Project {
         ..Default::default()
     };
     project.tracks.extend([
-        synth("Basse", bass(), -4.0),
-        synth("Claviers", keys, -8.0),
-        synth("Nappe", pad(), -14.0),
+        synth(tr!("Basse", "Bass"), bass(), -4.0),
+        synth(tr!("Claviers", "Keys"), keys, -8.0),
+        synth(tr!("Nappe", "Pad"), pad(), -14.0),
     ]);
-    for (name, send) in [("Guitare", -20.0), ("Voix", -14.0), ("Chœurs", -10.0)] {
+    for (name, send) in [
+        (tr!("Guitare", "Guitar"), -20.0),
+        (tr!("Voix", "Vocals"), -14.0),
+        (tr!("Chœurs", "Backing vocals"), -10.0),
+    ] {
         let mut track = Track {
             name: name.to_owned(),
             ..Default::default()
@@ -491,27 +539,27 @@ fn song() -> Project {
     project.tracks[5].effects.compressor.enabled = true;
     project.tracks[2].set_send(0, -16.0);
     project.tracks[3].set_send(0, -12.0);
-    gather(&mut project, "Rythme", 6, &[0, 1]);
-    gather(&mut project, "Harmonie", 0, &[2, 3, 4]);
-    gather(&mut project, "Chant", 7, &[5, 6]);
+    gather(&mut project, tr!("Rythme", "Rhythm"), 6, &[0, 1]);
+    gather(&mut project, tr!("Harmonie", "Harmony"), 0, &[2, 3, 4]);
+    gather(&mut project, tr!("Chant", "Singing"), 7, &[5, 6]);
     project
 }
 
 fn groove() -> Project {
     let mut project = with_drums();
-    let mut low = synth("Basse", bass(), -5.0);
+    let mut low = synth(tr!("Basse", "Bass"), bass(), -5.0);
     let compressor = &mut low.effects.compressor;
     (compressor.enabled, compressor.key) = (true, Some(0));
     (compressor.threshold_db, compressor.ratio) = (-30.0, 6.0);
-    let mut lead = synth("Mélodie", SynthSettings::default(), -12.0);
+    let mut lead = synth(tr!("Mélodie", "Melody"), SynthSettings::default(), -12.0);
     lead.effects.echo = EchoSettings {
         enabled: true,
         ..Default::default()
     };
     lead.set_send(0, -16.0);
-    let mut chords = synth("Nappe", pad(), -14.0);
+    let mut chords = synth(tr!("Nappe", "Pad"), pad(), -14.0);
     chords.set_send(0, -10.0);
-    project.tracks[0].name = "Rythme".to_owned();
+    project.tracks[0].name = tr!("Rythme", "Rhythm").to_owned();
     project.tracks.extend([low, chords, lead]);
     project.loop_range = LoopRange {
         enabled: true,
@@ -536,7 +584,7 @@ mod tests {
             let project = build();
             let again = Project::from_json(project.to_json().unwrap()).unwrap();
             // Rien n'est corrigé à la relecture.
-            assert_eq!(again, project, "{name}");
+            assert_eq!(again, project, "{}", name.0);
             assert!(project.end() > 0.0);
         }
         let song = song();

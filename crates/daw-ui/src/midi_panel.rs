@@ -1,5 +1,6 @@
 //! Fenêtre des appareils MIDI : boutons liés et horloge envoyée.
 
+use daw_core::tr;
 use eframe::egui::{Context, Ui, Window};
 
 use crate::links;
@@ -22,25 +23,29 @@ impl MidiPanel {
         clocks: &mut Vec<String>,
     ) -> bool {
         let before = clocks.clone();
-        Window::new("Appareils MIDI")
+        Window::new(tr!("Appareils MIDI", "MIDI devices"))
             .open(&mut self.open)
             .default_width(440.0)
             .show(ctx, |ui| {
-                ui.strong("Boutons liés");
+                ui.strong(tr!("Boutons liés", "Linked knobs"));
                 links::list(ui, project);
                 ui.separator();
-                ui.strong("Horloge MIDI envoyée");
-                ui.weak(
+                ui.strong(tr!("Horloge MIDI envoyée", "MIDI clock sent"));
+                ui.weak(tr!(
                     "Les appareils cochés suivent le tempo, le départ et l'arrêt de la lecture.",
-                );
+                    "The checked devices follow the tempo, start and stop of playback."
+                ));
                 clock_choice(ui, outputs, opened, clocks);
                 ui.separator();
-                ui.strong("Synthétiseurs extérieurs");
-                ui.weak(
-                    "Dans l'éditeur de notes d'une piste MIDI, choisissez « Appareil extérieur » \
-                     à la place de l'instrument. Pour garder son audio, enregistrez-le ensuite \
-                     sur une piste audio.",
-                );
+                ui.strong(tr!("Synthétiseurs extérieurs", "External synthesizers"));
+                ui.weak(tr!(
+                    "Dans l'éditeur de notes d'une piste MIDI, choisissez « Appareil \
+                     extérieur » à la place de l'instrument. Pour garder son audio, \
+                     enregistrez-le ensuite sur une piste audio.",
+                    "In the note editor of a MIDI track, choose “External device” instead \
+                     of the instrument. To keep its audio, then record it on an audio \
+                     track."
+                ));
             });
         *clocks != before
     }
@@ -53,7 +58,10 @@ fn clock_choice(
     clocks: &mut Vec<String>,
 ) {
     if outputs.is_empty() && clocks.is_empty() {
-        ui.label("Aucune sortie MIDI branchée.");
+        ui.label(tr!(
+            "Aucune sortie MIDI branchée.",
+            "No MIDI output plugged in."
+        ));
     }
     let absent = clocks.iter().filter(|name| !outputs.contains(name));
     let names: Vec<String> = outputs.iter().chain(absent).cloned().collect();
@@ -76,9 +84,12 @@ fn clock_choice(
 pub fn state(ui: &mut Ui, name: &str, outputs: &[String], opened: &[(String, bool)]) {
     let color = ui.visuals().warn_fg_color;
     if !outputs.iter().any(|known| known == name) {
-        ui.colored_label(color, "débranché");
+        ui.colored_label(color, tr!("débranché", "unplugged"));
     } else if opened.iter().any(|(known, open)| known == name && !open) {
-        ui.colored_label(color, "occupé par un autre logiciel");
+        ui.colored_label(
+            color,
+            tr!("occupé par un autre logiciel", "used by another program"),
+        );
     }
 }
 

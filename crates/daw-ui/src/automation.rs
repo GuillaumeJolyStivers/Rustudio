@@ -1,6 +1,8 @@
 //! Automation : réglages qui suivent une courbe dessinée sur la timeline. Le choix de
 //! la courbe montrée vit dans l'interface ; les points, dans le projet.
 
+use daw_core::lang::percent_sign;
+use daw_core::{tr, trf};
 use std::collections::HashMap;
 
 use daw_core::effects::{BandParam, EffectKind, EffectParam, EffectSettings, saved_param};
@@ -145,30 +147,34 @@ impl PluginAutomation {
 
 pub fn effect_name(param: EffectParam) -> &'static str {
     match param {
-        EffectParam::GateRange => "Atténuation",
-        EffectParam::GateHold => "Maintien",
-        EffectParam::Drive => "Intensité",
-        EffectParam::Band(_, BandParam::Frequency) => "Fréquence",
+        EffectParam::GateRange => tr!("Atténuation", "Attenuation"),
+        EffectParam::GateHold => tr!("Maintien", "Hold"),
+        EffectParam::Drive => tr!("Intensité", "Amount"),
+        EffectParam::Band(_, BandParam::Frequency) => tr!("Fréquence", "Frequency"),
         EffectParam::Band(_, BandParam::Gain) => "Gain",
-        EffectParam::Band(_, BandParam::Q) => "Finesse (Q)",
-        EffectParam::GateThreshold | EffectParam::Threshold => "Seuil",
-        EffectParam::Ratio => "Rapport",
-        EffectParam::Attack => "Attaque",
-        EffectParam::GateRelease | EffectParam::Release => "Relâchement",
-        EffectParam::Makeup | EffectParam::SaturationOutput => "Gain de sortie",
-        EffectParam::ChorusRate | EffectParam::PhaserRate | EffectParam::TremoloRate => "Vitesse",
-        EffectParam::ChorusDepth | EffectParam::PhaserDepth | EffectParam::TremoloDepth => {
-            "Profondeur"
+        EffectParam::Band(_, BandParam::Q) => tr!("Finesse (Q)", "Sharpness (Q)"),
+        EffectParam::GateThreshold | EffectParam::Threshold => tr!("Seuil", "Threshold"),
+        EffectParam::Ratio => tr!("Rapport", "Ratio"),
+        EffectParam::Attack => tr!("Attaque", "Attack"),
+        EffectParam::GateRelease | EffectParam::Release => tr!("Relâchement", "Release"),
+        EffectParam::Makeup | EffectParam::SaturationOutput => {
+            tr!("Gain de sortie", "Output gain")
         }
-        EffectParam::PhaserFeedback => "Résonance",
-        EffectParam::EchoFeedback => "Répétitions",
-        EffectParam::ReverbDecay => "Durée",
-        EffectParam::EchoTone | EffectParam::ReverbTone => "Coupe-haut",
+        EffectParam::ChorusRate | EffectParam::PhaserRate | EffectParam::TremoloRate => {
+            tr!("Vitesse", "Speed")
+        }
+        EffectParam::ChorusDepth | EffectParam::PhaserDepth | EffectParam::TremoloDepth => {
+            tr!("Profondeur", "Depth")
+        }
+        EffectParam::PhaserFeedback => tr!("Résonance", "Resonance"),
+        EffectParam::EchoFeedback => tr!("Répétitions", "Repeats"),
+        EffectParam::ReverbDecay => tr!("Durée", "Length"),
+        EffectParam::EchoTone | EffectParam::ReverbTone => tr!("Coupe-haut", "High cut"),
         EffectParam::SaturationMix
         | EffectParam::ChorusMix
         | EffectParam::PhaserMix
         | EffectParam::EchoMix
-        | EffectParam::ReverbMix => "Dosage",
+        | EffectParam::ReverbMix => tr!("Dosage", "Mix"),
     }
 }
 
@@ -375,7 +381,7 @@ pub fn format(shown: &Shown, value: f32) -> String {
             | EffectParam::EchoFeedback
             | EffectParam::EchoMix
             | EffectParam::ReverbMix => {
-                format!("{:.0} %", value * 100.0)
+                format!("{:.0}{}", value * 100.0, percent_sign())
             }
             EffectParam::ReverbDecay => format!("{value:.1} s"),
             EffectParam::Band(_, BandParam::Q) => format!("{value:.2}"),
@@ -416,20 +422,26 @@ pub fn button(
         label = label.color(ACTIVE_COLOR).strong();
     }
     let response = ui.menu_button(label, |ui| menu(ui, project, strip, plugins, curves));
-    response
-        .response
-        .on_hover_text("Automation : un réglage suit une courbe dessinée sur la timeline");
+    response.response.on_hover_text(tr!(
+        "Automation : un réglage suit une courbe dessinée sur la timeline",
+        "Automation: a setting follows a curve drawn on the timeline"
+    ));
 }
 
 fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, curves: &mut Curves) {
     let mut chosen = None;
     if let Some(shown) = curves.get(&strip).cloned() {
-        if ui.button("Masquer la courbe").clicked() {
+        if ui
+            .button(tr!("Masquer la courbe", "Hide the curve"))
+            .clicked()
+        {
             curves.remove(&strip);
             ui.close();
         }
         if !points(project, strip, shown.key).is_empty()
-            && ui.button(format!("Effacer « {} »", shown.name)).clicked()
+            && ui
+                .button(trf!("Effacer « {} »", "Clear “{}”"; shown.name))
+                .clicked()
         {
             set_points(project, strip, &shown, Vec::new());
             ui.close();
@@ -457,17 +469,22 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
     // Le volume général reste un réglage d'écoute et d'export, sans courbe.
     if strip != Strip::Master {
         own(ui, Target::Volume, "Volume", "Volume".to_owned());
-        own(ui, Target::Pan, "Panoramique", "Panoramique".to_owned());
+        own(
+            ui,
+            Target::Pan,
+            tr!("Panoramique", "Pan"),
+            tr!("Panoramique", "Pan").to_owned(),
+        );
     }
     if matches!(strip, Strip::Track(_)) {
         for (bus, content) in project.buses.iter().enumerate() {
-            let name = format!("Départ {}", content.name);
+            let name = trf!("Départ {}", "Send {}"; content.name);
             own(ui, Target::Send(bus), &name, name.clone());
         }
     }
     if let Some(slot) = project.sound(strip) {
         let params = sound_params::useful(&slot.settings);
-        ui.menu_button("Moteur de sons", |ui| {
+        ui.menu_button(tr!("Moteur de sons", "Sound engine"), |ui| {
             for params in
                 params.chunk_by(|a, b| sound_params::section(*a) == sound_params::section(*b))
             {
@@ -502,8 +519,8 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
                     };
                     match params.first().and_then(|param| band(*param)) {
                         Some(band) => {
-                            let label = format!("Bande {}", band + 1);
-                            let title = format!("{title}, bande {}", band + 1);
+                            let label = trf!("Bande {}", "Band {}"; band + 1);
+                            let title = trf!("{title}, bande {}", "{title}, band {}"; band + 1);
                             ui.menu_button(label, |ui| own(ui, &title));
                         }
                         None => own(ui, title),
@@ -511,7 +528,10 @@ fn menu(ui: &mut Ui, project: &mut Project, strip: Strip, plugins: &Plugins, cur
                 }
             })
             .response
-            .on_disabled_hover_text("Activez d'abord cet effet, avec le bouton FX");
+            .on_disabled_hover_text(tr!(
+                "Activez d'abord cet effet, avec le bouton FX",
+                "Turn this effect on first, with the FX button"
+            ));
         });
     }
     let slots: Vec<PluginSlot> = project.strip_plugins(strip).cloned().collect();
@@ -567,7 +587,10 @@ fn parameters(ui: &mut Ui, slot: &PluginSlot, plugins: &Plugins) -> Option<Param
             }
         }
         if slot.automation.is_empty() {
-            ui.weak("Ce plugin n'a aucun réglage à montrer.");
+            ui.weak(tr!(
+                "Ce plugin n'a aucun réglage à montrer.",
+                "This plugin has no settings to show."
+            ));
         }
         return chosen;
     }
@@ -578,7 +601,7 @@ fn parameters(ui: &mut Ui, slot: &PluginSlot, plugins: &Plugins) -> Option<Param
         .show_rows(ui, MENU_ROW_HEIGHT, count, |ui, rows| {
             for index in rows {
                 let Some(parameter) = plugins.parameter(slot.id, index) else {
-                    ui.weak("(réglage caché)");
+                    ui.weak(tr!("(réglage caché)", "(hidden setting)"));
                     continue;
                 };
                 let known = slot.automation.iter().any(|curve| curve.id == parameter.id);

@@ -1,6 +1,7 @@
 //! Fichiers compressés avec perte. Chacun est décodé après coup : un encodeur déplace les
 //! crêtes, et seul le son rendu compte.
 
+use daw_core::tr;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -139,7 +140,10 @@ impl Vorbis {
         let (Some(rate), Some(target_bitrate)) =
             (NonZeroU32::new(sample_rate), NonZeroU32::new(kbps * 1_000))
         else {
-            return Err(failed("taux ou débit nul"));
+            return Err(failed(tr!(
+                "taux ou débit nul",
+                "sample rate or bitrate is zero"
+            )));
         };
         let stereo = NonZeroU8::MIN.saturating_add(1);
         let encoder = VorbisEncoderBuilder::new_with_serial(rate, stereo, create(path)?, 1)

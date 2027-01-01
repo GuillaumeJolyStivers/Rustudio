@@ -4,6 +4,7 @@
 //! installe, déplace ou retire. Une moitié audio doit être revenue du moteur avant
 //! que son plugin change de place ou soit détruit : cela prend quelques images.
 
+use daw_core::{tr, trf};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -253,7 +254,7 @@ impl Rack {
                 if let Some(state) = wanted.state.or(slot.original.as_ref())
                     && !instance.load(state)
                 {
-                    errors.push(format!("{} : réglages refusés", wanted.name));
+                    errors.push(trf!("{} : réglages refusés", "{}: settings refused"; wanted.name));
                 }
             }
         }
@@ -320,7 +321,9 @@ impl Rack {
             if let Some(state) = wanted.state
                 && !instance.load(state)
             {
-                return Err(named("réglages refusés".to_owned()));
+                return Err(named(
+                    tr!("réglages refusés", "settings refused").to_owned(),
+                ));
             }
             instance.set_offline();
             let instrument = wanted.place.is_instrument();
@@ -388,7 +391,7 @@ impl Rack {
 
     pub fn load_preset(&mut self, id: u64, preset: &Preset) -> Result<(), String> {
         let slot = self.slots.iter_mut().find(|slot| slot.id == id);
-        let slot = slot.ok_or("plugin absent")?;
+        let slot = slot.ok_or(tr!("plugin absent", "missing plugin"))?;
         slot.instance
             .as_mut()
             .map_err(|error| error.clone())?
@@ -423,7 +426,7 @@ impl Rack {
 
     pub fn open_window(&mut self, id: u64, title: &str) -> Result<(), String> {
         self.instance_mut(id)
-            .ok_or("plugin absent")?
+            .ok_or(tr!("plugin absent", "missing plugin"))?
             .open_window(title)
     }
 }

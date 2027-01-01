@@ -26,6 +26,7 @@ serde_json.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
@@ -34,8 +35,10 @@ objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSApplication"] }
 objc2-foundation = { workspace = true, features = [
     "std",
+    "NSArray",
     "NSAppleEventDescriptor",
     "NSAppleEventManager",
+    "NSLocale",
     "NSNotification",
     "NSObject",
     "NSString",

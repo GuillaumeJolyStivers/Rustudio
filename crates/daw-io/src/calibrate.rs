@@ -1,6 +1,7 @@
 //! Mesure de la latence que les pilotes ne déclarent pas : le métronome joué par
 //! les haut-parleurs est repris par le micro, puis cherché dans la prise.
 
+use daw_core::tr;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,12 +63,18 @@ pub fn measure_latency(choice: &AudioChoice) -> Result<f64, String> {
     let samples = read_mono(&path);
     // Le son de la pièce n'a pas à rester sur le disque.
     let _ = std::fs::remove_file(&path);
-    let start = recorded?
-        .start
-        .ok_or("les pilotes audio ne datent pas leurs tampons")?;
+    let start = recorded?.start.ok_or(tr!(
+        "les pilotes audio ne datent pas leurs tampons",
+        "the audio drivers do not date their buffers"
+    ))?;
     let (samples, sample_rate) = samples?;
-    find_latency(&samples, sample_rate, start)
-        .ok_or_else(|| "clics non reconnus ; montez le son ou rapprochez le micro".to_owned())
+    find_latency(&samples, sample_rate, start).ok_or_else(|| {
+        tr!(
+            "clics non reconnus ; montez le son ou rapprochez le micro",
+            "clicks not recognised; turn the sound up or move the microphone closer"
+        )
+        .to_owned()
+    })
 }
 
 fn read_mono(path: &std::path::Path) -> Result<(Vec<f32>, f64), String> {

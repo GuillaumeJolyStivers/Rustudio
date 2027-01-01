@@ -1,5 +1,6 @@
 //! État d'un plugin : des octets dont lui seul connaît le sens.
 
+use daw_core::tr;
 use std::fmt;
 use std::sync::Arc;
 
@@ -74,9 +75,9 @@ impl Serialize for PluginState {
 impl<'de> Deserialize<'de> for PluginState {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        decode(&text)
-            .map(Self::new)
-            .ok_or_else(|| D::Error::custom("état de plugin illisible"))
+        decode(&text).map(Self::new).ok_or_else(|| {
+            D::Error::custom(tr!("état de plugin illisible", "unreadable plugin state"))
+        })
     }
 }
 

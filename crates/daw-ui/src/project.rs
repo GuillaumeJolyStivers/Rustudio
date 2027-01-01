@@ -1,6 +1,7 @@
 //! Modèle du projet : source de vérité de l'interface, enregistrée telle quelle.
 //! Toutes les durées sont en secondes, indépendantes du périphérique audio.
 
+use daw_core::{tr, trf};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1124,7 +1125,7 @@ impl Project {
     pub fn add_marker(&mut self, time: f64) {
         let known = |marker: &Marker| (marker.time - time).abs() < 1.0e-3;
         if !self.markers.iter().any(known) {
-            let name = format!("Repère {}", self.markers.len() + 1);
+            let name = trf!("Repère {}", "Marker {}"; self.markers.len() + 1);
             self.markers.push(Marker { name, time });
         }
     }
@@ -1426,7 +1427,7 @@ impl Project {
         match strip {
             Strip::Track(index) => self.tracks.get(index).map(|track| track.name.as_str()),
             Strip::Bus(index) => self.buses.get(index).map(|bus| bus.name.as_str()),
-            Strip::Master => Some("Mixage général"),
+            Strip::Master => Some(tr!("Mixage général", "Master")),
         }
     }
 
@@ -1719,7 +1720,7 @@ impl Project {
     pub fn add_track(&mut self) {
         if self.tracks.len() < MAX_TRACKS {
             self.tracks.push(Track {
-                name: format!("Piste {}", self.tracks.len() + 1),
+                name: trf!("Piste {}", "Track {}"; self.tracks.len() + 1),
                 ..Default::default()
             });
         }
@@ -1872,7 +1873,7 @@ impl Project {
             if let Some(track) = self.tracks.last_mut() {
                 track.name = source.name.clone().unwrap_or_else(|| name.to_owned());
                 if source.drums {
-                    track.name.push_str(" (percussions)");
+                    track.name.push_str(tr!(" (percussions)", " (percussion)"));
                     track.kit = Some(Kit::drums());
                 }
                 track.clips.push(clip);
@@ -2167,14 +2168,22 @@ impl Project {
 
     pub fn load(path: &Path) -> Result<Self, String> {
         let json = std::fs::read(path).map_err(|error| error.to_string())?;
-        let file: ProjectFile = serde_json::from_slice(&json)
-            .map_err(|error| format!("ce n'est pas un projet valide ({error})"))?;
+        let file: ProjectFile = serde_json::from_slice(&json).map_err(|error| {
+            trf!(
+                "ce n'est pas un projet valide ({error})",
+                "this is not a valid project ({error})"
+            )
+        })?;
         Self::from_file(file, path.parent().unwrap_or(Path::new("")))
     }
 
     fn from_file(file: ProjectFile, folder: &Path) -> Result<Self, String> {
         if file.version > FILE_VERSION {
-            return Err("projet créé par une version plus récente de Rustudio".to_owned());
+            return Err(tr!(
+                "projet créé par une version plus récente de Rustudio",
+                "project created by a newer version of Rustudio"
+            )
+            .to_owned());
         }
         let mut project = file.project;
         project.normalize(folder);

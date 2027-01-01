@@ -1,5 +1,6 @@
 //! Ouverture des fichiers `.clap`.
 
+use daw_core::{tr, trf};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null};
@@ -25,24 +26,29 @@ pub(crate) struct Loaded {
 impl Loaded {
     pub fn open(path: &Path) -> Result<Rc<Self>, String> {
         let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-        let library =
-            open_library(&binary(&path)).map_err(|error| format!("illisible ({error})"))?;
+        let library = open_library(&binary(&path))
+            .map_err(|error| trf!("illisible ({error})", "unreadable ({error})"))?;
         // Voir la note de la structure.
         let library = std::mem::ManuallyDrop::new(library);
         // SAFETY: CLAP impose le type de ce symbole.
-        let entry = unsafe { library.get::<*const clap_plugin_entry>(b"clap_entry\0") }
-            .map_err(|_| "ce n'est pas un plugin CLAP".to_owned())?;
-        let entry = NonNull::new((*entry).cast_mut()).ok_or("ce n'est pas un plugin CLAP")?;
+        let entry =
+            unsafe { library.get::<*const clap_plugin_entry>(b"clap_entry\0") }.map_err(|_| {
+                tr!("ce n'est pas un plugin CLAP", "this is not a CLAP plugin").to_owned()
+            })?;
+        let entry = NonNull::new((*entry).cast_mut()).ok_or(tr!(
+            "ce n'est pas un plugin CLAP",
+            "this is not a CLAP plugin"
+        ))?;
         let file = c_path(&path)?;
         // SAFETY: `entry` pointe vers une donnée statique de la bibliothèque, jamais
         // déchargée. Les fonctions sont appelées comme CLAP le demande.
         unsafe {
             let functions = entry.as_ref();
             if !clap_version_is_compatible(functions.clap_version) {
-                return Err("version de CLAP trop ancienne".to_owned());
+                return Err(tr!("version de CLAP trop ancienne", "CLAP version too old").to_owned());
             }
             if !functions.init.is_some_and(|init| init(file.as_ptr())) {
-                return Err("initialisation refusée".to_owned());
+                return Err(tr!("initialisation refusée", "initialisation refused").to_owned());
             }
             let factory = functions
                 .get_factory
@@ -52,7 +58,9 @@ impl Loaded {
                 if let Some(deinit) = functions.deinit {
                     deinit();
                 }
-                return Err("aucun plugin dans ce fichier".to_owned());
+                return Err(
+                    tr!("aucun plugin dans ce fichier", "no plugin in this file").to_owned(),
+                );
             };
             Ok(Rc::new(Self {
                 entry,
@@ -169,6 +177,9 @@ fn open_library(path: &Path) -> Result<Library, libloading::Error> {
 }
 
 pub(crate) fn c_path(path: &Path) -> Result<CString, String> {
-    let text = path.to_str().ok_or("nom de fichier non pris en charge")?;
+    let text = path.to_str().ok_or(tr!(
+        "nom de fichier non pris en charge",
+        "unsupported file name"
+    ))?;
     CString::new(text).map_err(|error| error.to_string())
 }

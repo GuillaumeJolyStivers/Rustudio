@@ -1,5 +1,6 @@
 //! Fichier M4A : de l'AAC dans un conteneur MP4 (ISO/IEC 14496-12 et 14496-14).
 
+use daw_core::tr;
 use std::io::{self, Seek, SeekFrom, Write};
 
 /// Trames par morceau : environ une demi-seconde, pour les lecteurs qui avancent par bloc.
@@ -20,7 +21,7 @@ pub(crate) struct M4aWriter<W> {
 }
 
 fn too_long() -> io::Error {
-    io::Error::other("fichier M4A trop long")
+    io::Error::other(tr!("fichier M4A trop long", "M4A file too long"))
 }
 
 /// Une boîte : longueur, nom, contenu.

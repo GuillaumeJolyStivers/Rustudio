@@ -1,5 +1,6 @@
 //! Volet de fichiers : dossiers favoris, recherche, écoute, et glisser vers la timeline.
 
+use daw_core::{tr, trf};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,8 +8,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 use daw_core::{MAX_TEMPO, MIN_TEMPO};
 use eframe::egui::{
-    Align2, Button, Color32, Context, CursorIcon, DragValue, Label, Rect, Response, RichText,
-    ScrollArea, Sense, TextEdit, TextStyle, Ui, pos2, vec2,
+    Align2, Button, Color32, Context, CursorIcon, DragValue, Label, Rect, Response, RichText, Role,
+    ScrollArea, Sense, TextEdit, TextStyle, Ui, WidgetInfo, pos2, vec2,
 };
 
 use crate::app::{AUDIO_EXTENSIONS, MIDI_EXTENSIONS, has_extension};
@@ -89,10 +90,13 @@ impl Browser {
         let mut request = None;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.strong("Fichiers");
+            ui.strong(tr!("Fichiers", "Files"));
             if ui
-                .button("Ajouter un dossier…")
-                .on_hover_text("Le garde ici d'un projet à l'autre")
+                .button(tr!("Ajouter un dossier…", "Add a folder…"))
+                .on_hover_text(tr!(
+                    "Le garde ici d'un projet à l'autre",
+                    "Keeps it here from one project to the next"
+                ))
                 .clicked()
                 && let Some(folder) = rfd::FileDialog::new().pick_folder()
             {
@@ -131,20 +135,26 @@ impl Browser {
             return;
         };
         ui.horizontal(|ui| {
-            if ui.button("Favoris").clicked() {
+            if ui.button(tr!("Favoris", "Favourites")).clicked() {
                 self.enter(None);
             }
             let parent = folder.parent();
             if ui
-                .add_enabled(parent.is_some(), Button::new("Remonter"))
-                .on_hover_text("Dossier qui contient celui-ci")
+                .add_enabled(parent.is_some(), Button::new(tr!("Remonter", "Up")))
+                .on_hover_text(tr!(
+                    "Dossier qui contient celui-ci",
+                    "Folder that contains this one"
+                ))
                 .clicked()
             {
                 self.enter(parent.map(Path::to_owned));
             }
             if ui
-                .button("Relire")
-                .on_hover_text("Cherche les fichiers arrivés depuis")
+                .button(tr!("Relire", "Refresh"))
+                .on_hover_text(tr!(
+                    "Cherche les fichiers arrivés depuis",
+                    "Looks for files that arrived since"
+                ))
                 .clicked()
             {
                 self.asked = None;
@@ -154,7 +164,10 @@ impl Browser {
             .on_hover_text(folder.to_string_lossy());
         ui.add(
             TextEdit::singleline(&mut self.search)
-                .hint_text("Chercher ici et dans les sous-dossiers")
+                .hint_text(tr!(
+                    "Chercher ici et dans les sous-dossiers",
+                    "Search here and in subfolders"
+                ))
                 .desired_width(f32::INFINITY),
         );
     }
@@ -182,10 +195,12 @@ impl Browser {
 
     fn favorites(&mut self, ui: &mut Ui, favorites: &mut Vec<PathBuf>) -> Option<Request> {
         if favorites.is_empty() {
-            ui.weak(
-                "Ajoutez les dossiers où vous rangez vos sons. Un clic fait entendre un \
-                 fichier, glisser l'ajoute au projet.",
-            );
+            ui.weak(tr!(
+                "Ajoutez les dossiers où vous rangez vos sons. Un clic fait entendre \
+                 un fichier, glisser l'ajoute au projet.",
+                "Add the folders where you keep your sounds. A click plays a file, \
+                 dragging adds it to the project."
+            ));
             return None;
         }
         let mut removed = None;
@@ -197,7 +212,10 @@ impl Browser {
                     self.enter(Some(folder.clone()));
                 }
                 row.context_menu(|ui| {
-                    if ui.button("Retirer des favoris").clicked() {
+                    if ui
+                        .button(tr!("Retirer des favoris", "Remove from favourites"))
+                        .clicked()
+                    {
                         removed = Some(index);
                         ui.close();
                     }
@@ -215,11 +233,17 @@ impl Browser {
         if let Some(error) = &self.listing.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         } else if self.reading.is_some() && count == 0 {
-            ui.weak("Lecture du dossier…");
+            ui.weak(tr!("Lecture du dossier…", "Reading the folder…"));
         } else if count == 0 {
-            ui.weak("Aucun fichier WAV, MP3, FLAC ou MIDI.");
+            ui.weak(tr!(
+                "Aucun fichier WAV, MP3, FLAC ou MIDI.",
+                "No WAV, MP3, FLAC or MIDI files."
+            ));
         } else if self.listing.cut {
-            ui.weak(format!("Les {MAX_FOUND} premiers trouvés :"));
+            ui.weak(trf!(
+                "Les {MAX_FOUND} premiers trouvés :",
+                "The first {MAX_FOUND} found:"
+            ));
         }
         let mut entered = None;
         let mut heard = None;
@@ -239,7 +263,7 @@ impl Browser {
                         }
                         row.context_menu(|ui| {
                             let known = favorites.contains(folder);
-                            let add = Button::new("Ajouter aux favoris");
+                            let add = Button::new(tr!("Ajouter aux favoris", "Add to favourites"));
                             if ui.add_enabled(!known, add).clicked() {
                                 favorites.push(folder.clone());
                                 request = Some(Request::Save);
@@ -257,7 +281,10 @@ impl Browser {
                         heard = Some(file.clone());
                     }
                     row.context_menu(|ui| {
-                        if ui.button("Ajouter à la tête de lecture").clicked() {
+                        if ui
+                            .button(tr!("Ajouter à la tête de lecture", "Add at playhead"))
+                            .clicked()
+                        {
                             request = Some(Request::Add(file.clone()));
                             ui.close();
                         }
@@ -279,16 +306,21 @@ impl Browser {
     /// Réglages du son choisi.
     fn controls(&mut self, ui: &mut Ui, project_tempo: f64) {
         let Some(sound) = self.audition.sound.clone() else {
-            ui.weak(
-                "Clic : écouter ou arrêter. Glisser : déposer sur une piste, ou dessous pour en \
-                 faire une.",
-            );
+            ui.weak(tr!(
+                "Clic : écouter ou arrêter. Glisser : déposer sur une piste, ou \
+                 dessous pour en faire une.",
+                "Click: listen or stop. Drag: drop on a track, or below to make a new one."
+            ));
             return;
         };
         ui.horizontal(|ui| {
             let heard = self.audition.is_heard(&sound.path);
             if ui
-                .button(if heard { "Arrêter" } else { "Écouter" })
+                .button(if heard {
+                    tr!("Arrêter", "Stop")
+                } else {
+                    tr!("Écouter", "Listen")
+                })
                 .clicked()
             {
                 self.audition.toggle(&sound.path);
@@ -297,13 +329,25 @@ impl Browser {
             ui.add(Label::new(name).truncate());
         });
         if !sound.whole {
-            ui.weak(format!("Les {MAX_SECONDS} premières secondes."));
+            ui.weak(trf!(
+                "Les {MAX_SECONDS} premières secondes.",
+                "The first {MAX_SECONDS} seconds."
+            ));
             return;
         }
         ui.horizontal(|ui| {
             let mut looped = sound.tempo.is_some();
-            let hint = "Répète le son, calé sur les mesures et le tempo du projet. Déposé, il suivra le tempo";
-            if ui.checkbox(&mut looped, "Boucle").on_hover_text(hint).changed() {
+            let hint = tr!(
+                "Répète le son, calé sur les mesures et le tempo du projet. Déposé, \
+                 il suivra le tempo",
+                "Repeats the sound, locked to the project's bars and tempo. Once \
+                 dropped, it will follow the tempo"
+            );
+            if ui
+                .checkbox(&mut looped, tr!("Boucle", "Loop"))
+                .on_hover_text(hint)
+                .changed()
+            {
                 let tempo = looped.then(|| tempo_near(sound.seconds, project_tempo));
                 self.audition.choose(tempo);
             }
@@ -318,7 +362,11 @@ impl Browser {
                     .max_decimals(2)
                     .update_while_editing(false)
                     .suffix(" BPM");
-                let hint = "Tempo du son d'origine, lu dans son nom ou déduit de sa durée";
+                let hint = tr!(
+                    "Tempo du son d'origine, lu dans son nom ou déduit de sa durée",
+                    "Tempo of the original sound, read from its name or worked out from \
+                     its length"
+                );
                 let mut changed = ui.add(value).on_hover_text(hint).changed();
                 for (label, factor) in [("÷ 2", 0.5), ("× 2", 2.0)] {
                     let scaled = tempo * factor;
@@ -344,6 +392,7 @@ fn row(ui: &mut Ui, icon: Icon, name: &str, active: bool, draggable: bool) -> Re
         Sense::click()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, name));
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -486,7 +535,10 @@ fn list(folder: &Path) -> Listing {
             ..Default::default()
         },
         Err(error) => Listing {
-            error: Some(format!("Dossier illisible : {error}")),
+            error: Some(trf!(
+                "Dossier illisible : {error}",
+                "Unreadable folder: {error}"
+            )),
             ..Default::default()
         },
     }

@@ -1,6 +1,7 @@
 //! Analyse de ce qui sort : spectre, largeur stéréo, et comparaison à un morceau de
 //! référence.
 
+use daw_core::{tr, trf};
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -99,7 +100,7 @@ impl Analyzer {
     ) -> Option<Request> {
         let mut open = self.open;
         let mut request = None;
-        Window::new("Analyse")
+        Window::new(tr!("Analyse", "Analysis"))
             .open(&mut open)
             .default_width(460.0)
             // Sans cacher les boutons de lecture ni les pistes.
@@ -132,18 +133,31 @@ impl Analyzer {
         }
         frequency_grid(ui, rect);
         ui.horizontal(|ui| {
-            ui.colored_label(MIDDLE, "Centre")
-                .on_hover_text("Ce que les deux canaux ont en commun : ce qui reste en mono.");
-            ui.colored_label(SIDES, "Côtés")
-                .on_hover_text("Ce qui diffère entre les canaux : disparaît en mono.");
-            ui.weak("La pente habituelle de la musique est compensée.");
+            ui.colored_label(MIDDLE, tr!("Centre", "Mid"))
+                .on_hover_text(tr!(
+                    "Ce que les deux canaux ont en commun : ce qui reste en mono.",
+                    "What both channels share: what is left in mono."
+                ));
+            ui.colored_label(SIDES, tr!("Côtés", "Side"))
+                .on_hover_text(tr!(
+                    "Ce qui diffère entre les canaux : disparaît en mono.",
+                    "What differs between the channels: disappears in mono."
+                ));
+            ui.weak(tr!(
+                "La pente habituelle de la musique est compensée.",
+                "The usual slope of music is compensated."
+            ));
         });
     }
 
     fn show_correlation(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label("Corrélation").on_hover_text(
-                "+1 : les deux canaux sont identiques. 0 : très large. Sous 0 : ils s'opposent, et une partie du son disparaît en mono.",
+            ui.label(tr!("Corrélation", "Correlation")).on_hover_text(
+                tr!("+1 : les deux canaux sont identiques. 0 : très large. Sous 0 : ils \
+                     s'opposent, et une partie du son disparaît en mono.", "+1: both channels are identical. 0: very \
+                                                                            wide. Below 0: they oppose each other, \
+                                                                            and part of the sound disappears in \
+                                                                            mono."),
             );
             let size = vec2((ui.available_width() - 50.0).max(60.0), 14.0);
             let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -181,16 +195,19 @@ impl Analyzer {
             enabled,
         } = compared;
         ui.horizontal(|ui| {
-            ui.strong("Morceau de référence");
-            if ui.button("Choisir…").clicked() {
+            ui.strong(tr!("Morceau de référence", "Reference track"));
+            if ui.button(tr!("Choisir…", "Choose…")).clicked() {
                 request = Some(Request::Choose);
             }
-            if path.is_some() && ui.button("Retirer").clicked() {
+            if path.is_some() && ui.button(tr!("Retirer", "Remove")).clicked() {
                 request = Some(Request::Remove);
             }
         });
         let Some(path) = path else {
-            ui.weak("Un morceau à comparer au vôtre, écouté au même niveau. Il ne s'exporte pas.");
+            ui.weak(tr!(
+                "Un morceau à comparer au vôtre, écouté au même niveau. Il ne s'exporte pas.",
+                "A song to compare with yours, played at the same level. It is never exported."
+            ));
             return request;
         };
         ui.label(file_name(path))
@@ -199,12 +216,15 @@ impl Analyzer {
             if reference.is_loading() {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Lecture et mesure…");
+                    ui.label(tr!("Lecture et mesure…", "Reading and measuring…"));
                 });
             } else {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    "Fichier illisible ou introuvable.",
+                    tr!(
+                        "Fichier illisible ou introuvable.",
+                        "File unreadable or not found."
+                    ),
                 );
             }
             return request;
@@ -221,7 +241,10 @@ impl Analyzer {
             request = Some(Request::Seek(at));
         }
         if !measured.whole {
-            ui.weak("Seules les dix premières minutes s'écoutent.");
+            ui.weak(tr!(
+                "Seules les dix premières minutes s'écoutent.",
+                "Only the first ten minutes can be heard."
+            ));
         }
         ui.label(level_text(&measured, mix));
         request
@@ -230,29 +253,37 @@ impl Analyzer {
 
 /// Passe du mixage à la référence.
 pub fn listen_button(ui: &mut Ui, reference: &mut Reference) {
-    let mut text = RichText::new("Écouter la référence");
+    let mut text = RichText::new(tr!("Écouter la référence", "Listen to the reference"));
     if reference.listening {
         text = text.strong();
     }
     ui.toggle_value(&mut reference.listening, text)
-        .on_hover_text("Remplace le mixage, qui continue d'avancer en silence.");
+        .on_hover_text(tr!(
+            "Remplace le mixage, qui continue d'avancer en silence.",
+            "Replaces the mix, which keeps moving on silently."
+        ));
 }
 
 fn level_text(measured: &Measured, mix: Option<f64>) -> String {
     let Some(own) = measured.loudness else {
-        return "Ce morceau est silencieux.".to_owned();
+        return tr!("Ce morceau est silencieux.", "This song is silent.").to_owned();
     };
     let Some(mix) = mix else {
-        return format!(
-            "Référence : {own:.1} LUFS. Lisez votre morceau quelques secondes pour les mettre au même niveau."
+        return trf!(
+            "Référence : {own:.1} LUFS. Lisez votre morceau quelques secondes \
+             pour les mettre au même niveau.",
+            "Reference: {own:.1} LUFS. Play your song for a few seconds to match their levels."
         );
     };
     let (gain, held) = measured.level(Some(mix));
-    let mut text =
-        format!("Référence : {own:.1} LUFS ; mixage : {mix:.1} LUFS ; gain : {gain:+.1} dB.");
+    let mut text = trf!(
+        "Référence : {own:.1} LUFS ; mixage : {mix:.1} LUFS ; gain : {gain:+.1} dB.",
+        "Reference: {own:.1} LUFS; mix: {mix:.1} LUFS; gain: {gain:+.1} dB."
+    );
     if held > 0.1 {
-        text += &format!(
-            " Elle reste {held:.1} dB plus bas que le mixage, sinon ses crêtes satureraient."
+        text += &trf!(
+            " Elle reste {held:.1} dB plus bas que le mixage, sinon ses crêtes satureraient.",
+            " It stays {held:.1} dB below the mix, otherwise its peaks would clip."
         );
     }
     text

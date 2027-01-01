@@ -3,7 +3,9 @@
 //!
 //! Dans un clip, toutes les durées sont celles du son étiré, donc de la timeline.
 
+use daw_core::lang::percent_sign;
 use daw_core::{MAX_TEMPO, MIN_TEMPO, TempoMap};
+use daw_core::{tr, trf};
 use daw_io::{MAX_SEMITONES, MAX_STRETCH, MIN_STRETCH, Shape, TunedNote, Tuning, Warp, WarpPoint};
 use eframe::egui::{DragValue, Ui};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -267,25 +269,25 @@ impl Clip {
     pub fn stretch_label(&self) -> String {
         let mut label = String::new();
         if self.stretch.reversed.is_some() {
-            label.push_str("  à l'envers");
+            label.push_str(tr!("  à l'envers", "  reversed"));
         }
         if !self.stretch.warp.is_empty() {
-            label.push_str("  ancré");
+            label.push_str(tr!("  ancré", "  anchored"));
         }
         if !self.stretch.tuning.is_empty() {
-            label.push_str("  corrigé");
+            label.push_str(tr!("  corrigé", "  corrected"));
         }
         let percent = (self.stretch.ratio * 100.0).round();
         if percent != 100.0 {
-            label.push_str(&format!("  {percent} %"));
+            label.push_str(&format!("  {percent}{}", percent_sign()));
         }
         if self.stretch.semitones != 0.0 {
             // Au plus deux décimales, sans zéro inutile.
             let semitones = (self.stretch.semitones * 100.0).round() / 100.0;
-            label.push_str(&format!("  {semitones:+} dt"));
+            label.push_str(&trf!("  {semitones:+} dt", "  {semitones:+} st"));
         }
         if self.follows_tempo() {
-            label.push_str("  au tempo");
+            label.push_str(tr!("  au tempo", "  in tempo"));
         }
         label
     }
@@ -308,31 +310,34 @@ pub fn menu(ui: &mut Ui, clip: &Clip) -> Option<StretchEdit> {
     let stretch = &clip.stretch;
     ui.separator();
     ui.horizontal(|ui| {
-        ui.label("Durée");
+        ui.label(tr!("Durée", "Length"));
         let mut percent = stretch.ratio * 100.0;
         let value = DragValue::new(&mut percent)
             .range(MIN_STRETCH * 100.0..=MAX_STRETCH * 100.0)
             .speed(0.2)
             .max_decimals(2)
             .update_while_editing(false)
-            .suffix(" %");
-        let hint = "Sans changer la hauteur. Aussi avec Ctrl en tirant la fin du clip";
+            .suffix(percent_sign());
+        let hint = tr!(
+            "Sans changer la hauteur. Aussi avec Ctrl en tirant la fin du clip",
+            "Without changing the pitch. Also with Ctrl while dragging the end of the clip"
+        );
         if ui.add(value).on_hover_text(hint).changed() {
             edit = Some(StretchEdit::Scale(percent / 100.0 / stretch.ratio));
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Hauteur");
+        ui.label(tr!("Hauteur", "Pitch"));
         let mut semitones = stretch.semitones;
         let value = DragValue::new(&mut semitones)
             .range(-MAX_SEMITONES..=MAX_SEMITONES)
             .speed(0.05)
             .max_decimals(2)
             .update_while_editing(false)
-            .suffix(" demi-tons");
+            .suffix(tr!(" demi-tons", " semitones"));
         if ui
             .add(value)
-            .on_hover_text("Sans changer la durée")
+            .on_hover_text(tr!("Sans changer la durée", "Without changing the length"))
             .changed()
         {
             edit = Some(StretchEdit::Shift(semitones - stretch.semitones));
@@ -340,15 +345,18 @@ pub fn menu(ui: &mut Ui, clip: &Clip) -> Option<StretchEdit> {
     });
     let mut follow = clip.follows_tempo();
     if ui
-        .checkbox(&mut follow, "Suivre le tempo")
-        .on_hover_text("Le clip garde sa place et sa durée en mesures quand le tempo change")
+        .checkbox(&mut follow, tr!("Suivre le tempo", "Follow the tempo"))
+        .on_hover_text(tr!(
+            "Le clip garde sa place et sa durée en mesures quand le tempo change",
+            "The clip keeps its place and its length in bars when the tempo changes"
+        ))
         .clicked()
     {
         edit = Some(StretchEdit::Follow(follow));
     }
     if let Some(mut tempo) = stretch.tempo {
         ui.horizontal(|ui| {
-            ui.label("Tempo du son");
+            ui.label(tr!("Tempo du son", "Tempo of the sound"));
             let value = DragValue::new(&mut tempo)
                 .range(f64::from(MIN_TEMPO)..=f64::from(MAX_TEMPO))
                 .clamp_existing_to_range(false)
@@ -356,15 +364,24 @@ pub fn menu(ui: &mut Ui, clip: &Clip) -> Option<StretchEdit> {
                 .max_decimals(2)
                 .update_while_editing(false)
                 .suffix(" BPM");
-            let hint =
-                "Celui du fichier d'origine. Une boucle à 90 BPM se cale ainsi sur le projet";
+            let hint = tr!(
+                "Celui du fichier d'origine. Une boucle à 90 BPM se cale ainsi sur le projet",
+                "That of the original file. A 90 BPM loop then locks to the project"
+            );
             if ui.add(value).on_hover_text(hint).changed() {
                 edit = Some(StretchEdit::Tempo(tempo));
             }
         });
     }
     let changed = (stretch.ratio, stretch.semitones, stretch.tempo) != (1.0, 0.0, None);
-    if changed && ui.button("Durée et hauteur d'origine").clicked() {
+    if changed
+        && ui
+            .button(tr!(
+                "Durée et hauteur d'origine",
+                "Original length and pitch"
+            ))
+            .clicked()
+    {
         edit = Some(StretchEdit::Reset);
     }
     edit

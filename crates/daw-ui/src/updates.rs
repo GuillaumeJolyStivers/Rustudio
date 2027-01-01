@@ -5,6 +5,7 @@
 //! La demande passe par `curl`, livré avec Windows et macOS et courant sous Linux :
 //! une bibliothèque HTTPS pèserait plus que tout le reste du programme.
 
+use daw_core::{tr, trf};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -183,7 +184,9 @@ impl Updates {
         let place = installation.clone();
         let worker = std::thread::spawn(move || {
             let done = update_folder()
-                .ok_or_else(|| "Aucun dossier où télécharger".to_owned())
+                .ok_or_else(|| {
+                    tr!("Aucun dossier où télécharger", "No folder to download to").to_owned()
+                })
                 .and_then(|folder| renew(&source, &place, &folder, &shared));
             let _ = sender.send(done);
             ctx.request_repaint();
@@ -204,13 +207,18 @@ impl Updates {
         let result = match renewal.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("La mise à jour s'est arrêtée".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("La mise à jour s'est arrêtée", "The update has stopped").to_owned())
+            }
         };
         let cancelled = renewal.progress.stop.load(Ordering::Relaxed);
         let ending = if renewal.installation.is_there() {
-            "Rien n'a changé."
+            tr!("Rien n'a changé.", "Nothing has changed.")
         } else {
-            "Rustudio reste utilisable jusqu'à sa fermeture ; réinstallez-le ensuite."
+            tr!(
+                "Rustudio reste utilisable jusqu'à sa fermeture ; réinstallez-le ensuite.",
+                "Rustudio can be used until you close it; then reinstall it."
+            )
         };
         self.renewal = None;
         match result {
@@ -265,7 +273,9 @@ impl Updates {
         let result = match self.search.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return false,
             Some(Ok(result)) => result,
-            Some(Err(TryRecvError::Disconnected)) => Err("recherche interrompue".to_owned()),
+            Some(Err(TryRecvError::Disconnected)) => {
+                Err(tr!("recherche interrompue", "search interrupted").to_owned())
+            }
         };
         self.search = None;
         let asked = std::mem::take(&mut self.asked);
@@ -284,13 +294,25 @@ impl Updates {
     pub fn show(&mut self, ui: &mut Ui, choice: &mut UpdateChoice, settled: bool) -> bool {
         if let Some(version) = self.ready {
             ui.horizontal(|ui| {
-                ui.strong(format!("La version {version} est installée."));
-                let button = ui.add_enabled(settled, Button::new("Redémarrer Rustudio"));
+                ui.strong(trf!(
+                    "La version {version} est installée.",
+                    "Version {version} is installed."
+                ));
+                let button = ui.add_enabled(
+                    settled,
+                    Button::new(tr!("Redémarrer Rustudio", "Restart Rustudio")),
+                );
                 self.restart |= button
-                    .on_disabled_hover_text("Une prise ou un export est en cours.")
+                    .on_disabled_hover_text(tr!(
+                        "Une prise ou un export est en cours.",
+                        "A take or an export is in progress."
+                    ))
                     .clicked();
             });
-            ui.weak("Vous pouvez aussi continuer : elle servira au prochain lancement.");
+            ui.weak(tr!(
+                "Vous pouvez aussi continuer : elle servira au prochain lancement.",
+                "You can also carry on: it will be used next time you start."
+            ));
             return self.show_choice(ui, choice);
         }
         if let Some(renewal) = &self.renewal {
@@ -300,33 +322,56 @@ impl Updates {
         let copy = self.installation.clone();
         if let Some(version) = choice.available() {
             ui.horizontal(|ui| {
-                ui.strong(format!("La version {version} est disponible."));
+                ui.strong(trf!(
+                    "La version {version} est disponible.",
+                    "Version {version} is available."
+                ));
                 if let Some(copy) = copy
-                    && ui.button("Mettre à jour").clicked()
+                    && ui.button(tr!("Mettre à jour", "Update")).clicked()
                 {
                     self.renew(ui.ctx(), copy);
                 }
                 if ui
-                    .button("Page de téléchargement")
+                    .button(tr!("Page de téléchargement", "Download page"))
                     .on_hover_text(DOWNLOADS)
                     .clicked()
                     && let Err(error) = open_page()
                 {
-                    self.message = Some(format!("{error}. L'adresse : {DOWNLOADS}"));
+                    self.message = Some(trf!(
+                        "{error}. L'adresse : {DOWNLOADS}",
+                        "{error}. The address: {DOWNLOADS}"
+                    ));
                 }
             });
             ui.weak(if self.installation.is_some() {
-                "Rustudio la télécharge et l'installe pendant que vous travaillez. Vos réglages restent."
+                tr!(
+                    "Rustudio la télécharge et l'installe pendant que vous travaillez. \
+                     Vos réglages restent.",
+                    "Rustudio downloads and installs it while you work. Your settings \
+                     stay."
+                )
             } else {
-                "Elle s'installe par-dessus celle-ci et garde vos réglages."
+                tr!(
+                    "Elle s'installe par-dessus celle-ci et garde vos réglages.",
+                    "It installs over this one and keeps your settings."
+                )
             });
         } else if choice.latest.is_some() {
-            ui.label("C'est la dernière version connue.");
+            ui.label(tr!(
+                "C'est la dernière version connue.",
+                "This is the latest known version."
+            ));
         }
         ui.horizontal(|ui| {
             if self.search.is_some() {
-                ui.weak("Recherche en cours…");
-            } else if ui.button("Chercher une nouvelle version").clicked() {
+                ui.weak(tr!("Recherche en cours…", "Searching…"));
+            } else if ui
+                .button(tr!(
+                    "Chercher une nouvelle version",
+                    "Look for a new version"
+                ))
+                .clicked()
+            {
                 self.asked = true;
                 self.search(ui.ctx());
             }
@@ -338,9 +383,15 @@ impl Updates {
     }
 
     fn show_choice(&self, ui: &mut Ui, choice: &mut UpdateChoice) -> bool {
-        ui.checkbox(&mut choice.automatic, "Chercher au démarrage")
-            .on_hover_text("Une fois par jour au plus, sur GitHub. Rien d'autre n'est envoyé.")
-            .changed()
+        ui.checkbox(
+            &mut choice.automatic,
+            tr!("Chercher au démarrage", "Check at startup"),
+        )
+        .on_hover_text(tr!(
+            "Une fois par jour au plus, sur GitHub. Rien d'autre n'est envoyé.",
+            "Once a day at most, on GitHub. Nothing else is sent."
+        ))
+        .changed()
     }
 }
 
@@ -350,14 +401,17 @@ fn show_progress(ui: &mut Ui, progress: &Progress) {
     if progress.installing.load(Ordering::Relaxed) {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("Installation…");
+            ui.label(tr!("Installation…", "Installing…"));
         });
         return;
     }
     ui.horizontal(|ui| {
         let bar = ProgressBar::new(received / total.max(0.001)).desired_width(220.0);
-        ui.add(bar.text(format!("{received:.1} sur {total:.1} Mo")));
-        if ui.button("Annuler").clicked() {
+        ui.add(bar.text(trf!(
+            "{received:.1} sur {total:.1} Mo",
+            "{received:.1} of {total:.1} MB"
+        )));
+        if ui.button(tr!("Annuler", "Cancel")).clicked() {
             progress.stop.store(true, Ordering::Relaxed);
         }
     });
@@ -386,11 +440,19 @@ fn renew(
     let release = latest(&source.latest)?;
     let version = release.version;
     if version <= Version::current() {
-        return Err(format!("La dernière version publiée est la {version}"));
+        return Err(trf!(
+            "La dernière version publiée est la {version}",
+            "The latest published version is {version}"
+        ));
     }
     let name = installation.package(&version.to_string());
     let asset = release.assets.into_iter().find(|asset| asset.name == name);
-    let asset = asset.ok_or_else(|| format!("La version {version} n'est pas encore complète"))?;
+    let asset = asset.ok_or_else(|| {
+        trf!(
+            "La version {version} n'est pas encore complète",
+            "Version {version} is not complete yet"
+        )
+    })?;
     // L'adresse ne vient pas de la réponse : seul le numéro en est tiré.
     let address = format!("{}/v{version}/{name}", source.files);
     let package = download(&address, &asset, folder, progress)?;
@@ -410,12 +472,20 @@ fn download(
     let wanted = asset.digest.as_deref();
     let wanted = wanted
         .and_then(|digest| digest.strip_prefix("sha256:"))
-        .ok_or("GitHub ne donne pas l'empreinte de ce fichier")?;
+        .ok_or(tr!(
+            "GitHub ne donne pas l'empreinte de ce fichier",
+            "GitHub does not give the fingerprint of this file"
+        ))?;
     if asset.size == 0 || asset.size > MAX_BYTES {
-        return Err("La taille annoncée est anormale".to_owned());
+        return Err(tr!(
+            "La taille annoncée est anormale",
+            "The announced size is abnormal"
+        )
+        .to_owned());
     }
     progress.total.store(asset.size, Ordering::Relaxed);
-    std::fs::create_dir_all(folder).map_err(|error| format!("Dossier refusé : {error}"))?;
+    std::fs::create_dir_all(folder)
+        .map_err(|error| trf!("Dossier refusé : {error}", "Folder refused: {error}"))?;
     let path = folder.join(&asset.name);
     let _ = std::fs::remove_file(&path);
     let protocol = if address.starts_with("https:") {
@@ -434,7 +504,13 @@ fn download(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "Le téléchargement a besoin du programme « curl »".to_owned())?;
+        .map_err(|_| {
+            tr!(
+                "Le téléchargement a besoin du programme « curl »",
+                "Downloading needs the “curl” program"
+            )
+            .to_owned()
+        })?;
     let status = loop {
         let received = std::fs::metadata(&path).map_or(0, |file| file.len());
         progress.received.store(received, Ordering::Relaxed);
@@ -442,12 +518,17 @@ fn download(
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_dir_all(folder);
-            return Err("Mise à jour annulée".to_owned());
+            return Err(tr!("Mise à jour annulée", "Update cancelled").to_owned());
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => return Err(format!("Le téléchargement s'est arrêté : {error}")),
+            Err(error) => {
+                return Err(trf!(
+                    "Le téléchargement s'est arrêté : {error}",
+                    "The download has stopped: {error}"
+                ));
+            }
         }
     };
     let fail = |text: &str| {
@@ -455,12 +536,18 @@ fn download(
         Err(text.to_owned())
     };
     if !status.success() {
-        return fail("Le téléchargement a échoué : vérifiez la connexion");
+        return fail(tr!(
+            "Le téléchargement a échoué : vérifiez la connexion",
+            "The download failed: check the connection"
+        ));
     }
     let found = std::fs::File::open(&path).and_then(sha256);
     match found {
         Ok(found) if found.eq_ignore_ascii_case(wanted) => Ok(path),
-        _ => fail("Le fichier reçu est abîmé ou modifié"),
+        _ => fail(tr!(
+            "Le fichier reçu est abîmé ou modifié",
+            "The received file is damaged or altered"
+        )),
     }
 }
 
@@ -473,9 +560,19 @@ fn latest(address: &str) -> Result<Release, String> {
         .args(["--user-agent", "Rustudio", "--write-out", "\n%{http_code}"])
         .arg(address)
         .output()
-        .map_err(|_| "La recherche a besoin du programme « curl ».".to_owned())?;
+        .map_err(|_| {
+            tr!(
+                "La recherche a besoin du programme « curl ».",
+                "Searching needs the “curl” program."
+            )
+            .to_owned()
+        })?;
     if !output.status.success() {
-        return Err("GitHub ne répond pas : vérifiez la connexion.".to_owned());
+        return Err(tr!(
+            "GitHub ne répond pas : vérifiez la connexion.",
+            "GitHub does not respond: check the connection."
+        )
+        .to_owned());
     }
     read_answer(&String::from_utf8_lossy(&output.stdout))
 }
@@ -497,9 +594,22 @@ fn read_answer(answer: &str) -> Result<Release, String> {
                 let assets = answer.assets;
                 Some(Release { version, assets })
             })
-            .ok_or_else(|| "Réponse de GitHub incomprise.".to_owned()),
-        "404" => Err("Aucune version publique n'est visible sur GitHub.".to_owned()),
-        code => Err(format!("GitHub a refusé la demande (code {code}).")),
+            .ok_or_else(|| {
+                tr!(
+                    "Réponse de GitHub incomprise.",
+                    "GitHub's answer was not understood."
+                )
+                .to_owned()
+            }),
+        "404" => Err(tr!(
+            "Aucune version publique n'est visible sur GitHub.",
+            "No public version is visible on GitHub."
+        )
+        .to_owned()),
+        code => Err(trf!(
+            "GitHub a refusé la demande (code {code}).",
+            "GitHub refused the request (code {code})."
+        )),
     }
 }
 
@@ -521,7 +631,7 @@ fn open_page() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "Le navigateur ne s'ouvre pas".to_owned())?;
+        .map_err(|_| tr!("Le navigateur ne s'ouvre pas", "The browser does not open").to_owned())?;
     // Sans cette attente, Linux et macOS garderaient la trace du programme fini.
     std::thread::spawn(move || child.wait());
     Ok(())

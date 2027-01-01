@@ -7,6 +7,8 @@ use daw_core::effects::{
     PhaserSettings, PreDelay, RATIO_RANGE, RELEASE_RANGE, Reduction, ReverbSettings, SWEEP_RANGE,
     SaturationSettings, Sweep, SweepTime, THRESHOLD_RANGE, TONE_RANGE, TremoloSettings,
 };
+use daw_core::lang::percent_sign;
+use daw_core::tr;
 use eframe::egui::{Checkbox, Color32, ComboBox, Grid, Rect, Response, Sense, Slider, Ui, vec2};
 
 use crate::automation::{Automation, Target, effect_name};
@@ -28,29 +30,53 @@ pub struct Around<'a> {
 
 pub fn title(kind: EffectKind) -> &'static str {
     match kind {
-        EffectKind::Gate => "Porte de bruit",
-        EffectKind::Equalizer => "Égaliseur",
-        EffectKind::Compressor => "Compresseur",
+        EffectKind::Gate => tr!("Porte de bruit", "Noise gate"),
+        EffectKind::Equalizer => tr!("Égaliseur", "Equalizer"),
+        EffectKind::Compressor => tr!("Compresseur", "Compressor"),
         EffectKind::Saturation => "Saturation",
         EffectKind::Chorus => "Chorus",
         EffectKind::Phaser => "Phaser",
-        EffectKind::Tremolo => "Trémolo",
-        EffectKind::Echo => "Écho",
-        EffectKind::Reverb => "Réverbération",
+        EffectKind::Tremolo => tr!("Trémolo", "Tremolo"),
+        EffectKind::Echo => tr!("Écho", "Echo"),
+        EffectKind::Reverb => tr!("Réverbération", "Reverb"),
     }
 }
 
 pub fn purpose(kind: EffectKind) -> &'static str {
     match kind {
-        EffectKind::Gate => "Coupe le souffle et les bruits entre les notes",
-        EffectKind::Equalizer => "Renforce ou retire des fréquences",
-        EffectKind::Compressor => "Réduit l'écart entre les sons forts et les sons faibles",
-        EffectKind::Saturation => "Arrondit les crêtes et ajoute des harmoniques",
-        EffectKind::Chorus => "Épaissit le son avec des copies légèrement désaccordées",
-        EffectKind::Phaser => "Fait glisser des creux à travers le son",
-        EffectKind::Tremolo => "Fait battre le volume, ou le balance d'un côté à l'autre",
-        EffectKind::Echo => "Répète le son, au tempo du projet",
-        EffectKind::Reverb => "Place le son dans une pièce",
+        EffectKind::Gate => tr!(
+            "Coupe le souffle et les bruits entre les notes",
+            "Removes hiss and noise between notes",
+        ),
+        EffectKind::Equalizer => tr!(
+            "Renforce ou retire des fréquences",
+            "Boosts or removes frequencies",
+        ),
+        EffectKind::Compressor => tr!(
+            "Réduit l'écart entre les sons forts et les sons faibles",
+            "Narrows the gap between loud and quiet sounds",
+        ),
+        EffectKind::Saturation => tr!(
+            "Arrondit les crêtes et ajoute des harmoniques",
+            "Rounds off peaks and adds harmonics",
+        ),
+        EffectKind::Chorus => tr!(
+            "Épaissit le son avec des copies légèrement désaccordées",
+            "Thickens the sound with slightly detuned copies",
+        ),
+        EffectKind::Phaser => tr!(
+            "Fait glisser des creux à travers le son",
+            "Sweeps notches through the sound",
+        ),
+        EffectKind::Tremolo => tr!(
+            "Fait battre le volume, ou le balance d'un côté à l'autre",
+            "Makes the volume pulse, or swings it from side to side",
+        ),
+        EffectKind::Echo => tr!(
+            "Répète le son, au tempo du projet",
+            "Repeats the sound, at the project tempo",
+        ),
+        EffectKind::Reverb => tr!("Place le son dans une pièce", "Puts the sound in a room"),
     }
 }
 
@@ -95,25 +121,27 @@ pub fn controls(
 
 fn sweep_time(time: SweepTime) -> &'static str {
     match time {
-        SweepTime::Sixteenth => "Double croche",
-        SweepTime::EighthTriplet => "Croche de triolet",
-        SweepTime::Eighth => "Croche",
-        SweepTime::Quarter => "Noire",
-        SweepTime::Half => "Blanche",
-        SweepTime::Whole => "Ronde",
-        SweepTime::TwoWholes => "Deux rondes",
-        SweepTime::FourWholes => "Quatre rondes",
+        SweepTime::Sixteenth => tr!("Double croche", "Sixteenth note"),
+        SweepTime::EighthTriplet => tr!("Croche de triolet", "Eighth triplet"),
+        SweepTime::Eighth => tr!("Croche", "Eighth note"),
+        SweepTime::Quarter => tr!("Noire", "Quarter note"),
+        SweepTime::Half => tr!("Blanche", "Half note"),
+        SweepTime::Whole => tr!("Ronde", "Whole note"),
+        SweepTime::TwoWholes => tr!("Deux rondes", "Two whole notes"),
+        SweepTime::FourWholes => tr!("Quatre rondes", "Four whole notes"),
     }
 }
 
 /// Vitesse d'une oscillation, sur deux lignes.
 fn sweep(ui: &mut Ui, settings: &mut Sweep, param: EffectParam, curves: &[Automation]) {
-    ui.label("Au tempo");
-    ui.checkbox(&mut settings.synced, "")
-        .on_hover_text("L'oscillation tombe sur les temps, au même endroit à chaque lecture");
+    ui.label(tr!("Au tempo", "In tempo"));
+    ui.checkbox(&mut settings.synced, "").on_hover_text(tr!(
+        "L'oscillation tombe sur les temps, au même endroit à chaque lecture",
+        "The sweep falls on the beat, in the same place at each playback"
+    ));
     ui.end_row();
     if settings.synced {
-        ui.label("Période");
+        ui.label(tr!("Période", "Period"));
         ComboBox::from_id_salt("sweep time")
             .selected_text(sweep_time(settings.time))
             .show_ui(ui, |ui| {
@@ -169,7 +197,10 @@ fn tremolo(ui: &mut Ui, settings: &mut TremoloSettings, curves: &[Automation]) {
         effect_slider(ui, curves, EffectParam::TremoloDepth, depth);
         ui.end_row();
     });
-    ui.checkbox(&mut settings.alternate, "Balancer de gauche à droite");
+    ui.checkbox(
+        &mut settings.alternate,
+        tr!("Balancer de gauche à droite", "Swing from left to right"),
+    );
 }
 
 /// Curseur bloqué si une courbe le conduit.
@@ -183,7 +214,7 @@ pub fn effect_slider(
     let target = Target::Effect(param);
     let driven = crate::automation::is_driven(curves, target);
     ui.add_enabled(!driven, slider)
-        .on_disabled_hover_text(DRIVEN)
+        .on_disabled_hover_text(DRIVEN.get())
 }
 
 fn milliseconds(value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Slider<'_> {
@@ -255,7 +286,7 @@ fn saturation(ui: &mut Ui, settings: &mut SaturationSettings, curves: &[Automati
 
 /// Ce qu'un effet retire en ce moment.
 fn reduction_row(ui: &mut Ui, reduction: f32) {
-    ui.label("Réduction");
+    ui.label(tr!("Réduction", "Reduction"));
     ui.horizontal(|ui| {
         let (bar, _) = ui.allocate_exact_size(vec2(200.0, 8.0), Sense::hover());
         let painter = ui.painter();
@@ -278,8 +309,8 @@ fn compressor(
     drivers: &[(usize, String)],
 ) {
     Grid::new("compressor").num_columns(2).show(ui, |ui| {
-        ui.label("Piloté par");
-        let own = "Son propre son";
+        ui.label(tr!("Piloté par", "Driven by"));
+        let own = tr!("Son propre son", "Its own sound");
         let chosen = drivers
             .iter()
             .find(|(index, _)| settings.key == Some(*index));
@@ -297,10 +328,13 @@ fn compressor(
                 }
             })
             .response
-            .on_hover_text(
-                "Une basse qui suit la grosse caisse recule à chaque coup. Le pilote compte \
-                 après ses effets et avant son volume : même muet, il agit.",
-            );
+            .on_hover_text(tr!(
+                "Une basse qui suit la grosse caisse recule à chaque coup. Le pilote \
+                 compte après ses effets et avant son volume : même muet, il agit.",
+                "A bass that follows the kick drum steps back at each hit. The driver \
+                 counts after its effects and before its volume: it acts even when \
+                 muted."
+            ));
         ui.end_row();
         effect_slider(
             ui,
@@ -343,18 +377,25 @@ fn compressor(
         ui.end_row();
         reduction_row(ui, reduction);
     });
-    let ahead = Checkbox::new(&mut settings.lookahead, "Anticiper les attaques");
+    let ahead = Checkbox::new(
+        &mut settings.lookahead,
+        tr!("Anticiper les attaques", "Anticipate attacks"),
+    );
     ui.add_enabled(settings.key.is_none(), ahead)
-        .on_disabled_hover_text("Sans effet quand une autre piste pilote le compresseur")
-        .on_hover_text(
-            "Réagit 5 ms à l'avance. Toutes les pistes restent alignées : seule la \
-             lecture part un peu plus tard.",
-        );
+        .on_disabled_hover_text(tr!(
+            "Sans effet quand une autre piste pilote le compresseur",
+            "No effect when another track drives the compressor"
+        ))
+        .on_hover_text(tr!(
+            "Réagit 5 ms à l'avance. Toutes les pistes restent alignées : seule \
+             la lecture part un peu plus tard.",
+            "Reacts 5 ms early. All tracks stay aligned: only playback starts a little later."
+        ));
 }
 
 fn percent(value: &mut f32, range: std::ops::RangeInclusive<f32>) -> Slider<'_> {
     Slider::new(value, range)
-        .custom_formatter(|value, _| format!("{:.0} %", value * 100.0))
+        .custom_formatter(|value, _| format!("{:.0}{}", value * 100.0, percent_sign()))
         .custom_parser(|text| {
             let number = text.trim().trim_end_matches('%').trim().replace(',', ".");
             number.parse::<f64>().ok().map(|value| value / 100.0)
@@ -367,7 +408,7 @@ fn tone(value: &mut f32) -> Slider<'_> {
         .logarithmic(true)
         .custom_formatter(move |hz, _| {
             if hz >= highest {
-                "coupé".to_owned()
+                tr!("coupé", "off").to_owned()
             } else {
                 format!("{hz:.0} Hz")
             }
@@ -376,19 +417,19 @@ fn tone(value: &mut f32) -> Slider<'_> {
 
 fn echo_time(time: EchoTime) -> &'static str {
     match time {
-        EchoTime::Sixteenth => "Double croche",
-        EchoTime::EighthTriplet => "Croche de triolet",
-        EchoTime::Eighth => "Croche",
-        EchoTime::DottedEighth => "Croche pointée",
-        EchoTime::Quarter => "Noire",
-        EchoTime::DottedQuarter => "Noire pointée",
-        EchoTime::Half => "Blanche",
+        EchoTime::Sixteenth => tr!("Double croche", "Sixteenth note"),
+        EchoTime::EighthTriplet => tr!("Croche de triolet", "Eighth triplet"),
+        EchoTime::Eighth => tr!("Croche", "Eighth note"),
+        EchoTime::DottedEighth => tr!("Croche pointée", "Dotted eighth"),
+        EchoTime::Quarter => tr!("Noire", "Quarter note"),
+        EchoTime::DottedQuarter => tr!("Noire pointée", "Dotted quarter"),
+        EchoTime::Half => tr!("Blanche", "Half note"),
     }
 }
 
 fn echo(ui: &mut Ui, settings: &mut EchoSettings, curves: &[Automation]) {
     Grid::new("echo").num_columns(2).show(ui, |ui| {
-        ui.label("Intervalle");
+        ui.label(tr!("Intervalle", "Interval"));
         ComboBox::from_id_salt("echo time")
             .selected_text(echo_time(settings.time))
             .show_ui(ui, |ui| {
@@ -409,12 +450,15 @@ fn echo(ui: &mut Ui, settings: &mut EchoSettings, curves: &[Automation]) {
             ui.end_row();
         }
     });
-    ui.checkbox(&mut settings.ping_pong, "Alterner gauche et droite");
+    ui.checkbox(
+        &mut settings.ping_pong,
+        tr!("Alterner gauche et droite", "Alternate left and right"),
+    );
 }
 
 fn pre_delay(delay: PreDelay) -> &'static str {
     match delay {
-        PreDelay::None => "Aucune",
+        PreDelay::None => tr!("Aucune", "None"),
         PreDelay::SixtyFourth => "1/64",
         PreDelay::ThirtySecond => "1/32",
         PreDelay::Sixteenth => "1/16",
@@ -429,8 +473,10 @@ fn reverb(ui: &mut Ui, settings: &mut ReverbSettings, curves: &[Automation]) {
             .suffix(" s");
         effect_slider(ui, curves, EffectParam::ReverbDecay, decay);
         ui.end_row();
-        ui.label("Attente")
-            .on_hover_text("Avant la réverbération, en fraction de ronde : détache le son direct");
+        ui.label(tr!("Attente", "Wait")).on_hover_text(tr!(
+            "Avant la réverbération, en fraction de ronde : détache le son direct",
+            "Before the reverb, as a fraction of a whole note: sets the direct sound apart"
+        ));
         ComboBox::from_id_salt("pre delay")
             .selected_text(pre_delay(settings.pre_delay))
             .show_ui(ui, |ui| {

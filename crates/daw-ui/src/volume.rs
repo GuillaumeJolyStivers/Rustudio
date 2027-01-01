@@ -1,6 +1,7 @@
 //! Volume dessiné sur un clip audio. Les points se comptent dans le contenu du clip, comme
 //! son début : rogner, couper ou répéter un clip les laisse à leur place.
 
+use daw_core::tr;
 use std::sync::Arc;
 
 use daw_core::VolumeLine;
@@ -17,7 +18,7 @@ const SAME: f64 = 1.0e-9;
 pub fn shown() -> Shown {
     Shown {
         key: Key::Strip(Target::Volume),
-        name: "Volume du clip".to_owned(),
+        name: tr!("Volume du clip", "Clip volume").to_owned(),
         scale: scale(),
         rest: 0.0,
     }

@@ -1,6 +1,7 @@
 //! Chargement d'un fichier audio, en mémoire ou sur le disque selon sa durée.
 //! Bloquant : à appeler depuis un thread de travail, jamais depuis l'audio.
 
+use daw_core::{tr, trf};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, ErrorKind as IoErrorKind};
@@ -56,16 +57,46 @@ impl LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Open(error) => write!(f, "ouverture impossible : {error}"),
-            Self::Decode(error) => write!(f, "décodage impossible : {error}"),
-            Self::NoAudio => f.write_str("le fichier ne contient aucun audio exploitable"),
-            Self::VariableRate => {
-                f.write_str("le taux d'échantillonnage change en cours de fichier")
-            }
-            Self::Resample(error) => write!(f, "rééchantillonnage impossible : {error}"),
-            Self::Read(error) => write!(f, "lecture impossible : {error}"),
-            Self::Cache(error) => write!(f, "fichier temporaire impossible à écrire : {error}"),
-            Self::Cancelled => f.write_str("chargement abandonné"),
+            Self::Open(error) => write!(
+                f,
+                "{}",
+                trf!("ouverture impossible : {error}", "cannot open: {error}")
+            ),
+            Self::Decode(error) => write!(
+                f,
+                "{}",
+                trf!("décodage impossible : {error}", "cannot decode: {error}")
+            ),
+            Self::NoAudio => f.write_str(tr!(
+                "le fichier ne contient aucun audio exploitable",
+                "the file contains no usable audio"
+            )),
+            Self::VariableRate => f.write_str(tr!(
+                "le taux d'échantillonnage change en cours de fichier",
+                "the sample rate changes partway through the file"
+            )),
+            Self::Resample(error) => write!(
+                f,
+                "{}",
+                trf!(
+                    "rééchantillonnage impossible : {error}",
+                    "cannot resample: {error}"
+                )
+            ),
+            Self::Read(error) => write!(
+                f,
+                "{}",
+                trf!("lecture impossible : {error}", "cannot read: {error}")
+            ),
+            Self::Cache(error) => write!(
+                f,
+                "{}",
+                trf!(
+                    "fichier temporaire impossible à écrire : {error}",
+                    "cannot write the temporary file: {error}"
+                )
+            ),
+            Self::Cancelled => f.write_str(tr!("chargement abandonné", "loading cancelled")),
         }
     }
 }

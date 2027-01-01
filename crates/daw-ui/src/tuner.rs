@@ -1,5 +1,6 @@
 //! Accordeur : note la plus proche de ce que l'entrée reçoit, et son écart.
 
+use daw_core::{tr, trf};
 use daw_io::{PitchFinder, frequency_of};
 use eframe::egui::{Align2, Color32, Context, FontId, Sense, Stroke, Window, pos2, vec2};
 
@@ -77,7 +78,7 @@ impl Tuner {
     /// `input` : nom de l'entrée écoutée, si elle est ouverte.
     pub fn show(&mut self, ctx: &Context, input: Option<&str>) {
         let mut open = self.open;
-        Window::new("Accordeur")
+        Window::new(tr!("Accordeur", "Tuner"))
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
@@ -101,9 +102,9 @@ impl Tuner {
                 }
                 let Some(pitch) = self.pitch else {
                     let text = if input.is_some() {
-                        "Jouez une note"
+                        tr!("Jouez une note", "Play a note")
                     } else {
-                        "Entrée fermée"
+                        tr!("Entrée fermée", "Input closed")
                     };
                     painter.text(
                         rect.center_top() + vec2(0.0, 34.0),
@@ -134,7 +135,7 @@ impl Tuner {
                     scale.top() - 4.0..=scale.top() + 20.0,
                     Stroke::new(3.0, color),
                 );
-                let reading = format!("{cents:+.0} centièmes · {:.1} Hz", frequency_of(pitch));
+                let reading = trf!("{cents:+.0} centièmes · {:.1} Hz", "{cents:+.0} cents · {:.1} Hz"; frequency_of(pitch));
                 painter.text(
                     pos2(rect.center().x, rect.bottom() - 2.0),
                     Align2::CENTER_BOTTOM,

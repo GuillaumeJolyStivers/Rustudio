@@ -1,6 +1,7 @@
 //! Préréglages des effets intégrés : quelques-uns fournis, les autres rangés dans le
 //! dossier des réglages.
 
+use daw_core::{tr, trf};
 use std::path::{Path, PathBuf};
 
 use daw_core::effects::{
@@ -197,19 +198,25 @@ fn reverb(decay_s: f32, pre_delay: PreDelay, tone_hz: f32, mix: f32) -> Preset {
 fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
     use BandKind::{Bell, HighCut, HighShelf, LowCut, LowShelf};
     let usual = (
-        "Réglages d'origine",
+        tr!("Réglages d'origine", "Original settings"),
         Preset::of(kind, &EffectSettings::default()),
     );
     let mut presets = vec![usual];
     presets.extend(match kind {
         EffectKind::Gate => vec![
-            ("Souffle léger", gate(-55.0, -20.0, 100.0, 200.0)),
-            ("Voix", gate(-45.0, -30.0, 150.0, 250.0)),
-            ("Batterie serrée", gate(-30.0, -80.0, 30.0, 60.0)),
+            (
+                tr!("Souffle léger", "Light hiss"),
+                gate(-55.0, -20.0, 100.0, 200.0),
+            ),
+            (tr!("Voix", "Voice"), gate(-45.0, -30.0, 150.0, 250.0)),
+            (
+                tr!("Batterie serrée", "Tight drums"),
+                gate(-30.0, -80.0, 30.0, 60.0),
+            ),
         ],
         EffectKind::Equalizer => vec![
             (
-                "Voix claire",
+                tr!("Voix claire", "Clear voice"),
                 equalizer(&[
                     (0, LowCut, 90.0, 0.0, 0.71),
                     (2, Bell, 300.0, -3.0, 1.0),
@@ -218,7 +225,7 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
                 ]),
             ),
             (
-                "Grosse caisse",
+                tr!("Grosse caisse", "Kick drum"),
                 equalizer(&[
                     (1, LowShelf, 70.0, 4.0, 0.71),
                     (2, Bell, 350.0, -6.0, 1.2),
@@ -226,7 +233,7 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
                 ]),
             ),
             (
-                "Basse nette",
+                tr!("Basse nette", "Clean bass"),
                 equalizer(&[
                     (0, LowCut, 35.0, 0.0, 0.71),
                     (1, LowShelf, 90.0, 2.0, 0.71),
@@ -235,7 +242,7 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
                 ]),
             ),
             (
-                "Guitare sans grave",
+                tr!("Guitare sans grave", "Guitar without lows"),
                 equalizer(&[
                     (0, LowCut, 110.0, 0.0, 0.71),
                     (2, Bell, 280.0, -2.5, 1.0),
@@ -243,7 +250,7 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
                 ]),
             ),
             (
-                "Téléphone",
+                tr!("Téléphone", "Telephone"),
                 equalizer(&[
                     (0, LowCut, 400.0, 0.0, 0.9),
                     (3, Bell, 1_500.0, 6.0, 0.8),
@@ -252,61 +259,73 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
             ),
         ],
         EffectKind::Compressor => vec![
-            ("Voix", compressor(-22.0, 3.0, [8.0, 120.0], 4.0)),
             (
-                "Batterie qui claque",
+                tr!("Voix", "Voice"),
+                compressor(-22.0, 3.0, [8.0, 120.0], 4.0),
+            ),
+            (
+                tr!("Batterie qui claque", "Punchy drums"),
                 compressor(-18.0, 4.0, [25.0, 90.0], 3.0),
             ),
             (
-                "Basse régulière",
+                tr!("Basse régulière", "Even bass"),
                 compressor(-24.0, 4.0, [15.0, 180.0], 5.0),
             ),
             (
-                "Colle de mixage",
+                tr!("Colle de mixage", "Mix glue"),
                 compressor(-16.0, 2.0, [30.0, 250.0], 1.5),
             ),
-            ("Écrasé", compressor(-36.0, 12.0, [1.0, 80.0], 12.0)),
+            (
+                tr!("Écrasé", "Crushed"),
+                compressor(-36.0, 12.0, [1.0, 80.0], 12.0),
+            ),
         ],
         EffectKind::Saturation => vec![
-            ("Chaleur", saturation(6.0, -2.0, 0.6)),
+            (tr!("Chaleur", "Warmth"), saturation(6.0, -2.0, 0.6)),
             ("Crunch", saturation(18.0, -7.0, 0.8)),
             ("Fuzz", saturation(34.0, -12.0, 1.0)),
         ],
         EffectKind::Chorus => vec![
-            ("Doux", chorus(free(0.4), 0.3, 0.35)),
-            ("Large et lent", chorus(free(0.2), 0.8, 0.5)),
+            (tr!("Doux", "Soft"), chorus(free(0.4), 0.3, 0.35)),
+            (
+                tr!("Large et lent", "Wide and slow"),
+                chorus(free(0.2), 0.8, 0.5),
+            ),
             ("Vibrato", chorus(free(5.0), 0.12, 1.0)),
         ],
         EffectKind::Phaser => vec![
-            ("Lent", phaser(free(0.15), 0.7, 0.3)),
+            (tr!("Lent", "Slow"), phaser(free(0.15), 0.7, 0.3)),
             (
-                "Quatre mesures",
+                tr!("Quatre mesures", "Four bars"),
                 phaser(synced(SweepTime::FourWholes), 0.9, 0.5),
             ),
-            ("Résonant", phaser(free(0.6), 0.8, 0.75)),
+            (tr!("Résonant", "Resonant"), phaser(free(0.6), 0.8, 0.75)),
         ],
         EffectKind::Tremolo => vec![
-            ("Ampli ancien", tremolo(free(5.5), 0.45, false)),
             (
-                "Haché en croches",
+                tr!("Ampli ancien", "Vintage amp"),
+                tremolo(free(5.5), 0.45, false),
+            ),
+            (
+                tr!("Haché en croches", "Chopped eighths"),
                 tremolo(synced(SweepTime::Eighth), 1.0, false),
             ),
             (
-                "Balancé en noires",
+                tr!("Balancé en noires", "Swinging quarters"),
                 tremolo(synced(SweepTime::Half), 0.8, true),
             ),
         ],
         EffectKind::Echo => vec![
             (
-                "Voix, discret",
+                tr!("Voix, discret", "Voice, subtle"),
                 echo(EchoTime::Quarter, 0.25, 4_000.0, 0.18, false),
             ),
             (
-                "Croches pointées",
+                tr!("Croches pointées", "Dotted eighths"),
                 echo(EchoTime::DottedEighth, 0.45, 5_000.0, 0.35, true),
             ),
             (
-                "Doublage",
+                tr!("Doublage", "Doubling"),
                 echo(EchoTime::Sixteenth, 0.0, 9_000.0, 0.35, false),
             ),
             (
@@ -315,16 +334,22 @@ fn provided(kind: EffectKind) -> Vec<(&'static str, Preset)> {
             ),
         ],
         EffectKind::Reverb => vec![
-            ("Petite pièce", reverb(0.5, PreDelay::None, 7_000.0, 0.2)),
             (
-                "Plaque pour la voix",
+                tr!("Petite pièce", "Small room"),
+                reverb(0.5, PreDelay::None, 7_000.0, 0.2),
+            ),
+            (
+                tr!("Plaque pour la voix", "Vocal plate"),
                 reverb(1.6, PreDelay::SixtyFourth, 9_000.0, 0.22),
             ),
             (
-                "Grande salle",
+                tr!("Grande salle", "Large hall"),
                 reverb(3.0, PreDelay::ThirtySecond, 6_000.0, 0.3),
             ),
-            ("Cathédrale", reverb(7.5, PreDelay::Sixteenth, 4_000.0, 0.4)),
+            (
+                tr!("Cathédrale", "Cathedral"),
+                reverb(7.5, PreDelay::Sixteenth, 4_000.0, 0.4),
+            ),
         ],
     });
     presets
@@ -362,7 +387,10 @@ impl EffectPresets {
     }
 
     fn path(&self, kind: EffectKind, name: &str) -> Result<PathBuf, String> {
-        let folder = self.place(kind).ok_or("dossier des réglages introuvable")?;
+        let folder = self.place(kind).ok_or(tr!(
+            "dossier des réglages introuvable",
+            "settings folder not found"
+        ))?;
         Ok(folder.join(format!("{name}.{EXTENSION}")))
     }
 
@@ -388,14 +416,14 @@ impl EffectPresets {
         let content = std::fs::read(self.path(kind, name)?).map_err(|error| error.to_string())?;
         let preset: Preset = serde_json::from_slice(&content).map_err(|error| error.to_string())?;
         if preset.kind() != kind {
-            return Err("prévu pour un autre effet".to_owned());
+            return Err(tr!("prévu pour un autre effet", "made for another effect").to_owned());
         }
         Ok(preset)
     }
 
     /// Bouton « Préréglages » d'un effet.
     pub fn menu(&mut self, ui: &mut Ui, kind: EffectKind, effects: &mut EffectSettings) {
-        let opened = open_menu(ui, "Préréglages", |ui| {
+        let opened = open_menu(ui, tr!("Préréglages", "Presets"), |ui| {
             ui.set_width(MENU_WIDTH);
             list_area(ui).show(ui, |ui| self.choices(ui, kind, effects));
             ui.separator();
@@ -430,11 +458,13 @@ impl EffectPresets {
                 }
                 let doomed = self.doomed.as_ref() == Some(&name);
                 let label = if doomed {
-                    "Supprimer pour de bon"
+                    tr!("Supprimer pour de bon", "Delete for good")
                 } else {
                     "×"
                 };
-                let button = ui.small_button(label).on_hover_text("Supprimer");
+                let button = ui
+                    .small_button(label)
+                    .on_hover_text(tr!("Supprimer", "Delete"));
                 if button.clicked() {
                     if doomed {
                         deleted = Some(name.clone());
@@ -459,19 +489,27 @@ impl EffectPresets {
     /// Champ qui enregistre les réglages actuels.
     fn naming(&mut self, ui: &mut Ui, kind: EffectKind, effects: &EffectSettings) {
         ui.horizontal(|ui| {
-            let field = TextEdit::singleline(&mut self.typed).hint_text("Nom du préréglage");
+            let field = TextEdit::singleline(&mut self.typed)
+                .hint_text(tr!("Nom du préréglage", "Name of the preset"));
             let field = ui.add(field.desired_width(120.0));
             let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             let name = safe_name(&self.typed);
             // Windows et macOS ne distinguent pas la casse.
             let same = |known: &String| known.to_lowercase() == name.to_lowercase();
             let replaces = self.names.iter().any(same);
-            let label = if replaces { "Remplacer" } else { "Enregistrer" };
+            let label = if replaces {
+                tr!("Remplacer", "Replace")
+            } else {
+                tr!("Enregistrer", "Save")
+            };
             let button = ui.add_enabled(!name.is_empty(), Button::new(label));
             // Remplacer demande un vrai clic.
             if button.clicked() || (entered && !name.is_empty() && !replaces) {
                 if let Err(error) = self.save(&name, &Preset::of(kind, effects)) {
-                    self.error = Some(format!("Préréglage non enregistré : {error}."));
+                    self.error = Some(trf!(
+                        "Préréglage non enregistré : {error}.",
+                        "Preset not saved: {error}."
+                    ));
                 }
                 ui.close();
             }

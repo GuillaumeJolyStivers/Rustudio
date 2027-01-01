@@ -1,6 +1,8 @@
 //! Créateur de sons : choisir un son, le façonner avec des mots simples ou en détail, le
 //! mélanger, le garder et le partager.
 
+use daw_core::lang::percent_sign;
+use daw_core::{lang::Text, tr, trf};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -17,11 +19,12 @@ use crate::creator_detail::Detail;
 use crate::equalizer::Spectrum;
 use crate::kit::{Kit, key_control, key_name};
 use crate::media::{Media, file_name, safe_name};
+use crate::names::{Says, named, region};
 use crate::plugins::{open_menu, plain, star};
 use crate::project::{Project, Track};
 use crate::sound_library::SoundLibrary;
 use crate::sound_tools::{SIMPLE, Simple, blend, blend_effects, variation};
-use crate::sounds::{Dress, FAMILIES, Preset, SoundSlot, is_driven, of_family};
+use crate::sounds::{Dress, FAMILIES, Preset, SoundSlot, is_driven, of_family, shown};
 use crate::strip::DRIVEN;
 
 const LIST_WIDTH: f32 = 235.0;
@@ -36,16 +39,16 @@ enum Shelf {
     All,
     Favorites,
     Mine,
-    Family(&'static str),
+    Family(Text),
 }
 
 impl Shelf {
     fn name(self) -> &'static str {
         match self {
-            Self::All => "Tous les sons",
-            Self::Favorites => "Favoris",
-            Self::Mine => "Mes sons",
-            Self::Family(name) => name,
+            Self::All => tr!("Tous les sons", "All sounds"),
+            Self::Favorites => tr!("Favoris", "Favourites"),
+            Self::Mine => tr!("Mes sons", "My sounds"),
+            Self::Family(name) => name.get(),
         }
     }
 }
@@ -119,7 +122,7 @@ pub struct Creator {
     surprise: Option<(Whole, SoundSlot)>,
     mixing: Option<Mixing>,
     typed: String,
-    family: &'static str,
+    family: Text,
     /// Nom dont la suppression attend un second clic.
     doomed: Option<String>,
     playing: Playing,
@@ -171,7 +174,7 @@ impl Creator {
             return;
         };
         let slot = content.sound.get_or_insert_default();
-        self.typed.clone_from(&slot.name);
+        shown(&slot.name).clone_into(&mut self.typed);
         self.before = Some((slot.clone(), Dress::of(&content.effects)));
         self.showing_before = false;
         self.open = Some((track, content.name.clone()));
@@ -221,7 +224,7 @@ impl Creator {
         let mut open = true;
         let kits = kits(project);
         let screen = ctx.content_rect();
-        let shown = Window::new(format!("Créateur de sons : {name}"))
+        let shown = Window::new(trf!("Créateur de sons : {name}", "Sound creator: {name}"))
             .id(Id::unique("createur"))
             .open(&mut open)
             .resizable(true)
@@ -329,8 +332,12 @@ impl Creator {
                 ui.separator();
                 self.live(ui, sample_rate);
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.detailed, false, "Réglages simples");
-                    ui.selectable_value(&mut self.detailed, true, "Détail");
+                    ui.selectable_value(
+                        &mut self.detailed,
+                        false,
+                        tr!("Réglages simples", "Simple settings"),
+                    );
+                    ui.selectable_value(&mut self.detailed, true, tr!("Détail", "Detail"));
                 });
                 let below = 64.0;
                 let height = (ui.available_height() - below).max(120.0);
@@ -359,9 +366,10 @@ impl Creator {
     }
 
     fn list(&mut self, ui: &mut Ui, whole: &mut Whole, asked: &mut Asked) {
-        let search = TextEdit::singleline(&mut self.search).hint_text("Chercher un son");
+        let search = TextEdit::singleline(&mut self.search)
+            .hint_text(tr!("Chercher un son", "Search for a sound"));
         ui.add(search.desired_width(f32::INFINITY));
-        ComboBox::from_id_salt("famille")
+        let list = ComboBox::from_id_salt("famille")
             .selected_text(self.shelf.name())
             .width(LIST_WIDTH - 10.0)
             .height(420.0)
@@ -372,20 +380,30 @@ impl Creator {
                     ui.selectable_value(&mut self.shelf, shelf, shelf.name());
                 }
             });
-        ui.checkbox(&mut self.dressed, "Avec ses effets")
-            .on_hover_text(
-                "Choisir un son règle aussi le chorus, l'écho et la réverbération de la piste.",
-            );
+        named(&list.response, tr!("Famille de sons", "Family of sounds"));
+        ui.checkbox(
+            &mut self.dressed,
+            tr!("Avec ses effets", "With its effects"),
+        )
+        .on_hover_text(tr!(
+            "Choisir un son règle aussi le chorus, l'écho et la réverbération de la piste.",
+            "Choosing a sound also sets the track's chorus, echo and reverb."
+        ));
         let rows = self.rows();
         let mut chosen = None;
         let mut deleted = None;
         if rows.is_empty() {
             ui.weak(match self.shelf {
                 Shelf::Mine if self.search.is_empty() => {
-                    "Enregistrez un son, ou importez-en : il apparaîtra ici."
+                    tr!(
+                        "Enregistrez un son, ou importez-en : il apparaîtra ici.",
+                        "Save a sound, or import some: they will show up here."
+                    )
                 }
-                Shelf::Favorites if self.search.is_empty() => "Cliquez l'étoile d'un son.",
-                _ => "Aucun son de ce nom.",
+                Shelf::Favorites if self.search.is_empty() => {
+                    tr!("Cliquez l'étoile d'un son.", "Click the star of a sound.")
+                }
+                _ => tr!("Aucun son de ce nom.", "No sound with this name."),
             });
         }
         let height = ui.available_height();
@@ -406,7 +424,7 @@ impl Creator {
                             }
                         }
                         let current = sound.name == whole.0.name;
-                        let label = Button::selectable(current, &sound.name).truncate();
+                        let label = Button::selectable(current, shown(&sound.name)).truncate();
                         let left = if *mine { 34.0 } else { 0.0 };
                         let width = (ui.available_width() - left).max(20.0);
                         let layout = Layout::top_down_justified(Align::LEFT);
@@ -421,9 +439,12 @@ impl Creator {
                         if *mine {
                             let doomed = self.doomed.as_ref() == Some(&sound.name);
                             let (label, hint) = if doomed {
-                                ("oui ?", "Supprimer pour de bon")
+                                (
+                                    tr!("oui ?", "sure?"),
+                                    tr!("Supprimer pour de bon", "Delete for good"),
+                                )
                             } else {
-                                ("×", "Supprimer ce son")
+                                ("×", tr!("Supprimer ce son", "Delete this sound"))
                             };
                             if ui.small_button(label).on_hover_text(hint).clicked() {
                                 if doomed {
@@ -454,17 +475,22 @@ impl Creator {
             .map(str::to_owned)
             .collect();
         let mine = self.library.sounds().iter().map(|sound| (sound, true));
-        let families = FAMILIES.iter().flat_map(|family| of_family(family));
+        let families = FAMILIES.iter().flat_map(|family| of_family(family.0));
         let provided = families.map(|sound| (sound, false));
         mine.chain(provided)
             .filter(|(sound, mine)| match self.shelf {
                 Shelf::All => true,
                 Shelf::Mine => *mine,
                 Shelf::Favorites => self.favorites.contains(&favorite_key(&sound.name, *mine)),
-                Shelf::Family(family) => sound.group == family,
+                Shelf::Family(family) => sound.group == family.0,
             })
             .filter(|(sound, _)| {
-                let text = plain(&format!("{} {}", sound.name, sound.group));
+                let text = plain(&format!(
+                    "{} {} {}",
+                    sound.name,
+                    shown(&sound.name),
+                    sound.group
+                ));
                 words.iter().all(|word| text.contains(word))
             })
             .map(|(sound, mine)| (sound.clone(), mine))
@@ -476,9 +502,9 @@ impl Creator {
         if self.dressed {
             whole.1 = sound.effects;
         }
-        self.typed.clone_from(&sound.name);
-        if let Some(family) = FAMILIES.iter().find(|family| **family == sound.group) {
-            self.family = family;
+        shown(&sound.name).clone_into(&mut self.typed);
+        if let Some(family) = FAMILIES.iter().find(|family| family.0 == sound.group) {
+            self.family = *family;
         }
         // La comparaison repart du modèle choisi.
         self.compare_with(whole.clone());
@@ -494,18 +520,27 @@ impl Creator {
 
     fn header(&mut self, ui: &mut Ui, whole: &mut Whole, asked: &mut Asked) {
         ui.horizontal(|ui| {
-            ui.add(Label::new(RichText::new(&whole.0.name).heading()).truncate());
+            ui.add(Label::new(RichText::new(shown(&whole.0.name)).heading()).truncate());
         });
         ui.horizontal_wrapped(|ui| {
             let differs = self.before.as_ref().is_some_and(|before| before != whole);
-            let hint = "Passe d'une version à l'autre. Chacune garde ses réglages.";
-            for (label, side) in [("Avant", true), ("Après", false)] {
+            let hint = tr!(
+                "Passe d'une version à l'autre. Chacune garde ses réglages.",
+                "Switches between two versions. Each keeps its settings."
+            );
+            for (label, side) in [
+                (tr!("Avant", "Before"), true),
+                (tr!("Après", "After"), false),
+            ] {
                 let button = Button::selectable(self.showing_before == side, label);
                 let useful = differs || self.showing_before;
                 let clicked = ui
                     .add_enabled(useful, button)
                     .on_hover_text(hint)
-                    .on_disabled_hover_text("Rien n'a changé depuis le départ")
+                    .on_disabled_hover_text(tr!(
+                        "Rien n'a changé depuis le départ",
+                        "Nothing has changed since the start"
+                    ))
                     .clicked();
                 if clicked
                     && self.showing_before != side
@@ -517,28 +552,33 @@ impl Creator {
                 }
             }
             ui.separator();
-            open_menu(ui, "Enregistrer…", |ui| self.saving(ui, whole, asked));
-            ui.menu_button("Partager", |ui| self.sharing(ui, whole, asked));
+            open_menu(ui, tr!("Enregistrer…", "Save…"), |ui| {
+                self.saving(ui, whole, asked)
+            });
+            ui.menu_button(tr!("Partager", "Share"), |ui| {
+                self.sharing(ui, whole, asked)
+            });
         });
     }
 
     fn saving(&mut self, ui: &mut Ui, whole: &mut Whole, asked: &mut Asked) {
         ui.set_width(230.0);
-        let field = TextEdit::singleline(&mut self.typed).hint_text("Nom du son");
+        let field =
+            TextEdit::singleline(&mut self.typed).hint_text(tr!("Nom du son", "Name of the sound"));
         ui.add(field);
         ComboBox::from_id_salt("famille-son")
-            .selected_text(self.family)
+            .selected_text(self.family.get())
             .show_ui(ui, |ui| {
                 for family in FAMILIES {
-                    ui.selectable_value(&mut self.family, family, family);
+                    ui.selectable_value(&mut self.family, family, family.get());
                 }
             });
         let name = safe_name(&self.typed);
         let replaces = self.library.has(&name);
         let label = if replaces {
-            "Remplacer dans mes sons"
+            tr!("Remplacer dans mes sons", "Replace in my sounds")
         } else {
-            "Garder dans mes sons"
+            tr!("Garder dans mes sons", "Keep in my sounds")
         };
         let button = ui.add_enabled(!name.is_empty(), Button::new(label));
         let entered = !replaces && !name.is_empty() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -547,9 +587,15 @@ impl Creator {
             asked.told = Some(match self.library.save(&sound) {
                 Ok(()) => {
                     whole.0.name.clone_from(&name);
-                    Ok(format!("« {name} » est dans vos sons."))
+                    Ok(trf!(
+                        "« {name} » est dans vos sons.",
+                        "“{name}” is in your sounds."
+                    ))
                 }
-                Err(error) => Err(format!("Son non enregistré : {error}.")),
+                Err(error) => Err(trf!(
+                    "Son non enregistré : {error}.",
+                    "Sound not saved: {error}."
+                )),
             });
             ui.close();
         }
@@ -557,7 +603,7 @@ impl Creator {
 
     fn preset(&self, name: String, whole: &Whole) -> Preset {
         Preset {
-            group: self.family.to_owned(),
+            group: self.family.0.to_owned(),
             name,
             settings: whole.0.settings.clone(),
             files: whole.0.files.clone(),
@@ -568,43 +614,55 @@ impl Creator {
     fn sharing(&mut self, ui: &mut Ui, whole: &Whole, asked: &mut Asked) {
         let mut shared = None;
         if ui
-            .button("Ce son dans un fichier…")
-            .on_hover_text("Un seul fichier, avec ses enregistrements et ses effets")
+            .button(tr!("Ce son dans un fichier…", "This sound to a file…"))
+            .on_hover_text(tr!(
+                "Un seul fichier, avec ses enregistrements et ses effets",
+                "A single file, with its recordings and effects"
+            ))
             .clicked()
         {
             shared = Some(vec![self.preset(whole.0.name.clone(), whole)]);
         }
         let mine = self.library.sounds();
-        let all = Button::new("Tous mes sons dans un fichier…");
+        let all = Button::new(tr!(
+            "Tous mes sons dans un fichier…",
+            "All my sounds to a file…"
+        ));
         if ui.add_enabled(!mine.is_empty(), all).clicked() {
             shared = Some(mine.to_vec());
         }
         if let Some(sounds) = shared {
             ui.close();
             let name = match &sounds[..] {
-                [sound] => safe_name(&sound.name),
-                _ => "Mes sons".to_owned(),
+                [sound] => safe_name(shown(&sound.name)),
+                _ => tr!("Mes sons", "My sounds").to_owned(),
             };
             let picked = rfd::FileDialog::new()
-                .add_filter("Sons de Rustudio", &["json"])
+                .add_filter(tr!("Sons de Rustudio", "Rustudio sounds"), &["json"])
                 .set_file_name(format!("{name}.json"))
                 .save_file();
             if let Some(path) = picked {
                 asked.told = Some(match SoundLibrary::share(&sounds, &path) {
-                    Ok(()) => Ok(format!("Écrit : {}.", file_name(&path))),
-                    Err(error) => Err(format!("Partage impossible : {error}.")),
+                    Ok(()) => Ok(trf!("Écrit : {}.", "Written: {}."; file_name(&path))),
+                    Err(error) => Err(trf!(
+                        "Partage impossible : {error}.",
+                        "Cannot share: {error}."
+                    )),
                 });
             }
         }
         ui.separator();
         if ui
-            .button("Importer des sons…")
-            .on_hover_text("Un fichier de Rustudio, ou de Piano Rythme")
+            .button(tr!("Importer des sons…", "Import sounds…"))
+            .on_hover_text(tr!(
+                "Un fichier de Rustudio, ou de Piano Rythme",
+                "A file from Rustudio, or from Piano Rythme"
+            ))
             .clicked()
         {
             ui.close();
             let picked = rfd::FileDialog::new()
-                .add_filter("Sons", &["json"])
+                .add_filter(tr!("Sons", "Sounds"), &["json"])
                 .pick_file();
             if let Some(path) = picked {
                 asked.told = Some(self.import(&path));
@@ -623,9 +681,12 @@ impl Creator {
         }
         let left = match left {
             0 => String::new(),
-            left => format!(" {left} déjà là ou illisibles."),
+            left => trf!(
+                " {left} déjà là ou illisibles.",
+                " {left} already there or unreadable."
+            ),
         };
-        Ok(format!("{} sons ajoutés.{left}", added.len()))
+        Ok(trf!("{} sons ajoutés.{left}", "{} sounds added.{left}"; added.len()))
     }
 
     fn tools(
@@ -639,26 +700,35 @@ impl Creator {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().slider_width = 90.0;
             if ui
-                .button("Surprise !")
-                .on_hover_text("Une variation au hasard du même son de départ, à chaque clic")
+                .button(tr!("Surprise !", "Surprise!"))
+                .on_hover_text(tr!(
+                    "Une variation au hasard du même son de départ, à chaque clic",
+                    "A random variation of the same starting sound, at each click"
+                ))
                 .clicked()
             {
                 self.surprise(ui.input(|input| input.time), whole, media);
             }
             let dose = Slider::new(&mut self.dose, 0.05..=1.0)
-                .custom_formatter(|dose, _| format!("{:.0} %", dose * 100.0))
+                .custom_formatter(|dose, _| format!("{:.0}{}", dose * 100.0, percent_sign()))
                 .custom_parser(|text| {
                     let text = text.trim().trim_end_matches('%').trim();
                     Some(text.parse::<f64>().ok()? / 100.0)
                 });
-            ui.add(dose)
-                .on_hover_text("De presque pareil à méconnaissable");
+            ui.add(dose).on_hover_text(tr!(
+                "De presque pareil à méconnaissable",
+                "From almost the same to unrecognisable"
+            ));
             ui.separator();
             self.mixer(ui, whole);
             ui.separator();
-            open_menu(ui, "Vers la boîte à rythme…", |ui| {
-                self.sender(ui, whole, kits, asked);
-            });
+            open_menu(
+                ui,
+                tr!("Vers la boîte à rythme…", "To the drum machine…"),
+                |ui| {
+                    self.sender(ui, whole, kits, asked);
+                },
+            );
         });
     }
 
@@ -687,32 +757,38 @@ impl Creator {
 
     fn mixer(&mut self, ui: &mut Ui, whole: &mut Whole) {
         let current = self.mixing.as_ref();
-        let current = current.map_or("Mélanger avec…", |mixing| mixing.other.name.as_str());
+        let current = current.map_or(tr!("Mélanger avec…", "Blend with…"), |mixing| {
+            shown(&mixing.other.name)
+        });
         let mut chosen = None;
-        ComboBox::from_id_salt("second")
+        let list = ComboBox::from_id_salt("second")
             .selected_text(current)
             .width(170.0)
             .height(420.0)
             .truncate()
             .show_ui(ui, |ui| {
                 if !self.library.sounds().is_empty() {
-                    ui.weak("Mes sons");
+                    ui.weak(tr!("Mes sons", "My sounds"));
                     for sound in self.library.sounds() {
-                        if ui.selectable_label(false, &sound.name).clicked() {
+                        if ui.selectable_label(false, shown(&sound.name)).clicked() {
                             chosen = Some(sound.clone());
                         }
                     }
                 }
                 for family in FAMILIES {
-                    ui.weak(family);
-                    for sound in of_family(family) {
+                    ui.weak(family.get());
+                    for sound in of_family(family.0) {
                         let same = sound.name == current;
-                        if ui.selectable_label(same, &sound.name).clicked() {
+                        if ui.selectable_label(same, shown(&sound.name)).clicked() {
                             chosen = Some(sound.clone());
                         }
                     }
                 }
             });
+        named(
+            &list.response,
+            tr!("Second son du mélange", "Second sound of the blend"),
+        );
         if let Some(other) = chosen {
             let base = match self.mixing.take() {
                 Some(mixing) if mixing.result == whole.0 => mixing.base,
@@ -740,11 +816,14 @@ impl Creator {
             mixing.part = 0.0;
         }
         let slider = Slider::new(&mut mixing.part, 0.0..=1.0)
-            .custom_formatter(|part, _| format!("{:.0} %", part * 100.0));
-        let slider = ui
-            .add(slider)
-            .on_hover_text("Part du second son dans le mélange");
-        let ended = ui.small_button("×").on_hover_text("Garder ce mélange");
+            .custom_formatter(|part, _| format!("{:.0}{}", part * 100.0, percent_sign()));
+        let slider = ui.add(slider).on_hover_text(tr!(
+            "Part du second son dans le mélange",
+            "Share of the second sound in the blend"
+        ));
+        let ended = ui
+            .small_button("×")
+            .says(tr!("Garder ce mélange", "Keep this blend"));
         if slider.changed() {
             self.mix(whole);
         }
@@ -770,7 +849,10 @@ impl Creator {
 
     fn sender(&mut self, ui: &mut Ui, whole: &Whole, kits: &[KitChoice], asked: &mut Asked) {
         ui.set_width(300.0);
-        ui.label("Une note de ce son devient un échantillon, rangé avec le projet.");
+        ui.label(tr!(
+            "Une note de ce son devient un échantillon, rangé avec le projet.",
+            "A note of this sound becomes a sample, stored with the project."
+        ));
         let known = |kit: &&KitChoice| Some(kit.track) == self.target;
         let kit = kits.iter().find(known);
         if kit.is_none() {
@@ -779,23 +861,23 @@ impl Creator {
         eframe::egui::Grid::new("envoi")
             .num_columns(2)
             .show(ui, |ui| {
-                ui.label("Note jouée");
+                ui.label(tr!("Note jouée", "Note played"));
                 ui.add(key_control(&mut self.pitch, 0..=MAX_PITCH));
                 ui.end_row();
-                ui.label("Touche tenue");
+                ui.label(tr!("Touche tenue", "Key held for"));
                 ui.add(
                     Slider::new(&mut self.seconds, 0.05..=8.0)
                         .logarithmic(true)
                         .custom_formatter(|seconds, _| format!("{seconds:.2} s")),
                 );
                 ui.end_row();
-                ui.label("Sur");
-                const NEW: &str = "Une nouvelle boîte à rythme";
+                ui.label(tr!("Sur", "On"));
+                const NEW: Text = Text("Une nouvelle boîte à rythme", "A new drum machine");
                 let before = self.target;
                 ComboBox::from_id_salt("piste")
-                    .selected_text(kit.map_or(NEW, |kit| &kit.name))
+                    .selected_text(kit.map_or(NEW.get(), |kit| &kit.name))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.target, None, NEW);
+                        ui.selectable_value(&mut self.target, None, NEW.get());
                         for kit in kits {
                             ui.selectable_value(&mut self.target, Some(kit.track), &kit.name);
                         }
@@ -804,7 +886,7 @@ impl Creator {
                     self.key = None;
                 }
                 ui.end_row();
-                ui.label("Case");
+                ui.label(tr!("Case", "Pad"));
                 let drums;
                 let pads = match kit {
                     Some(kit) => &kit.pads,
@@ -813,28 +895,37 @@ impl Creator {
                         &drums
                     }
                 };
-                const FREE: &str = "La première libre";
+                const FREE: Text = Text("La première libre", "The first free one");
                 let name = |key: u8| {
                     let pad = pads.iter().find(|(known, _)| *known == key);
-                    let pad = pad.map_or("libre", |(_, name)| name);
+                    let pad = pad.map_or(tr!("libre", "free"), |(_, name)| name);
                     format!("{} · {pad}", key_name(key))
                 };
                 ComboBox::from_id_salt("case")
-                    .selected_text(self.key.map_or(FREE.to_owned(), name))
+                    .selected_text(self.key.map_or(FREE.get().to_owned(), name))
                     .height(320.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.key, None, FREE);
+                        ui.selectable_value(&mut self.key, None, FREE.get());
                         for (key, _) in pads {
                             ui.selectable_value(&mut self.key, Some(*key), name(*key));
                         }
                     })
                     .response
-                    .on_hover_text("Une case occupée change de son et garde ses réglages");
+                    .on_hover_text(tr!(
+                        "Une case occupée change de son et garde ses réglages",
+                        "An occupied pad changes sound and keeps its settings"
+                    ));
                 ui.end_row();
             });
-        ui.checkbox(&mut self.with_effects, "Avec les effets du son")
-            .on_hover_text("Chorus, écho et réverbération font alors partie de l'échantillon");
-        if ui.button("Envoyer").clicked() {
+        ui.checkbox(
+            &mut self.with_effects,
+            tr!("Avec les effets du son", "With the effects of the sound"),
+        )
+        .on_hover_text(tr!(
+            "Chorus, écho et réverbération font alors partie de l'échantillon",
+            "Chorus, echo and reverb are then part of the sample"
+        ));
+        if ui.button(tr!("Envoyer", "Send")).clicked() {
             asked.sending = Some(Sending {
                 slot: whole.0.clone(),
                 effects: self.with_effects.then_some(whole.1),
@@ -872,11 +963,14 @@ impl Creator {
             });
             let line = Shape::line(points.collect(), Stroke::new(1.5, color));
             ui.painter().add(line);
-            response.on_hover_text("Forme du son, en direct");
+            response.on_hover_text(tr!("Forme du son, en direct", "Shape of the sound, live"));
             let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
             ui.painter().rect_filled(rect, 3.0, back);
             self.spectrum.draw(ui, rect, color.gamma_multiply(0.6));
-            response.on_hover_text("Spectre : grave à gauche, aigu à droite");
+            response.on_hover_text(tr!(
+                "Spectre : grave à gauche, aigu à droite",
+                "Spectrum: lows on the left, highs on the right"
+            ));
         });
     }
 
@@ -884,6 +978,11 @@ impl Creator {
     fn keyboard(&mut self, ui: &mut Ui) {
         let size = vec2(ui.available_width(), 50.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+        region(
+            &response,
+            tr!("Clavier pour écouter le son", "Keyboard to hear the sound"),
+            "",
+        );
         let keys = keys(rect);
         let at = response.interact_pointer_pos();
         let down = response.is_pointer_button_down_on() || response.dragged();
@@ -915,7 +1014,10 @@ impl Creator {
             painter.rect_stroke(*place, 2.0, edge, StrokeKind::Inside);
         }
         if !response.is_pointer_button_down_on() {
-            response.on_hover_text("Jouez à la souris, ou sur votre clavier MIDI");
+            response.on_hover_text(tr!(
+                "Jouez à la souris, ou sur votre clavier MIDI",
+                "Play with the mouse, or on your MIDI keyboard"
+            ));
         }
     }
 }
@@ -966,8 +1068,8 @@ fn simple(ui: &mut Ui, slot: &mut SoundSlot, curves: &[Automation]) {
                 for (title, controls) in column {
                     ui.group(|ui| {
                         ui.set_width(380.0);
-                        ui.strong(*title);
-                        eframe::egui::Grid::new(*title)
+                        ui.strong(title.get());
+                        eframe::egui::Grid::new(title.0)
                             .num_columns(4)
                             .min_row_height(24.0)
                             .show(ui, |ui| {
@@ -1003,7 +1105,9 @@ fn simple_row(
     let slider = Slider::new(&mut chosen, 0.0..=1.0).show_value(false);
     let written = control.text(sound);
     let slider = ui.add_enabled(!is_driven(curves, target), slider);
-    slider.on_hover_text(written).on_disabled_hover_text(DRIVEN);
+    slider
+        .on_hover_text(written)
+        .on_disabled_hover_text(DRIVEN.get());
     ui.weak(high);
     ui.end_row();
     if chosen != course {

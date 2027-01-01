@@ -1,5 +1,6 @@
 //! Plugins CLAP dans l'interface : choix, chaîne d'une tranche, réglages.
 
+use daw_core::{lang::Text, tr, trf};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::PI;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use eframe::egui::{
     WidgetInfo, Window, vec2,
 };
 
+use crate::names::{Says, named};
 use crate::project::{Outside, PluginSlot, Project};
 use crate::settings::{Settings, plugin_cache};
 
@@ -67,7 +69,7 @@ impl Query {
 
     /// Renvoie vrai si Entrée choisit le premier résultat.
     fn show(&mut self, ui: &mut Ui) -> bool {
-        let field = TextEdit::singleline(&mut self.text).hint_text("Rechercher");
+        let field = TextEdit::singleline(&mut self.text).hint_text(tr!("Rechercher", "Search"));
         let response = ui.add(field.desired_width(f32::INFINITY));
         if std::mem::take(&mut self.focus) {
             response.request_focus();
@@ -105,6 +107,9 @@ pub fn plain(text: &str) -> String {
 pub fn star(ui: &mut Ui, filled: bool) -> Response {
     const RADIUS: f32 = 6.5;
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(Role::Button, true, filled, tr!("Favori", "Favourite"))
+    });
     let tips: Vec<_> = (0..10)
         .map(|index| {
             let radius = RADIUS * if index % 2 == 0 { 1.0 } else { 0.42 };
@@ -127,9 +132,9 @@ pub fn star(ui: &mut Ui, filled: bool) -> Response {
     let line = Shape::closed_line(tips, Stroke::new(1.0, line));
     ui.painter().add(line);
     let label = if filled {
-        "Favori"
+        tr!("Favori", "Favourite")
     } else {
-        "Pas encore favori"
+        tr!("Pas encore favori", "Not a favourite yet")
     };
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, filled, label));
     response
@@ -331,7 +336,7 @@ impl Plugins {
 
     fn open_button(&mut self, ui: &mut Ui, slot: &PluginSlot) {
         let open = self.is_open(slot.id);
-        let button = Button::selectable(open, "Réglages");
+        let button = Button::selectable(open, tr!("Réglages", "Settings"));
         if ui
             .add_enabled(self.rack.error(slot.id).is_none(), button)
             .clicked()
@@ -343,7 +348,9 @@ impl Plugins {
             }
         }
         if self.rack.has_presets(slot.id)
-            && open_menu(ui, "Préréglages", |ui| self.preset_list(ui, slot))
+            && open_menu(ui, tr!("Préréglages", "Presets"), |ui| {
+                self.preset_list(ui, slot)
+            })
         {
             self.query.open();
             self.tried = None;
@@ -358,7 +365,7 @@ impl Plugins {
         let done = move || ctx.request_repaint();
         let presets = match self.presets.of(path, &self.preset_search, done) {
             None => {
-                ui.weak("Recherche en cours…");
+                ui.weak(tr!("Recherche en cours…", "Searching…"));
                 return;
             }
             Some(Err(error)) => {
@@ -372,7 +379,10 @@ impl Plugins {
             .filter(|preset| preset.suits(&slot.key.id))
             .collect();
         if presets.is_empty() {
-            ui.weak("Ce plugin n'en annonce aucun.");
+            ui.weak(tr!(
+                "Ce plugin n'en annonce aucun.",
+                "This plugin announces none."
+            ));
             return;
         }
         let first = self.query.show(ui);
@@ -389,7 +399,7 @@ impl Plugins {
             }
         }
         if rows.is_empty() {
-            ui.weak("Aucun ne porte ce nom.");
+            ui.weak(tr!("Aucun ne porte ce nom.", "None has this name."));
         }
         let mut chosen = rows.iter().find_map(|row| row.ok()).filter(|_| first);
         list_area(ui).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, shown| {
@@ -428,7 +438,7 @@ impl Plugins {
         let mut hint = slot.key.path.display().to_string();
         if let Some(error) = self.rack.error(slot.id) {
             text = text.color(ui.visuals().error_fg_color);
-            hint = format!("Absent : {error}\n{hint}");
+            hint = trf!("Absent : {error}\n{hint}", "Missing: {error}\n{hint}");
         }
         ui.label(text).on_hover_text(hint);
     }
@@ -442,9 +452,12 @@ impl Plugins {
             .collect();
         if plugins.is_empty() {
             ui.weak(if self.is_searching() {
-                "Recherche en cours…"
+                tr!("Recherche en cours…", "Searching…")
             } else {
-                "Aucun trouvé. Le menu Plugins permet d'ajouter un dossier."
+                tr!(
+                    "Aucun trouvé. Le menu Plugins permet d'ajouter un dossier.",
+                    "None found. The Plugins menu lets you add a folder."
+                )
             });
             return None;
         }
@@ -456,7 +469,7 @@ impl Plugins {
             found.partition(|plugin| self.favorites.contains(&plugin.key.id));
         let mut found = favorites.iter().chain(&others).peekable();
         if found.peek().is_none() {
-            ui.weak("Aucun ne porte ce nom.");
+            ui.weak(tr!("Aucun ne porte ce nom.", "None has this name."));
         }
         let mut chosen = found.peek().filter(|_| first).map(|plugin| **plugin);
         let mut toggled = None;
@@ -468,7 +481,10 @@ impl Plugins {
                 ui.push_id(&plugin.key.id, |ui| {
                     ui.horizontal(|ui| {
                         if star(ui, index < favorites.len())
-                            .on_hover_text("Favori : en tête de liste")
+                            .on_hover_text(tr!(
+                                "Favori : en tête de liste",
+                                "Favourite: at the top of the list"
+                            ))
                             .clicked()
                         {
                             toggled = Some(plugin.key.id.clone());
@@ -515,8 +531,10 @@ impl Plugins {
     /// Ligne d'un plugin d'une tranche. Renvoie vrai s'il faut le retirer.
     pub fn row(&mut self, ui: &mut Ui, slot: &mut PluginSlot) -> bool {
         ui.push_id(slot.id, |ui| {
-            ui.checkbox(&mut slot.enabled, "")
-                .on_hover_text("Décoché, le plugin est ignoré");
+            ui.checkbox(&mut slot.enabled, "").on_hover_text(tr!(
+                "Décoché, le plugin est ignoré",
+                "Unchecked, the plugin is bypassed"
+            ));
             ui.allocate_ui_with_layout(
                 vec2(NAME_WIDTH, ROW_HEIGHT),
                 Layout::left_to_right(Align::Center).with_main_wrap(false),
@@ -526,7 +544,9 @@ impl Plugins {
                 },
             );
             self.open_button(ui, slot);
-            ui.small_button("×").on_hover_text("Retirer").clicked()
+            ui.small_button("×")
+                .says(tr!("Retirer", "Remove"))
+                .clicked()
         })
         .inner
     }
@@ -536,7 +556,7 @@ impl Plugins {
     pub fn add_menu(&mut self, ui: &mut Ui, slots: &mut Vec<PluginSlot>, next_id: u64) -> bool {
         let before = slots.len();
         ui.add_enabled_ui(before < MAX_PLUGINS, |ui| {
-            if open_menu(ui, "Ajouter un plugin", |ui| {
+            if open_menu(ui, tr!("Ajouter un plugin", "Add a plugin"), |ui| {
                 if let Some(plugin) = self.choice(ui, false) {
                     slots.push(self.add(next_id, plugin));
                 }
@@ -550,20 +570,20 @@ impl Plugins {
     /// Choix de l'instrument d'une piste MIDI. Sans plugin, kit ni son : le synthétiseur
     /// intégré.
     pub fn instrument(&mut self, ui: &mut Ui, project: &mut Project, track: usize) {
-        const SYNTH: &str = "Synthé intégré";
-        const SAMPLER: &str = "Échantillonneur";
-        const SOUNDS: &str = "Moteur de sons";
-        const OUTSIDE: &str = "Appareil extérieur";
+        const SYNTH: Text = Text("Synthé intégré", "Built-in synth");
+        const SAMPLER: Text = Text("Échantillonneur", "Sampler");
+        const SOUNDS: Text = Text("Moteur de sons", "Sound engine");
+        const OUTSIDE: Text = Text("Appareil extérieur", "External device");
         let next_id = project.next_plugin_id();
         let (track, buses) = (&mut project.tracks[track], &project.buses);
         let (slot, kit) = (&mut track.instrument_plugin, &mut track.kit);
         let sound = &mut track.sound;
         let outside = &mut track.outside;
         let built_in = match (&outside, &kit, &sound) {
-            (Some(_), ..) => OUTSIDE,
-            (None, Some(_), _) => SAMPLER,
-            (None, None, Some(_)) => SOUNDS,
-            (None, None, None) => SYNTH,
+            (Some(_), ..) => OUTSIDE.get(),
+            (None, Some(_), _) => SAMPLER.get(),
+            (None, None, Some(_)) => SOUNDS.get(),
+            (None, None, None) => SYNTH.get(),
         };
         let current = slot.as_ref().map_or(built_in, |slot| slot.name.as_str());
         let mut chosen = None;
@@ -574,25 +594,37 @@ impl Plugins {
             .truncate()
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(current == SYNTH, SYNTH).clicked() {
+                if ui
+                    .selectable_label(current == SYNTH.get(), SYNTH.get())
+                    .clicked()
+                {
                     (*kit, *sound) = (None, None);
                     chosen = Some(None);
                     ui.close();
                 }
-                if ui.selectable_label(current == SOUNDS, SOUNDS).clicked() {
+                if ui
+                    .selectable_label(current == SOUNDS.get(), SOUNDS.get())
+                    .clicked()
+                {
                     *kit = None;
                     sound.get_or_insert_default();
                     chosen = Some(None);
                     ui.close();
                 }
-                if ui.selectable_label(current == SAMPLER, SAMPLER).clicked() {
+                if ui
+                    .selectable_label(current == SAMPLER.get(), SAMPLER.get())
+                    .clicked()
+                {
                     kit.get_or_insert_default();
                     *sound = None;
                     chosen = Some(None);
                     ui.close();
                 }
-                let hint = "Un synthétiseur branché en MIDI joue les notes de la piste";
-                let button = ui.selectable_label(current == OUTSIDE, OUTSIDE);
+                let hint = tr!(
+                    "Un synthétiseur branché en MIDI joue les notes de la piste",
+                    "A synthesizer plugged in over MIDI plays the notes of the track"
+                );
+                let button = ui.selectable_label(current == OUTSIDE.get(), OUTSIDE.get());
                 if button.on_hover_text(hint).clicked() {
                     outward = true;
                     ui.close();
@@ -602,6 +634,7 @@ impl Plugins {
                     chosen = Some(Some(plugin));
                 }
             });
+        named(&list.response, "Instrument");
         if list.response.clicked() {
             self.query.open();
         }
@@ -626,7 +659,10 @@ impl Plugins {
         if let Some(slot) = slot {
             ui.horizontal(|ui| self.open_button(ui, slot));
             if let Some(error) = self.rack.error(slot.id) {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Absent : {error}"));
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    trf!("Absent : {error}", "Missing: {error}"),
+                );
             }
             let names = self.rack.extra_outputs(slot.id);
             if !names.is_empty() {
@@ -668,13 +704,16 @@ impl Plugins {
     pub fn menu(&mut self, ui: &mut Ui, settings: &mut Settings) -> Result<(), String> {
         let count = self.catalog.plugins().len();
         ui.weak(if self.is_searching() {
-            "Recherche en cours…".to_owned()
+            tr!("Recherche en cours…", "Searching…").to_owned()
         } else {
-            format!("{count} plugin(s) CLAP")
+            trf!("{count} plugin(s) CLAP", "{count} CLAP plugin(s)")
         });
         let idle = !self.is_searching();
         if ui
-            .add_enabled(idle, Button::new("Rechercher à nouveau"))
+            .add_enabled(
+                idle,
+                Button::new(tr!("Rechercher à nouveau", "Search again")),
+            )
             .clicked()
         {
             self.search(ui.ctx(), settings, true);
@@ -683,8 +722,14 @@ impl Plugins {
         }
         let mut result = Ok(());
         if ui
-            .add_enabled(idle, Button::new("Ajouter un dossier…"))
-            .on_hover_text("Les dossiers habituels de CLAP sont déjà examinés")
+            .add_enabled(
+                idle,
+                Button::new(tr!("Ajouter un dossier…", "Add a folder…")),
+            )
+            .on_hover_text(tr!(
+                "Les dossiers habituels de CLAP sont déjà examinés",
+                "The usual CLAP folders are already searched"
+            ))
             .clicked()
         {
             ui.close();
@@ -692,9 +737,12 @@ impl Plugins {
                 && !settings.plugin_folders.contains(&folder)
             {
                 settings.plugin_folders.push(folder);
-                result = settings
-                    .save()
-                    .map_err(|error| format!("Dossier non mémorisé : {error}"));
+                result = settings.save().map_err(|error| {
+                    trf!(
+                        "Dossier non mémorisé : {error}",
+                        "Folder not saved: {error}"
+                    )
+                });
                 self.search(ui.ctx(), settings, true);
             }
         }
@@ -704,7 +752,10 @@ impl Plugins {
                 ui.weak(folder.display().to_string());
                 if ui
                     .add_enabled(idle, Button::new("×").small())
-                    .on_hover_text("Ne plus examiner ce dossier")
+                    .says(tr!(
+                        "Ne plus examiner ce dossier",
+                        "Stop searching this folder"
+                    ))
                     .clicked()
                 {
                     forgotten = Some(folder.clone());
@@ -713,15 +764,18 @@ impl Plugins {
         }
         if let Some(folder) = forgotten {
             settings.plugin_folders.retain(|known| *known != folder);
-            result = settings
-                .save()
-                .map_err(|error| format!("Dossier non oublié : {error}"));
+            result = settings.save().map_err(|error| {
+                trf!(
+                    "Dossier non oublié : {error}",
+                    "Folder not removed: {error}"
+                )
+            });
             self.search(ui.ctx(), settings, false);
         }
         let mut failures = self.catalog.failures().peekable();
         if failures.peek().is_some() {
             ui.separator();
-            ui.weak("Inutilisables :");
+            ui.weak(tr!("Inutilisables :", "Unusable:"));
             for (path, error) in failures {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 ui.weak(format!("{} : {error}", name.to_string_lossy()))
@@ -734,10 +788,13 @@ impl Plugins {
 
 /// Où va chaque sortie séparée d'un instrument.
 fn outputs(ui: &mut Ui, names: &[String], routes: &mut BTreeMap<usize, usize>, buses: &[&str]) {
-    const WITH_TRACK: &str = "Avec la piste";
-    open_menu(ui, "Sorties", |ui| {
+    const WITH_TRACK: Text = Text("Avec la piste", "With the track");
+    open_menu(ui, tr!("Sorties", "Outputs"), |ui| {
         if buses.is_empty() {
-            ui.weak("Créez d'abord un bus dans la table de mixage.");
+            ui.weak(tr!(
+                "Créez d'abord un bus dans la table de mixage.",
+                "First create a bus in the mixer."
+            ));
             return;
         }
         list_area(ui).show(ui, |ui| {
@@ -745,7 +802,7 @@ fn outputs(ui: &mut Ui, names: &[String], routes: &mut BTreeMap<usize, usize>, b
                 let current = routes.get(&output).copied();
                 let place = |bus: Option<usize>| {
                     let name = bus.and_then(|bus| buses.get(bus));
-                    name.copied().unwrap_or(WITH_TRACK)
+                    name.copied().unwrap_or(WITH_TRACK.get())
                 };
                 ui.push_id(output, |ui| {
                     ui.menu_button(format!("{name} : {}", place(current)), |ui| {
@@ -767,7 +824,10 @@ fn outputs(ui: &mut Ui, names: &[String], routes: &mut BTreeMap<usize, usize>, b
 fn parameters(ui: &mut Ui, rack: &mut Rack, id: u64) {
     let count = rack.parameter_count(id);
     if count == 0 {
-        ui.weak("Ce plugin n'a aucun réglage à montrer.");
+        ui.weak(tr!(
+            "Ce plugin n'a aucun réglage à montrer.",
+            "This plugin has no settings to show."
+        ));
         return;
     }
     ui.spacing_mut().slider_width = 130.0;
@@ -782,7 +842,7 @@ fn parameters(ui: &mut Ui, rack: &mut Rack, id: u64) {
                     ui.horizontal(|ui| {
                         ui.set_height(ROW_HEIGHT);
                         let Some(parameter) = rack.parameter(id, index) else {
-                            ui.weak("(réglage caché)");
+                            ui.weak(tr!("(réglage caché)", "(hidden setting)"));
                             return;
                         };
                         let mut value = parameter.value;
@@ -808,9 +868,9 @@ fn parameters(ui: &mut Ui, rack: &mut Rack, id: u64) {
 
 /// Sortie et canal d'une piste jouée par un appareil extérieur.
 fn outside_controls(ui: &mut Ui, outside: &mut Outside, outputs: &[String]) {
-    ComboBox::from_id_salt("outside-port")
+    let list = ComboBox::from_id_salt("outside-port")
         .selected_text(if outside.port.is_empty() {
-            "Choisir une sortie"
+            tr!("Choisir une sortie", "Choose an output")
         } else {
             &outside.port
         })
@@ -818,14 +878,18 @@ fn outside_controls(ui: &mut Ui, outside: &mut Outside, outputs: &[String]) {
         .truncate()
         .show_ui(ui, |ui| {
             if outputs.is_empty() {
-                ui.weak("Aucune sortie MIDI branchée");
+                ui.weak(tr!(
+                    "Aucune sortie MIDI branchée",
+                    "No MIDI output plugged in"
+                ));
             }
             for name in outputs {
                 ui.selectable_value(&mut outside.port, name.clone(), name);
             }
         });
+    named(&list.response, tr!("Sortie MIDI", "MIDI output"));
     ui.horizontal(|ui| {
-        ui.label("Canal");
+        ui.label(tr!("Canal", "Channel"));
         let mut channel = outside.channel + 1;
         if ui
             .add(eframe::egui::DragValue::new(&mut channel).range(1..=16))
@@ -837,10 +901,12 @@ fn outside_controls(ui: &mut Ui, outside: &mut Outside, outputs: &[String]) {
     if !outside.port.is_empty() {
         crate::midi_panel::state(ui, &outside.port, outputs, &[]);
     }
-    ui.weak(
-        "Le son sort de l'appareil : il n'est ni dans le mixage ni dans l'export. Pour l'y \
-         mettre, enregistrez-le sur une piste audio.",
-    );
+    ui.weak(tr!(
+        "Le son sort de l'appareil : il n'est ni dans le mixage ni dans \
+         l'export. Pour l'y mettre, enregistrez-le sur une piste audio.",
+        "The sound comes out of the device: it is neither in the mix nor in \
+         exports. To add it, record it on an audio track."
+    ));
 }
 
 /// Clé d'un plugin absent, pour les tests.
@@ -850,9 +916,9 @@ pub fn missing(id: u64) -> PluginSlot {
         id,
         key: daw_plugins::PluginKey {
             path: "absent.clap".into(),
-            id: "absent".into(),
+            id: tr!("absent", "missing").into(),
         },
-        name: "Absent".into(),
+        name: tr!("Absent", "Missing").into(),
         enabled: true,
         state: None,
         automation: Vec::new(),

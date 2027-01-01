@@ -1,6 +1,8 @@
 //! Créer un son sans connaître la synthèse : réglages simples, mélange de deux sons et
 //! variations au hasard. Rien ici ne dessine.
 
+use daw_core::lang::percent_sign;
+use daw_core::{lang::Text, tr};
 use std::sync::Arc;
 
 use daw_core::AudioClip;
@@ -39,9 +41,9 @@ pub enum Simple {
 }
 
 /// Blocs de la fenêtre.
-pub const SIMPLE: [(&str, &[Simple]); 4] = [
+pub const SIMPLE: [(Text, &[Simple]); 4] = [
     (
-        "Couleur",
+        Text("Couleur", "Colour"),
         &[
             Simple::Brightness,
             Simple::Bite,
@@ -51,11 +53,11 @@ pub const SIMPLE: [(&str, &[Simple]); 4] = [
         ],
     ),
     (
-        "Dans le temps",
+        Text("Dans le temps", "Over time"),
         &[Simple::Start, Simple::Length, Simple::Hold, Simple::End],
     ),
     (
-        "Ampleur",
+        Text("Ampleur", "Space"),
         &[
             Simple::Volume,
             Simple::Pitch,
@@ -66,7 +68,7 @@ pub const SIMPLE: [(&str, &[Simple]); 4] = [
         ],
     ),
     (
-        "Mouvement",
+        Text("Mouvement", "Movement"),
         &[Simple::Vibrato, Simple::Movement, Simple::Drop],
     ),
 ];
@@ -201,48 +203,54 @@ fn new_envelope(sound: &mut SoundSettings, decay: f32) -> Option<Motion> {
 impl Simple {
     pub fn name(self) -> &'static str {
         match self {
-            Self::Brightness => "Brillance",
-            Self::Bite => "Mordant",
-            Self::Warmth => "Chaleur",
-            Self::Snap => "Claquant",
-            Self::Retro => "Rétro",
-            Self::Start => "Démarrage",
-            Self::Length => "Durée",
-            Self::Hold => "Tenue",
-            Self::End => "Fin",
+            Self::Brightness => tr!("Brillance", "Brightness"),
+            Self::Bite => tr!("Mordant", "Bite"),
+            Self::Warmth => tr!("Chaleur", "Warmth"),
+            Self::Snap => tr!("Claquant", "Snap"),
+            Self::Retro => tr!("Rétro", "Retro"),
+            Self::Start => tr!("Démarrage", "Start"),
+            Self::Length => tr!("Durée", "Length"),
+            Self::Hold => tr!("Tenue", "Sustain"),
+            Self::End => tr!("Fin", "End"),
             Self::Volume => "Volume",
-            Self::Pitch => "Hauteur",
-            Self::Bass => "Grave",
-            Self::Breath => "Souffle",
-            Self::Thickness => "Épaisseur",
-            Self::Width => "Largeur",
+            Self::Pitch => tr!("Hauteur", "Pitch"),
+            Self::Bass => tr!("Grave", "Low end"),
+            Self::Breath => tr!("Souffle", "Breath"),
+            Self::Thickness => tr!("Épaisseur", "Thickness"),
+            Self::Width => tr!("Largeur", "Width"),
             Self::Vibrato => "Vibrato",
-            Self::Movement => "Mouvement",
-            Self::Drop => "Chute",
+            Self::Movement => tr!("Mouvement", "Movement"),
+            Self::Drop => tr!("Chute", "Drop"),
         }
     }
 
     /// Ce que donnent les deux bouts.
     pub fn ends(self) -> [&'static str; 2] {
         match self {
-            Self::Brightness => ["sombre", "brillant"],
-            Self::Bite => ["lisse", "piquant"],
-            Self::Warmth => ["pur", "saturé"],
-            Self::Snap => ["égal", "qui claque"],
-            Self::Retro => ["moderne", "vieille console"],
-            Self::Start => ["net", "progressif"],
-            Self::Length => ["bref", "long"],
-            Self::Hold => ["s'éteint", "tient"],
-            Self::End => ["coupée", "traînante"],
-            Self::Volume => ["faible", "fort"],
-            Self::Pitch => ["plus bas", "plus haut"],
-            Self::Bass => ["léger", "profond"],
-            Self::Breath => ["sans", "beaucoup"],
-            Self::Thickness => ["seul", "ensemble"],
-            Self::Width => ["au centre", "tout autour"],
-            Self::Vibrato => ["sans", "ample"],
-            Self::Movement => ["immobile", "agité"],
-            Self::Drop => ["droite", "plongeante"],
+            Self::Brightness => [tr!("sombre", "dark"), tr!("brillant", "bright")],
+            Self::Bite => [tr!("lisse", "smooth"), tr!("piquant", "sharp")],
+            Self::Warmth => [tr!("pur", "clean"), tr!("saturé", "driven")],
+            Self::Snap => [tr!("égal", "even"), tr!("qui claque", "snappy")],
+            Self::Retro => [
+                tr!("moderne", "modern"),
+                tr!("vieille console", "old console"),
+            ],
+            Self::Start => [tr!("net", "immediate"), tr!("progressif", "gradual")],
+            Self::Length => [tr!("bref", "short"), "long"],
+            Self::Hold => [tr!("s'éteint", "dies away"), tr!("tient", "holds")],
+            Self::End => [tr!("coupée", "cut off"), tr!("traînante", "trailing")],
+            Self::Volume => [tr!("faible", "quiet"), tr!("fort", "loud")],
+            Self::Pitch => [tr!("plus bas", "lower"), tr!("plus haut", "higher")],
+            Self::Bass => [tr!("léger", "light"), tr!("profond", "deep")],
+            Self::Breath => [tr!("sans", "none"), tr!("beaucoup", "a lot")],
+            Self::Thickness => [tr!("seul", "solo"), "ensemble"],
+            Self::Width => [
+                tr!("au centre", "centred"),
+                tr!("tout autour", "all around"),
+            ],
+            Self::Vibrato => [tr!("sans", "none"), tr!("ample", "wide")],
+            Self::Movement => [tr!("immobile", "still"), tr!("agité", "restless")],
+            Self::Drop => [tr!("droite", "straight"), tr!("plongeante", "plunging")],
         }
     }
 
@@ -414,7 +422,7 @@ impl Simple {
         };
         match self {
             Self::Start | Self::End | Self::Length | Self::Pitch => text(target, sound.get(target)),
-            _ => format!("{:.0} %", course * 100.0),
+            _ => format!("{:.0}{}", course * 100.0, percent_sign()),
         }
     }
 }

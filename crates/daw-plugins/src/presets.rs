@@ -4,6 +4,7 @@
 //! un second processus. Elle peut lire des milliers de fichiers : elle n'a lieu qu'à la
 //! première ouverture d'une liste, et n'est gardée que jusqu'à la fermeture.
 
+use daw_core::tr;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
@@ -353,7 +354,9 @@ unsafe extern "C" fn begin_preset(
         let group = folder.map(|name| name.to_string_lossy().into_owned());
         found.push(Preset {
             plugins: Vec::new(),
-            name: name.or_else(stem).unwrap_or_else(|| "Sans nom".to_owned()),
+            name: name
+                .or_else(stem)
+                .unwrap_or_else(|| tr!("Sans nom", "Untitled").to_owned()),
             group: group.unwrap_or_else(|| contents.location.name.clone()),
             creator: String::new(),
             file: contents.file.map(Path::to_owned),
@@ -488,7 +491,9 @@ impl PresetLibrary {
             let found = match receiver.try_recv() {
                 Ok(found) => found,
                 Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Err("recherche interrompue".to_owned()),
+                Err(TryRecvError::Disconnected) => {
+                    Err(tr!("recherche interrompue", "search interrupted").to_owned())
+                }
             };
             *shelf = Shelf::Found(found);
         }

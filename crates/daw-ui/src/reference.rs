@@ -1,5 +1,6 @@
 //! Morceau de référence : chargé à part, mesuré, et écouté au niveau du mixage.
 
+use daw_core::trf;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,8 +126,8 @@ impl Reference {
             let result = match loading.result.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(format!(
-                    "{} : le décodeur s'est arrêté",
+                Err(TryRecvError::Disconnected) => Some(Err(trf!(
+                    "{} : le décodeur s'est arrêté", "{}: the decoder has stopped";
                     file_name(&loading.key.0)
                 ))),
             };

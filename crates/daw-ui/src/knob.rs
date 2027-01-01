@@ -1,5 +1,7 @@
 //! Boutons rotatifs du créateur de sons, et mouvements que l'on tire jusqu'à eux.
 
+use daw_core::lang::percent_sign;
+use daw_core::{tr, trf};
 use std::f32::consts::PI;
 
 use daw_core::sound::{GlobalParam, Link, MAX_LINKS, Motion, Param, SoundSettings, SourceParam};
@@ -9,6 +11,7 @@ use eframe::egui::{
 };
 
 use crate::automation::Automation;
+use crate::names::{Says, keep_arrows};
 use crate::sound_params::{full_name, label, motion_name, parse, text};
 use crate::sounds::is_driven;
 use crate::strip::DRIVEN;
@@ -70,6 +73,26 @@ impl Knobs<'_> {
                 self.sound.set(param, value);
             }
         }
+        if response.has_focus() && !driven {
+            keep_arrows(&response);
+            let step = ui.input(|input| {
+                let pressed = |key| input.num_presses(key) as f32;
+                let up = pressed(Key::ArrowUp) + pressed(Key::ArrowRight);
+                let down = pressed(Key::ArrowDown) + pressed(Key::ArrowLeft);
+                (up - down) * if input.modifiers.shift { 0.1 } else { 1.0 }
+            });
+            if step != 0.0 {
+                let low = spec.value(0.0);
+                let high = spec.value(1.0);
+                let moved = if is_whole(param) || is_pitch(param) {
+                    value + if is_whole(param) { step.signum() } else { step }
+                } else {
+                    spec.value((spec.course(value) + step * 0.02).clamp(0.0, 1.0))
+                };
+                self.sound
+                    .set(param, moved.clamp(low.min(high), low.max(high)));
+            }
+        }
         if response.drag_stopped() {
             ui.data_mut(|data| data.remove::<f32>(held));
         }
@@ -82,17 +105,24 @@ impl Knobs<'_> {
         self.paint(ui, rect.center_top(), &response, param, over);
         let mut hint = format!("{} : {written}", full_name(param));
         for link in self.sound.links.iter().filter(|link| link.to == param) {
-            hint += &format!("\nRelié à : {}", motion_name(link.from));
+            hint += &trf!("\nRelié à : {}", "\nLinked to: {}"; motion_name(link.from));
         }
         hint += if driven {
             "\n"
         } else {
-            "\nGlisser pour régler, Maj pour plus de finesse\nDouble-clic : valeur d'origine\nClic droit : saisir, relier, automatiser"
+            tr!(
+                "\nGlisser pour régler, Maj pour plus de finesse\nDouble-clic : \
+                 valeur d'origine\nClic droit : saisir, relier, automatiser",
+                "\nDrag to adjust, Shift for finer control\nDouble-click: original \
+                 value\nRight-click: type, link, automate"
+            )
         };
         if driven {
-            hint += DRIVEN;
+            hint += DRIVEN.get();
         }
         response.widget_info(|| WidgetInfo::slider(!driven, f64::from(value), name));
+        ui.ctx()
+            .accesskit_node_builder(response.id, |node| node.set_value(written.as_str()));
         response.context_menu(|ui| self.menu(ui, param, driven));
         if response.hovered() && !driven {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
@@ -166,7 +196,7 @@ impl Knobs<'_> {
                     .unwrap_or_else(|| text(param, self.sound.get(param)));
                 let field = ui.add(TextEdit::singleline(&mut typed).desired_width(80.0));
                 let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let clicked = ui.button("Régler").clicked();
+                let clicked = ui.button(tr!("Régler", "Set")).clicked();
                 let read = parse(param, &typed);
                 ui.data_mut(|data| data.insert_temp(held, typed));
                 if let Some(value) = read.filter(|_| entered || clicked) {
@@ -175,14 +205,20 @@ impl Knobs<'_> {
                     ui.close();
                 }
             });
-            if ui.button("Valeur d'origine").clicked() {
+            if ui
+                .button(tr!("Valeur d'origine", "Original value"))
+                .clicked()
+            {
                 self.sound.set(param, param.spec().default);
                 ui.close();
             }
         }
         if ui
-            .button("Automatiser")
-            .on_hover_text("Montre la courbe de ce réglage sur la timeline")
+            .button(tr!("Automatiser", "Automate"))
+            .on_hover_text(tr!(
+                "Montre la courbe de ce réglage sur la timeline",
+                "Shows the curve of this setting on the timeline"
+            ))
             .clicked()
         {
             *self.curve = Some(param);
@@ -190,7 +226,7 @@ impl Knobs<'_> {
         }
         let has_room = self.sound.links.len() < MAX_LINKS;
         ui.add_enabled_ui(has_room, |ui| {
-            ui.menu_button("Relier à", |ui| {
+            ui.menu_button(tr!("Relier à", "Link to"), |ui| {
                 for motion in Motion::all() {
                     if ui.button(motion_name(motion)).clicked() {
                         connect(self.sound, motion, param);
@@ -207,7 +243,7 @@ impl Knobs<'_> {
             ui.horizontal(|ui| {
                 ui.label(motion_name(link.from));
                 amount(ui, &mut link.amount);
-                if ui.small_button("×").on_hover_text("Délier").clicked() {
+                if ui.small_button("×").says(tr!("Délier", "Unlink")).clicked() {
                     removed = Some(rank);
                 }
             });
@@ -222,13 +258,15 @@ impl Knobs<'_> {
 pub fn amount(ui: &mut Ui, amount: &mut f32) -> Response {
     ui.spacing_mut().slider_width = 90.0;
     let slider = Slider::new(amount, -1.0..=1.0)
-        .custom_formatter(|value, _| format!("{:+.1} %", value * 100.0))
+        .custom_formatter(|value, _| format!("{:+.1}{}", value * 100.0, percent_sign()))
         .custom_parser(|text| {
             let text = text.trim().trim_end_matches('%').trim().replace(',', ".");
             Some(text.parse::<f64>().ok()? / 100.0)
         });
-    ui.add(slider)
-        .on_hover_text("Part de la course du réglage que ce mouvement ajoute")
+    ui.add(slider).on_hover_text(tr!(
+        "Part de la course du réglage que ce mouvement ajoute",
+        "Share of the setting's range that this movement adds"
+    ))
 }
 
 /// Relie un mouvement à un réglage, d'une dose qui s'entend. Rien s'ils le sont déjà.
@@ -271,7 +309,10 @@ pub fn handle(ui: &mut Ui, motion: Motion) -> Response {
         painter.line_segment([start, end], Stroke::new(2.0, LINK_COLOR));
         painter.circle_filled(end, 4.0, LINK_COLOR);
     }
-    response.on_hover_text("Tirez jusqu'à un réglage : ce mouvement le conduira")
+    response.on_hover_text(tr!(
+        "Tirez jusqu'à un réglage : ce mouvement le conduira",
+        "Drag onto a setting: this movement will drive it"
+    ))
 }
 
 fn direction(course: f32) -> eframe::egui::Vec2 {

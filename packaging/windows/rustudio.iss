@@ -20,6 +20,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 ChangesAssociations=yes
 WizardStyle=modern
+; La langue du système, sans demander.
+ShowLanguageDialog=no
 SetupIconFile=..\..\crates\daw-ui\assets\rustudio.ico
 UninstallDisplayIcon={app}\rustudio.exe
 OutputDir=..\..\target\paquets
@@ -28,6 +30,8 @@ Compression=lzma2/max
 SolidCompression=yes
 
 [Languages]
+; La première sert quand le système parle une autre langue.
+Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "fr"; MessagesFile: "compiler:Languages\French.isl"
 
 [Tasks]

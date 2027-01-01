@@ -5,6 +5,7 @@
 //! et envoyé à [`NoteTake`]. Le verrou partagé entre claviers n'est jamais pris par
 //! le thread audio.
 
+use daw_core::tr;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -391,9 +392,12 @@ impl NoteTake {
     ) -> Result<Self, String> {
         {
             // Oublie les repères d'avant la prise.
-            let mut feed = feed
-                .try_lock()
-                .map_err(|_| "la prise précédente n'est pas terminée")?;
+            let mut feed = feed.try_lock().map_err(|_| {
+                tr!(
+                    "la prise précédente n'est pas terminée",
+                    "the previous take is not finished"
+                )
+            })?;
             while feed.pop().is_ok() {}
         }
         let (sender, events) = channel();

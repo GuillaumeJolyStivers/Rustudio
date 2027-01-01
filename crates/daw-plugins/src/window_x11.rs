@@ -3,6 +3,7 @@
 //!
 //! Elle a sa propre connexion au serveur, relevée à chaque image par `poll`.
 
+use daw_core::{tr, trf};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -56,7 +57,10 @@ fn fresh_id(connection: &RustConnection) -> Result<Window, x11rb::errors::ReplyO
 }
 
 fn refused(error: impl std::fmt::Display) -> String {
-    format!("fenêtre refusée par le serveur X11 ({error})")
+    trf!(
+        "fenêtre refusée par le serveur X11 ({error})",
+        "window refused by the X11 server ({error})"
+    )
 }
 
 impl PluginWindow {
@@ -67,7 +71,11 @@ impl PluginWindow {
         title: &str,
     ) -> Result<Self, String> {
         let (connection, screen) = x11rb::connect(None).map_err(|_| {
-            "aucun affichage X11 : sous Wayland, les plugins ont besoin de XWayland".to_owned()
+            tr!(
+                "aucun affichage X11 : sous Wayland, les plugins ont besoin de XWayland",
+                "no X11 display: under Wayland, plugins need XWayland"
+            )
+            .to_owned()
         })?;
         let screen = &connection.setup().roots[screen];
         let (root, background) = (screen.root, screen.black_pixel);

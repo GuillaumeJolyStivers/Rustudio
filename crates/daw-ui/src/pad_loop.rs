@@ -1,7 +1,9 @@
 //! Boucle d'un son de l'échantillonneur : son dessin et la recherche d'un raccord.
 
+use daw_core::tr;
 use std::ops::Range;
 
+use crate::names::region;
 use daw_core::{AudioClip, SampleLoop};
 use eframe::egui::{Color32, Id, PointerButton, Sense, Stroke, Ui, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -100,6 +102,11 @@ enum Edge {
 pub fn show(ui: &mut Ui, looped: &mut PadLoop, clip: &AudioClip, sample_rate: u32) {
     let size = vec2(ui.available_width(), HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::drag());
+    region(
+        &response,
+        tr!("Boucle dans le son", "Loop inside the sound"),
+        "",
+    );
     let Some((left, _)) = clip.samples().filter(|(left, _)| !left.is_empty()) else {
         return;
     };
@@ -130,7 +137,10 @@ pub fn show(ui: &mut Ui, looped: &mut PadLoop, clip: &AudioClip, sample_rate: u3
         }
         looped.fade = looped.fade.min(looped.start).min(looped.end - looped.start);
     }
-    let response = response.on_hover_text("Tirez le début ou la fin de la boucle");
+    let response = response.on_hover_text(tr!(
+        "Tirez le début ou la fin de la boucle",
+        "Drag the start or the end of the loop"
+    ));
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
     let color = ui.visuals().selection.bg_fill;

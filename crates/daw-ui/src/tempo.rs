@@ -1,6 +1,7 @@
 //! Réglage du tempo et de la mesure, au début du projet ou en cours de route.
 
 use daw_core::{MAX_TEMPO, MIN_TEMPO, Signature, TempoMap};
+use daw_core::{tr, trf};
 use eframe::egui::{Button, DragValue, Grid, Ui};
 
 use crate::arrange::{self, Arrange};
@@ -29,7 +30,7 @@ pub fn signature_picker(ui: &mut Ui, signature: &mut Signature) -> bool {
                 .range(1..=32)
                 .speed(0.1),
         )
-        .on_hover_text("Temps par mesure");
+        .on_hover_text(tr!("Temps par mesure", "Beats per bar"));
         ui.label("/");
         for unit in UNITS {
             let chosen = signature.unit == unit;
@@ -52,9 +53,9 @@ pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64, bars: &mut usize) 
     let (mut tempo, mut signature) = (section.tempo, section.signature);
     let place = map.position(map.seconds(at));
     ui.strong(if place.beat == 1 {
-        format!("À partir de la mesure {}", place.bar)
+        trf!("À partir de la mesure {}", "From bar {}"; place.bar)
     } else {
-        format!("À partir de {}.{}", place.bar, place.beat)
+        trf!("À partir de {}.{}", "From {}.{}"; place.bar, place.beat)
     });
     Grid::new("tempo mark").num_columns(2).show(ui, |ui| {
         ui.label("Tempo");
@@ -62,18 +63,23 @@ pub fn mark_menu(ui: &mut Ui, project: &mut Project, at: f64, bars: &mut usize) 
             project.set_tempo_at(at, tempo);
         }
         ui.end_row();
-        ui.label("Mesure");
+        ui.label(tr!("Mesure", "Time signature"));
         if signature_picker(ui, &mut signature) {
             project.set_signature_at(at, signature);
         }
         ui.end_row();
     });
-    if ui.button("Poser un repère ici").clicked() {
+    if ui
+        .button(tr!("Poser un repère ici", "Add a marker here"))
+        .clicked()
+    {
         project.add_marker(map.seconds(at));
         ui.close();
     }
     if project.changes.iter().any(|mark| mark.is_at(at))
-        && ui.button("Supprimer ce changement").clicked()
+        && ui
+            .button(tr!("Supprimer ce changement", "Delete this change"))
+            .clicked()
     {
         project.remove_mark(at);
         ui.close();
