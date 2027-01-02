@@ -51,6 +51,7 @@
 | 44. Contrôleurs et synchronisation | Clic droit sur un volume ou un panoramique, ou bouton A pour tout autre réglage, plugins compris : « Lier à un bouton du contrôleur », puis le tourner. Le réglage attend que le bouton passe par sa valeur, donc sans saut. « Écrire » (touche W) : pendant la lecture, chaque réglage bougé dessine sa courbe, datée par ce qui s'entendait ; une prise de volume se relit à moins de 0,15 dB, ou d'un cran de contrôleur. Une piste MIDI joue un appareil extérieur, au clavier comme dans les clips. Horloge MIDI envoyée, avec départ, arrêt et position : sur une vraie sortie son, 99 % des battements partent à moins de 2 ms de ce qui s'entend, et rien ne dérive en dix minutes, même avec une carte son qui va plus vite que l'ordinateur |
 | 45. Interface pour tous | Anglais en plus du français, d'après la langue du système ou au choix : environ 1 450 textes, et les noms des sons fournis. Fenêtre « Préférences » : langue, thème clair ou sombre, taille de 75 à 200 %, raccourcis à changer un par un. Menu « Aide » : neuf pages, des premiers pas aux pannes courantes. Au clavier seul : pistes, clips, notes, frappes, réglages, menus du clic droit et export ; les courbes et la retouche d'une voix restent à la souris. Un test parcourt toutes les fenêtres et refuse un bouton sans nom pour un lecteur d'écran, un autre un mot français resté dans l'interface anglaise |
 | 46. Solidité | Un plugin qui fait planter Rustudio est nommé au lancement suivant et laissé de côté, avec ses réglages ; « Réessayer » le reprend. Le projet est mis à l'abri juste avant de charger un plugin ou d'ouvrir sa fenêtre, et toutes les 5 s sinon. Chaque enregistrement garde la version précédente, comparée piste par piste au projet ouvert. Fichiers déplacés retrouvés par leur nom. Format figé ([FORMAT.md](FORMAT.md)) : des projets écrits par les vraies versions 0.1 à 0.7 s'ouvrent. Essai continu : des gestes au hasard sur la vraie sortie audio, le projet relu et comparé toutes les 30 s ; il a fait corriger deux écarts à la relecture d'un projet, et une sortie son qui ne se rouvrait plus |
+| 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut, ouvert à cet ordinateur seulement et protégé par une clé. 30 commandes : lire le projet, écrire des notes et des rythmes, mixer, automatiser, écouter un extrait avec ses niveaux mesurés, exporter. Trois niveaux de droits, journal, accord demandé pour enregistrer, remplacer un fichier ou sortir du dossier du projet. Les mêmes commandes servent dans un terminal. Par le vrai serveur, un agent simulé compose huit mesures avec batterie, basse et mixage, et une seule annulation rend le projet d'avant. Reste à valider : un vrai agent |
 
 ## À valider avec du vrai matériel
 
@@ -70,6 +71,7 @@
 - l'installateur sur un autre PC Windows, le paquet Debian installé par `apt` sur un vrai
   Linux avec du son, et l'application avec du son et un micro sur un vrai Mac (étape 23) ;
 - un plantage d'un vrai plugin du commerce, puis sa reprise (étape 46) ;
+- un vrai agent, relié par MCP, qui compose à partir d'une phrase (étape 47) ;
 - la mise à jour en un clic, avec les deux versions publiées après la 0.6.0, sous Windows,
   sur un vrai Mac et avec le paquet Debian.
 
@@ -86,7 +88,6 @@ l'intelligence artificielle.
 | Étape | Contenu | Terminé quand |
 |---|---|---|
 | **Version 0.9 : intelligence artificielle** | | |
-| 47. Pilotage par un agent | Serveur MCP intégré, coupé par défaut et ouvert à cet ordinateur seulement : un agent lit le projet (pistes, clips, notes, réglages, niveaux mesurés), le modifie, lance la lecture, écoute un extrait rendu et exporte. Ses gestes s'affichent dans un journal et s'annulent comme les autres ; droits au choix, de la lecture seule à tout le projet. Les mêmes commandes servent en ligne de commande, pour les scripts et les agents sans MCP | Un agent compose huit mesures avec batterie, basse et mixage à partir d'une phrase, et une seule annulation rend le projet d'avant |
 | 48. Génération d'audio par IA | Catalogue de modèles à télécharger depuis le logiciel, avec taille, licence et matériel conseillé, reprise du téléchargement et vérification du fichier ; calcul sur cet ordinateur, processeur ou carte graphique. Boucle, bruitage ou accompagnement tiré d'un texte, au tempo et dans la gamme du projet ; variante ou suite d'un clip choisi. Plusieurs propositions à écouter dans le volet de fichiers avant dépôt. Un agent peut aussi s'en servir | Sans connexion une fois le modèle installé, une boucle demandée par écrit se dépose calée sur le projet, sans coupure de la lecture pendant le calcul |
 | 49. Services de génération en ligne | Connexion aux services payants de musique, de voix et de bruitages (du type Suno, ElevenLabs ou Stable Audio), chacun avec le compte et la clé de la personne. Même fenêtre et mêmes demandes qu'à l'étape 48 : modèle local ou service au choix. Prix estimé et crédits restants quand le service les donne, plafond de dépense par mois, liste des demandes passées ; morceau reçu entier ou en pistes séparées si le service le permet | Un morceau demandé à un service arrive sur la timeline, calé sur le tempo, sans qu'aucune dépense ait eu lieu sans accord |
 | 50. Voix chantée | Piste de chant, dans l'esprit de Vocaloid : paroles posées sous les notes de l'éditeur, une syllabe par note, découpées en sons et corrigeables ; hauteur, vibrato, souffle, force et timbre dessinés sous les notes ; modèles de voix à installer depuis le catalogue de l'étape 48, filtrés par langue et par usage ; chœurs tirés de la gamme du projet. Avec l'IA : paroles proposées sur un thème, chant complet tiré d'un texte et d'une mélodie, interprétation à refaire phrase par phrase, voix enregistrée rechantée par une autre | Une personne qui ne chante pas écrit un couplet et l'entend chanté en français, puis change un mot sans refaire le reste |
@@ -100,11 +101,6 @@ l'intelligence artificielle.
   est à réécrire. Il a une table, un modulateur FM, un filtre, une enveloppe et des
   mouvements fixes : c'est là que Rustudio va plus loin. Les tables sont calculées hors du
   callback, avec une version par octave pour ne pas siffler dans l'aigu.
-- **Étape 47** : l'agent passe par `Project`, comme l'interface, jamais par le moteur : l'annulation
-  et la copie de secours suivent seules. Écraser un fichier, enregistrer du son ou sortir du
-  dossier du projet demande toujours l'accord de la personne. Un texte lu dans un projet ou un nom
-  de fichier reste une donnée : il ne donne aucun droit à l'agent. Elle passe avant l'étape 48, qui
-  s'ajoute à ses commandes.
 - **Étape 48** : elle commence par un choix de modèles, sur la qualité, la taille et la licence : la
   licence d'un modèle peut interdire un usage commercial, et s'affiche avant le téléchargement. Rien ne se
   télécharge sans un clic. Le calcul tourne dans un processus à part, comme l'examen des plugins : il peut
@@ -146,6 +142,16 @@ l'intelligence artificielle.
 
 ## Règles à conserver
 
+- Un agent passe par `Project`, comme l'interface, jamais par le moteur. Ses commandes
+  (`agent/edit.rs`) travaillent sur une copie : refusées, elles n'ont rien changé.
+  `Document::commit_agent` réunit celles d'une même tâche en une étape, séparée des gestes de la
+  personne ; elles attendent qu'elle lâche la souris.
+- Un texte lu dans un projet, un nom de fichier ou un argument d'agent est une donnée : il ne donne
+  aucun droit. Enregistrer, écraser un fichier ou sortir du dossier du projet passe par
+  `Question`, et l'absence de réponse vaut refus. Aucune commande n'ouvre le micro.
+- Le serveur des agents n'écoute que cet ordinateur, exige sa clé et refuse toute page web
+  (en-tête `Origin`). Une nouvelle commande se déclare dans `daw-agent/tools.rs`, avec son droit
+  et la forme de ses arguments, vérifiée avant d'arriver à la fenêtre.
 - Le thread audio n'envoie aucun message MIDI : il date ses tampons dans une file, et
   `midi_out.rs` envoie quand la position s'entend. Un saut de lecture se reconnaît à la
   position, jamais aux dates, que le pilote peut corriger.

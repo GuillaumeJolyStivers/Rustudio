@@ -24,7 +24,7 @@ const run = (program, ...args) =>
 const read = (...path) => readFileSync(join(...path), "utf8").replaceAll("\r", "");
 
 const targets = TARGETS.flatMap((target) => ["--target", target]);
-const tree = run("cargo", "tree", "--locked", "-p", "daw-ui", "-e", "normal", ...targets, "--prefix", "none", "-f", "{p}");
+const tree = run("cargo", "tree", "--locked", "-p", "daw-ui", "-p", "daw-agent", "-e", "normal", ...targets, "--prefix", "none", "-f", "{p}");
 const used = new Set(tree.split("\n").map((line) => line.split(" ").slice(0, 2).join(" ")));
 const metadata = JSON.parse(run("cargo", "metadata", "--locked", "--format-version", "1"));
 const packages = metadata.packages

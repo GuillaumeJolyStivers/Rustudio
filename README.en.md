@@ -31,6 +31,8 @@ CLAP plugins and recording. The interface speaks English and French.
 - **Your way of working**: File, “Preferences…”: language, light or dark theme, interface size and
   every shortcut. Everything can be done with the keyboard, except drawing curves and correcting a
   voice; every button, track and clip has a name for screen readers.
+- **Agents**: File, “Agents…” lets an AI assistant read the project, compose, mix, listen and
+  export. Off until you turn it on; a single undo takes back its whole task.
 - **Recovery**: after a crash, Rustudio offers to pick the project up within a few seconds. A plugin
   that caused it is set aside, with its settings, until you click “Try again”.
 - **Previous versions**: every save keeps the one it replaces. The File menu shows what changed since,
@@ -58,6 +60,33 @@ Settings, “Privacy & Security”.
 When a new version exists, a button says so in the menu bar; one click installs it. Rustudio looks
 for it at most once a day, on GitHub, and sends nothing else. This can be turned off in “Help”,
 “About Rustudio…”.
+
+## Control Rustudio with an agent
+
+In File, “Agents…”, tick “Let an agent control Rustudio”, choose what it can do, then “Copy the
+command”. It is the command of an MCP server, to add to your agent:
+
+| System | Command |
+|---|---|
+| Windows | `"…\Rustudio\rustudio-agent.exe" mcp` |
+| Linux | `rustudio agent mcp` |
+| macOS | `/Applications/Rustudio.app/Contents/MacOS/rustudio agent mcp` |
+
+Rustudio must stay open. The same commands work in a terminal and in scripts; on Windows, replace
+`rustudio agent` with `rustudio-agent`:
+
+```sh
+rustudio agent tools
+rustudio agent call get_project
+rustudio agent call set_project '{"tempo": 92}'
+```
+
+- **Rights**: read and listen, edit the project, or also save and export.
+- **Your agreement** is asked before saving, replacing a file, or leaving the project folder. No
+  answer means no. An agent cannot open the microphone.
+- **Undo**: everything it does for one request counts as one step.
+- **Access**: this computer only, with a key. An online agent passes what it reads of the project
+  on to its own service.
 
 ## Build
 

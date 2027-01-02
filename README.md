@@ -5,7 +5,7 @@
 Un studio audio (DAW) léger et modulaire, écrit en Rust : pistes audio et MIDI,
 mixage, effets, plugins CLAP et enregistrement.
 
-> Projet jeune, en version 0.6. Il est développé et essayé sous Windows 11. Les tests
+> Projet jeune, en version 0.8. Il est développé et essayé sous Windows 11. Les tests
 > automatiques passent aussi sous Linux et macOS. Sur ces deux systèmes, seule l'ouverture
 > de l'application et d'un projet a été essayée.
 
@@ -104,6 +104,9 @@ mixage, effets, plugins CLAP et enregistrement.
   sombre, taille de l'interface, et tous les raccourcis. Tout se fait au clavier, sauf dessiner
   des courbes et retoucher une voix ; chaque bouton, piste et clip porte un nom pour les lecteurs
   d'écran. Le menu « Aide » (F1) montre les premiers pas.
+- **Agents** : Fichier, « Agents… », laisse un assistant par IA lire le projet, composer, mixer,
+  écouter et exporter. Coupé tant que vous ne l'ouvrez pas ; une annulation défait toute sa
+  tâche ([détails](#piloter-rustudio-avec-un-agent)).
 - **Récupération** : après un arrêt brutal, Rustudio propose de reprendre le projet modifié,
   à quelques secondes près. Si un plugin est en cause, il reste de côté, avec ses réglages,
   jusqu'à ce que vous cliquiez sur « Réessayer ».
@@ -145,6 +148,33 @@ gardés.
 
 Rustudio cherche une version une fois par jour au plus, sur GitHub, et n'envoie rien d'autre.
 Cette recherche se coupe dans « Aide », « À propos de Rustudio… ». Elle utilise `curl`.
+
+## Piloter Rustudio avec un agent
+
+Dans Fichier, « Agents… », cochez « Laisser un agent piloter Rustudio », choisissez ce qu'il peut
+faire, puis « Copier la commande ». C'est celle d'un serveur MCP, à ajouter à votre agent :
+
+| Système | Commande |
+|---|---|
+| Windows | `"…\Rustudio\rustudio-agent.exe" mcp` |
+| Linux | `rustudio agent mcp` |
+| macOS | `/Applications/Rustudio.app/Contents/MacOS/rustudio agent mcp` |
+
+Rustudio doit rester ouvert. Les mêmes commandes servent dans un terminal et dans les scripts ;
+sous Windows, remplacer `rustudio agent` par `rustudio-agent` :
+
+```sh
+rustudio agent tools
+rustudio agent call get_project
+rustudio agent call set_project '{"tempo": 92}'
+```
+
+- **Droits** : lire et écouter, modifier le projet, ou aussi enregistrer et exporter.
+- **Votre accord** est demandé pour enregistrer, remplacer un fichier, ou sortir du dossier du
+  projet. Sans réponse, c'est non. Un agent ne peut pas ouvrir le micro.
+- **Annulation** : tout ce qu'il fait pour une demande compte pour une étape.
+- **Accès** : cet ordinateur seulement, avec une clé. Un agent en ligne transmet ce qu'il lit du
+  projet à son propre service.
 
 ## Compiler et lancer
 
@@ -212,6 +242,7 @@ Les principaux. « Aide », « Raccourcis clavier… » les montre tous, et « P
 | `daw-core` | Moteur temps réel : transport, pistes, mixage, effets, synthétiseur. Aucun périphérique |
 | `daw-io` | Entrées et sorties audio, claviers MIDI, décodage, export |
 | `daw-plugins` | Hôte de plugins CLAP |
+| `daw-agent` | Porte d'entrée des agents : protocole MCP, serveur local, ligne de commande |
 | `daw-ui` | Interface et application `rustudio` |
 | `clap-essai` | Plugins de test, non livrés |
 

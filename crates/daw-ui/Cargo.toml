@@ -13,6 +13,7 @@ name = "rustudio"
 path = "src/main.rs"
 
 [dependencies]
+daw-agent.workspace = true
 daw-core.workspace = true
 daw-io.workspace = true
 daw-plugins.workspace = true

@@ -295,6 +295,13 @@ impl PianoRoll {
         self.clip.is_some()
     }
 
+    /// Se ferme si son clip n'existe plus.
+    pub fn check(&mut self, project: &Project) {
+        if self.clip.is_some_and(|clip| project.find(clip).is_none()) {
+            self.close();
+        }
+    }
+
     /// Piste du clip ouvert, si c'est un clip de notes.
     pub fn track(&self, project: &Project) -> Option<usize> {
         let (track, _) = project.find(self.clip?)?;

@@ -1079,7 +1079,7 @@ impl Timeline {
     }
 
     /// Garde sur la même piste ce qui la désigne par son rang, après un changement.
-    fn renumber(&mut self, editing: &mut Option<Strip>, new: impl Fn(usize) -> Option<usize>) {
+    pub fn renumber(&mut self, editing: &mut Option<Strip>, new: impl Fn(usize) -> Option<usize>) {
         let strip = |strip| match strip {
             Strip::Track(track) => new(track).map(Strip::Track),
             other @ (Strip::Bus(_) | Strip::Master) => Some(other),

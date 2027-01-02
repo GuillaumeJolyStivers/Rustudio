@@ -16,6 +16,8 @@ pub struct Document {
     committed: Project,
     undo: Vec<Project>,
     redo: Vec<Project>,
+    /// La dernière étape est le travail d'un agent, que ses gestes suivants prolongent.
+    joined: bool,
 }
 
 impl Document {
@@ -87,6 +89,31 @@ impl Document {
     /// changé depuis le dernier appel forme une seule étape d'annulation.
     /// Renvoie les noms des pistes que ces changements dégèlent.
     pub fn commit(&mut self) -> Vec<String> {
+        self.record(false)
+    }
+
+    /// Comme [`Self::commit`], pour le geste d'un agent : ceux d'une même tâche ne font
+    /// qu'une étape, tant que la personne ne change rien entre eux.
+    pub fn commit_agent(&mut self) -> Vec<String> {
+        self.record(true)
+    }
+
+    /// Le prochain geste d'un agent commence une nouvelle étape.
+    pub fn end_task(&mut self) {
+        self.joined = false;
+    }
+
+    /// Vrai si annuler ne défait que le travail d'un agent.
+    pub fn ends_with_agent(&self) -> bool {
+        self.joined && self.project == self.committed
+    }
+
+    /// Vrai si un geste de la personne attend encore d'entrer dans l'historique.
+    pub fn is_changing(&self) -> bool {
+        self.project != self.committed
+    }
+
+    fn record(&mut self, agent: bool) -> Vec<String> {
         if self.project == self.committed {
             return Vec::new();
         }
@@ -97,11 +124,16 @@ impl Document {
         }
         let thawed = self.project.thaw_changed(&self.committed);
         let previous = std::mem::replace(&mut self.committed, self.project.clone());
+        let prolonged = agent && self.joined;
+        self.joined = agent;
+        self.redo.clear();
+        if prolonged {
+            return thawed;
+        }
         self.undo.push(previous);
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
-        self.redo.clear();
         thawed
     }
 
@@ -115,6 +147,7 @@ impl Document {
 
     pub fn undo(&mut self) {
         self.commit();
+        self.joined = false;
         if let Some(mut previous) = self.undo.pop() {
             previous.copy_folds(&self.project);
             self.redo
@@ -125,6 +158,7 @@ impl Document {
 
     pub fn redo(&mut self) {
         self.commit();
+        self.joined = false;
         if let Some(mut next) = self.redo.pop() {
             next.copy_folds(&self.project);
             self.undo.push(std::mem::replace(&mut self.committed, next));
@@ -162,6 +196,40 @@ mod tests {
         document.project.tempo = 60.0;
         document.commit();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn the_work_of_an_agent_is_one_step_apart_from_the_person() {
+        let mut document = Document::default();
+        document.project.tempo = 100.0;
+        document.commit();
+        for tempo in [101.0, 102.0, 103.0] {
+            document.project.tempo = tempo;
+            document.commit_agent();
+            // Une image où la personne ne fait rien.
+            document.commit();
+        }
+        assert!(document.ends_with_agent());
+        document.undo();
+        assert_eq!(document.project.tempo, 100.0);
+        document.redo();
+        assert_eq!(document.project.tempo, 103.0);
+
+        // Après une annulation, un geste de la personne ou une nouvelle tâche : une autre étape.
+        document.project.tempo = 104.0;
+        document.commit_agent();
+        document.project.tempo = 105.0;
+        document.commit();
+        assert!(!document.ends_with_agent());
+        document.project.tempo = 106.0;
+        document.commit_agent();
+        document.end_task();
+        document.project.tempo = 107.0;
+        document.commit_agent();
+        for tempo in [106.0, 105.0, 104.0, 103.0, 100.0, 120.0] {
+            document.undo();
+            assert_eq!(document.project.tempo, tempo);
+        }
     }
 
     #[test]

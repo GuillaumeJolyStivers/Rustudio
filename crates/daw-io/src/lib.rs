@@ -30,7 +30,8 @@ pub use calibrate::measure_latency;
 pub use conductor::{ExternalPart, Score};
 pub use devices::{AudioChoice, DeviceEntry, DeviceRef, Devices, InputChannels, list_devices};
 pub use export::{
-    Encoding, ExportError, ExportJob, ExportProgress, Exported, KBPS, bounce_wav, export,
+    Encoding, ExportError, ExportJob, ExportProgress, Exported, Heard, KBPS, bounce_wav, export,
+    listen,
 };
 pub use input::AudioInput;
 pub use loader::{Excerpt, LoadError, Observer, load_clip, load_excerpt, load_shaped};

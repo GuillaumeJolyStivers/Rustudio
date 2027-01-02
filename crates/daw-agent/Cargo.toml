@@ -1,0 +1,23 @@
+[package]
+name = "daw-agent"
+description = "Porte d'entrée des agents : protocole MCP, serveur local et ligne de commande."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Sous Windows, Rustudio n'a pas de console : ce petit programme en a une. Ailleurs,
+# `rustudio agent` fait la même chose.
+[[bin]]
+name = "rustudio-agent"
+path = "src/main.rs"
+
+[dependencies]
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

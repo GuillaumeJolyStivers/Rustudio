@@ -16,6 +16,9 @@ use crate::compressed::{Aac, Compressor, Mp3, Opus, Vorbis, usual_rate};
 use crate::flac::FlacWriter;
 use crate::loader::{LoadError, resample};
 
+mod listen;
+pub use listen::{Heard, listen};
+
 /// Crête vraie à ne pas dépasser.
 const CEILING_DB: f32 = -1.0;
 /// Écart accepté avec le niveau visé.

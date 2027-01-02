@@ -12,6 +12,8 @@ use std::time::Duration;
 const PROGRAM: &str = "rustudio";
 /// L'ancienne version, le temps qu'elle se ferme.
 const OLD: &str = "rustudio-ancien";
+/// Programme de liaison des agents, livré à côté sous Windows. Un agent le garde ouvert.
+const COMPANION: &str = "rustudio-agent.exe";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -75,6 +77,20 @@ fn run(command: &mut Command) -> Result<(), String> {
 
 fn told(what: &str) -> impl Fn(std::io::Error) -> String {
     move |error| format!("{what} : {error}")
+}
+
+/// Remet chaque programme écarté, même si l'un d'eux ne revient pas.
+fn put_back(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let mut result = Ok(());
+    for (place, old) in moved {
+        remove(place);
+        let back = std::fs::rename(old, place).map_err(told(tr!(
+            "L'ancienne version n'a pas pu revenir",
+            "The old version could not be put back"
+        )));
+        result = result.and(back);
+    }
+    result
 }
 
 impl Installation {
@@ -148,11 +164,30 @@ impl Installation {
 
     /// Écarte l'ancienne version pendant `install`, et la remet si la nouvelle n'arrive pas.
     fn swap(&self, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-        let old = self.free_name()?;
-        std::fs::rename(&self.place, &old).map_err(told(tr!(
-            "Rustudio ne peut pas s'écarter",
-            "Rustudio cannot move out of the way"
-        )))?;
+        let mut moved = Vec::new();
+        let companion = self.folder().join(COMPANION);
+        let companion = (self.kind == Kind::Windows && companion.exists()).then_some(companion);
+        let programs = [(Some(self.place.clone()), OLD.to_owned())];
+        let programs = programs
+            .into_iter()
+            .chain([(companion, format!("{OLD}-agent"))]);
+        for (place, stem) in programs {
+            let Some(place) = place else { continue };
+            let gone = self.free_name(&stem).and_then(|old| {
+                let renamed = std::fs::rename(&place, &old).map_err(told(tr!(
+                    "Rustudio ne peut pas s'écarter",
+                    "Rustudio cannot move out of the way"
+                )));
+                renamed.map(|()| old)
+            });
+            match gone {
+                Ok(old) => moved.push((place, old)),
+                Err(error) => {
+                    put_back(&moved)?;
+                    return Err(error);
+                }
+            }
+        }
         let installed = install().and_then(|()| {
             let arrived = self.place.exists();
             arrived.then_some(()).ok_or_else(|| {
@@ -164,11 +199,7 @@ impl Installation {
             })
         });
         if installed.is_err() {
-            remove(&self.place);
-            std::fs::rename(&old, &self.place).map_err(told(tr!(
-                "L'ancienne version n'a pas pu revenir",
-                "The old version could not be put back"
-            )))?;
+            put_back(&moved)?;
         }
         installed
     }
@@ -177,10 +208,10 @@ impl Installation {
         self.place.parent().unwrap_or(Path::new(""))
     }
 
-    fn free_name(&self) -> Result<PathBuf, String> {
+    fn free_name(&self, stem: &str) -> Result<PathBuf, String> {
         let extension = self.place.extension().unwrap_or_default();
         let names = (1..100).map(|number| {
-            let name = self.folder().join(format!("{OLD}-{number}"));
+            let name = self.folder().join(format!("{stem}-{number}"));
             name.with_extension(extension)
         });
         // Une version précédente encore ouverte garde son nom.
@@ -424,9 +455,22 @@ mod tests {
         assert_eq!(read(&place), "ancien");
         assert!(copy.leftovers().is_empty());
 
-        copy.swap(|| std::fs::write(&place, "nouveau").map_err(told("")))
-            .unwrap();
-        assert_eq!(copy.leftovers().len(), 1);
+        // Le programme des agents suit, et revient avec l'autre.
+        let agent = folder.write(COMPANION, "ancien");
+        assert!(copy.swap(|| Ok(())).is_err());
+        assert_eq!(
+            (read(&agent), copy.leftovers().len()),
+            ("ancien".to_owned(), 0)
+        );
+
+        copy.swap(|| {
+            assert!(!agent.exists());
+            std::fs::write(&agent, "nouveau").unwrap();
+            std::fs::write(&place, "nouveau").map_err(told(""))
+        })
+        .unwrap();
+        assert_eq!(read(&agent), "nouveau");
+        assert_eq!(copy.leftovers().len(), 2);
         copy.clean();
         assert!(copy.leftovers().is_empty());
         assert_eq!(read(&place), "nouveau");

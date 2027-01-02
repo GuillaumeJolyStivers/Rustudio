@@ -9,6 +9,7 @@ use daw_plugins::PluginKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::agent::AgentChoice;
 use crate::export::ExportChoice;
 use crate::preferences::Look;
 use crate::project::write_atomic;
@@ -49,6 +50,9 @@ pub struct Settings {
     /// Raccourcis changés.
     #[serde(default)]
     pub shortcuts: Changes,
+    /// Ce que les agents peuvent faire.
+    #[serde(default)]
+    pub agent: AgentChoice,
     /// Sorties MIDI qui reçoivent l'horloge.
     #[serde(default)]
     pub midi_clocks: Vec<String>,
@@ -154,6 +158,11 @@ pub fn sound_folder() -> Option<PathBuf> {
 /// Copies de secours des projets ouverts.
 pub fn recovery_folder() -> Option<PathBuf> {
     Some(folder()?.join("Secours"))
+}
+
+/// Où les agents trouvent Rustudio, et leur clé.
+pub fn agent_file() -> Option<PathBuf> {
+    Some(folder()?.join("agent.json"))
 }
 
 /// Nouvelle version en cours de téléchargement.

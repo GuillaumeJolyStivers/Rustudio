@@ -7,6 +7,9 @@ use daw_core::lang::{self, Language};
 use eframe::egui::accesskit::{Action as Reach, Node, NodeId, Role};
 use eframe::egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
 
+use daw_agent::tools::{self, Right};
+use serde_json::{Value, json};
+
 use super::*;
 use crate::preferences::Look;
 use crate::snapshot::Snapshot;
@@ -129,6 +132,54 @@ impl Trial {
             vec![event(false), Event::ModifiersChanged(Modifiers::NONE)],
             None,
         );
+    }
+
+    /// Ouvre l'accès aux agents, avec un fichier de liaison propre à cet essai.
+    fn let_agents_in(&mut self, right: Right) {
+        let folder = crate::settings::recovery_folder().unwrap();
+        let file = folder.join(format!("{:?}.json", std::thread::current().id()));
+        self.app.settings.agent = crate::agent::AgentChoice {
+            enabled: true,
+            right,
+        };
+        let ctx = self.ctx.clone();
+        self.app.agent.apply(&ctx, Some(file), true, false);
+        assert!(self.app.agent.is_on());
+    }
+
+    /// Lance une commande comme un agent, par le vrai serveur.
+    fn start_agent(&self, tool: &str, arguments: Value) -> Receiver<Value> {
+        let link = self.app.agent.link();
+        let call = daw_agent::Call {
+            tool: tool.to_owned(),
+            arguments: arguments.as_object().unwrap().clone(),
+            client: "Essai".to_owned(),
+        };
+        let (sender, result) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(daw_agent::forward(&link, call, |_| {}));
+        });
+        result
+    }
+
+    /// Laisse vivre la fenêtre jusqu'à la réponse.
+    fn finish_agent(&mut self, result: &Receiver<Value>) -> Result<Value, String> {
+        for _ in 0..4_000 {
+            self.frame(Vec::new(), None);
+            if let Ok(result) = result.try_recv() {
+                if result["isError"] == true {
+                    return Err(result["content"][0]["text"].as_str().unwrap().to_owned());
+                }
+                return Ok(result["structuredContent"].clone());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("pas de réponse");
+    }
+
+    fn agent(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+        let result = self.start_agent(tool, arguments);
+        self.finish_agent(&result)
     }
 
     fn name_of(&self, node: &Node) -> String {
@@ -257,6 +308,8 @@ fn visit(mut look: impl FnMut(&Trial, &str)) {
     trial.app.run(&ctx, Action::CreateSound, 0.0);
     stop(&mut trial, "createur");
     trial.app.creator = Creator::new(None);
+    trial.let_agents_in(Right::Whole);
+    trial.agent("add_bus", json!({"name": "Echo"})).unwrap();
     for (place, action) in [
         ("export", Action::Export),
         ("midi", Action::MidiDevices),
@@ -265,6 +318,7 @@ fn visit(mut look: impl FnMut(&Trial, &str)) {
         ("preferences", Action::Preferences),
         ("aide", Action::FirstSteps),
         ("raccourcis", Action::ListShortcuts),
+        ("agents", Action::Agents),
         ("fichiers", Action::ToggleBrowser),
     ] {
         trial.app.run(&ctx, action, 0.0);
@@ -275,6 +329,7 @@ fn visit(mut look: impl FnMut(&Trial, &str)) {
         trial.app.templates.open = false;
         trial.app.preferences.open = false;
         trial.app.help.open = false;
+        trial.app.agent.open = false;
     }
     past(&mut trial);
     for (place, action) in [
@@ -857,4 +912,365 @@ fn endurance() {
     }
     drop(trial);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_agent_composes_eight_bars_that_one_undo_takes_back() {
+    let mut trial = Trial::new();
+    crowd(&mut trial);
+    trial.frame(Vec::new(), None);
+    let before = trial.app.document.project.clone();
+    let tracks = before.tracks.len() as u64;
+    trial.let_agents_in(Right::Edit);
+
+    let seen = trial.agent("get_project", json!({})).unwrap();
+    assert_eq!(seen["tracks"].as_array().unwrap().len() as u64, tracks);
+    let title = json!({"title": "Huit mesures"});
+    trial.agent("begin_task", title).unwrap();
+    let settings = json!({"tempo": 92, "scale": {"root": 9, "mode": "Minor"}});
+    trial.agent("set_project", settings).unwrap();
+
+    let drums = json!({"kind": "drums", "name": "Batterie"});
+    let drums = trial.agent("add_track", drums).unwrap()["track"].clone();
+    assert_eq!(drums, tracks + 1);
+    let beat = json!({"track": drums, "start": 0, "length": 32, "swing": 0.1, "lines": [
+        {"sound": "kick", "steps": "X..x|..x.|X...|...x"},
+        {"sound": "snare", "steps": "....|X...|....|X..o"},
+        {"sound": "closed_hat", "steps": "x.x.|x.x.|x.x.|x.xx"}]});
+    let beat = trial.agent("write_drums", beat).unwrap();
+    assert_eq!(beat["length"], 32.0);
+    // Par mesure : 5 grosses caisses, 3 caisses claires et 9 charlestons.
+    assert_eq!(beat["notes"], 8 * 17);
+
+    let sounds = trial.agent("list_sounds", json!({})).unwrap();
+    let sound = sounds["families"][0]["sounds"][0].clone();
+    let bass = json!({"kind": "notes", "name": "Basse", "sound": sound});
+    let bass = trial.agent("add_track", bass).unwrap()["track"].clone();
+    let notes: Vec<Value> = (0..8)
+        .flat_map(|bar| {
+            let pitch = [33, 33, 29, 31][bar % 4];
+            [0.0, 1.5, 3.0]
+                .map(|at| json!({"pitch": pitch, "start": bar as f64 * 4.0 + at, "length": 1.0}))
+        })
+        .collect();
+    let line = json!({"track": bass, "start": 0, "length": 32, "notes": notes});
+    let line = trial.agent("write_notes", line).unwrap();
+    assert_eq!(
+        (&line["notes"], &line["length"]),
+        (&json!(24), &json!(32.0))
+    );
+    assert_eq!(line["notes_outside_the_clip"], 0);
+    let read = trial
+        .agent("get_clip", json!({"clip": line["clip"]}))
+        .unwrap();
+    assert_eq!(read["notes"][4]["start"], 5.5);
+
+    let bus = trial.agent("add_bus", json!({"name": "Salle"})).unwrap()["bus"].clone();
+    let room = json!({"bus": bus, "effects": {"reverb": {"enabled": true, "mix": 1}}});
+    trial.agent("set_effects", room).unwrap();
+    let sends = json!([{"bus": bus, "volume_db": -14}]);
+    let mix = json!({"track": drums, "volume_db": -3, "sends": sends});
+    trial.agent("set_track", mix).unwrap();
+    // La grosse caisse écarte la basse.
+    let pump = json!({"enabled": true, "threshold_db": -30, "ratio": 4, "key": drums});
+    let pump = json!({"track": bass, "effects": {"compressor": pump}});
+    let kept = trial.agent("set_effects", pump).unwrap();
+    assert_eq!(kept["effects"]["compressor"]["key"], drums);
+
+    let both = json!({"from": 0, "to": 16, "tracks": [drums, bass], "audio": true});
+    let heard = trial.agent("listen", both).unwrap();
+    assert!(heard["loudness_lufs"].as_f64().unwrap() > -40.0, "{heard}");
+    assert!(heard["energy_percent"]["bass"].as_f64().unwrap() > 20.0);
+    let nothing = json!({"from": 0, "to": 4, "tracks": []});
+    assert_eq!(trial.agent("listen", nothing).unwrap()["silent"], true);
+
+    let composed = trial.app.document.project.clone();
+    assert!(composed != before && trial.app.document.ends_with_agent());
+    let told = trial.app.agent.told();
+    assert!(
+        told.iter().any(|line| line.contains("Batterie")),
+        "{told:?}"
+    );
+    assert!(told.iter().any(|line| line.contains("Huit mesures")));
+
+    // La personne annule une fois, au clavier.
+    trial.press(Key::Z, CTRL);
+    trial.frame(Vec::new(), None);
+    assert_eq!(trial.app.document.project, before);
+    let ctx = trial.ctx.clone();
+    trial.app.run(&ctx, Action::Redo, 0.0);
+    assert_eq!(trial.app.document.project, composed);
+}
+
+/// Un projet enregistré et un son, dans un dossier à soi.
+fn studio(name: &str) -> (Trial, PathBuf) {
+    let folder = std::env::temp_dir().join(format!("rustudio-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("Projet")).unwrap();
+    let mut trial = Trial::new();
+    trial.app.document.project.add_track();
+    trial.frame(Vec::new(), None);
+    let path = folder.join("Projet").join("Chanson.rustudio");
+    trial.app.document.save(path).unwrap();
+    for place in ["dehors.wav", "Projet/dedans.wav"] {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(folder.join(place), spec).unwrap();
+        for frame in 0..48_000 {
+            writer.write_sample((frame % 100) as i16 * 50).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+    (trial, folder)
+}
+
+#[test]
+fn an_agent_never_does_more_than_allowed() {
+    let (mut trial, folder) = studio("droits");
+    let before = trial.app.document.project.clone();
+    trial.let_agents_in(Right::Read);
+    for tool in tools::ALL.iter().filter(|tool| tool.right > Right::Read) {
+        let result = trial.start_agent(tool.name, json!({}));
+        assert!(trial.finish_agent(&result).is_err(), "{}", tool.name);
+    }
+    let add = json!({"kind": "notes"});
+    let refused = trial.agent("add_track", add.clone()).unwrap_err();
+    assert!(refused.contains("only allows"), "{refused}");
+    assert_eq!(trial.app.document.project, before);
+
+    trial.app.settings.agent.right = Right::Edit;
+    assert!(trial.agent("add_track", add).is_ok());
+    assert!(
+        trial
+            .agent("save", json!({}))
+            .unwrap_err()
+            .contains("only allows")
+    );
+    // Coupé, plus personne ne répond.
+    let link = trial.app.agent.link();
+    trial.app.agent.stop();
+    let call = daw_agent::Call {
+        tool: "get_project".to_owned(),
+        arguments: Default::default(),
+        client: String::new(),
+    };
+    assert_eq!(daw_agent::forward(&link, call, |_| {})["isError"], true);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_person_decides_about_files() {
+    let (mut trial, folder) = studio("accord");
+    trial.let_agents_in(Right::Whole);
+    let path = trial.app.document.path().unwrap().to_owned();
+    let saved = std::fs::read(&path).unwrap();
+    trial.agent("set_project", json!({"tempo": 77})).unwrap();
+
+    for (answer, done) in [("Refuser", false), ("Autoriser", true)] {
+        let result = trial.start_agent("save", json!({}));
+        trial.wait(|app| app.agent.question.is_some());
+        trial.settle("question-agent");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        trial.click(answer);
+        assert_eq!(trial.finish_agent(&result).is_ok(), done);
+        assert_eq!(std::fs::read(&path).unwrap() != saved, done);
+    }
+
+    // Dans le dossier du projet, sans question ; ailleurs, avec.
+    let inside = json!({"track": 1, "path": "dedans.wav", "start": 4});
+    let placed = trial.agent("add_audio", inside).unwrap();
+    assert!((placed["length"].as_f64().unwrap() - 77.0 / 60.0).abs() < 1.0e-3);
+    let outside = folder.join("dehors.wav");
+    let outside = json!({"track": 1, "path": outside.to_str(), "start": 8});
+    let result = trial.start_agent("add_audio", outside);
+    trial.wait(|app| app.agent.question.is_some());
+    assert_eq!(trial.app.document.project.tracks[0].clips.len(), 1);
+    trial.frame(Vec::new(), None);
+    trial.click("Autoriser");
+    trial.finish_agent(&result).unwrap();
+    assert_eq!(trial.app.document.project.tracks[0].clips.len(), 2);
+
+    for odd in [
+        "../dehors.wav",
+        "//serveur/partage/a.wav",
+        "\\/serveur/partage/a.wav",
+        "C:dedans.wav",
+        "notes.txt",
+        "absent.wav",
+        "",
+    ] {
+        let given = json!({"track": 1, "path": odd, "start": 0});
+        assert!(trial.agent("add_audio", given).is_err(), "{odd}");
+        assert!(trial.app.agent.question.is_none(), "{odd}");
+    }
+    drop(trial);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn an_agent_waits_for_the_hand_of_the_person() {
+    let mut trial = Trial::new();
+    trial.let_agents_in(Right::Edit);
+    let button = |pressed| Event::PointerButton {
+        pos: pos2(700.0, 500.0),
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    trial.frame(
+        vec![Event::PointerMoved(pos2(700.0, 500.0)), button(true)],
+        None,
+    );
+    let result = trial.start_agent("add_track", json!({"kind": "notes"}));
+    trial.wait(|app| !app.agent.queue.is_empty());
+    for _ in 0..5 {
+        trial.frame(Vec::new(), None);
+    }
+    assert!(trial.app.document.project.tracks.is_empty());
+    // Lire n'attend pas.
+    trial.agent("get_project", json!({})).unwrap();
+    trial.frame(vec![button(false)], None);
+    trial.finish_agent(&result).unwrap();
+    assert_eq!(trial.app.document.project.tracks.len(), 1);
+
+    // Un geste de la personne sépare deux travaux.
+    trial.app.document.project.master_db = -2.0;
+    trial.frame(Vec::new(), None);
+    assert!(trial.agent("undo", json!({})).is_err());
+    trial.agent("add_bus", json!({"name": "A"})).unwrap();
+    trial.agent("undo", json!({})).unwrap();
+    let project = &trial.app.document.project;
+    assert_eq!((project.buses.len(), project.master_db), (0, -2.0));
+    assert!(trial.agent("undo", json!({})).is_err());
+}
+
+#[test]
+fn an_agent_works_while_the_window_is_minimized() {
+    let mut trial = Trial::new();
+    trial.let_agents_in(Right::Edit);
+    let result = trial.start_agent("add_track", json!({"kind": "drums"}));
+    let mut frame = eframe::Frame::_new_kittest();
+    let ctx = trial.ctx.clone();
+    for _ in 0..1_000 {
+        // Sans dessin, seule `logic` est appelée.
+        eframe::App::logic(&mut trial.app, &ctx, &mut frame);
+        if let Ok(result) = result.try_recv() {
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(trial.app.document.project.tracks.len(), 1);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("pas de réponse");
+}
+
+/// Chaque commande annoncée existe, et une commande refusée ne change rien.
+#[test]
+fn every_command_is_known_and_wrong_ones_change_nothing() {
+    let mut trial = Trial::new();
+    crowd(&mut trial);
+    trial.let_agents_in(Right::Edit);
+    trial.frame(Vec::new(), None);
+    let before = trial.app.document.project.clone();
+    let wrong = [
+        ("set_track", json!({"track": 99})),
+        (
+            "set_track",
+            json!({"track": 1, "name": "Autre", "output": 9}),
+        ),
+        ("set_track", json!({"track": 1, "sound": "Inconnu"})),
+        ("get_track", json!({"track": 1, "master": true})),
+        ("get_clip", json!({"clip": 9_999})),
+        ("set_project", json!({"tempo": 90, "signature": "4/5"})),
+        ("set_project", json!({"tempo": 100_000})),
+        (
+            "set_effects",
+            json!({"track": 1, "effects": {"reverb": {"size": 1}}}),
+        ),
+        ("set_effects", json!({"track": 1, "effects": {"reverb": 3}})),
+        (
+            "set_effects",
+            json!({"track": 1, "effects": {"compressor": {"key": 1}}}),
+        ),
+        (
+            "set_effects",
+            json!({"track": 1, "effects": {"eq": {"bands": []}}}),
+        ),
+        (
+            "write_notes",
+            json!({"track": 2, "start": 1e300, "notes": []}),
+        ),
+        (
+            "write_drums",
+            json!({"track": 1, "start": 0, "lines": [{"sound": "kick", "steps": "x"}]}),
+        ),
+        ("delete_clips", json!({"clips": [9_999]})),
+        ("move_track", json!({"track": 1, "before": 99})),
+        ("split_clip", json!({"clip": 9_999, "at": 1})),
+    ];
+    for (tool, arguments) in wrong {
+        let error = trial.agent(tool, arguments.clone());
+        let error = error.expect_err(&format!("{tool} {arguments}"));
+        assert!(!error.contains("unknown command"), "{error}");
+        assert_eq!(trial.app.document.project, before, "{tool} {arguments}");
+    }
+    for mode in crate::harmony::Mode::ALL {
+        let scale = json!({"scale": {"root": 2, "mode": mode}});
+        trial.agent("set_project", scale).unwrap();
+    }
+
+    // Une copie, un déplacement, une coupe, une courbe : relus tels qu'écrits.
+    let added = trial.agent("add_track", json!({"kind": "notes"})).unwrap()["track"].clone();
+    let note = json!({"pitch": 60, "start": 0, "length": 2});
+    let clip = json!({"track": added, "start": 2, "length": 4, "notes": [note]});
+    let clip = trial.agent("write_notes", clip).unwrap()["clip"].clone();
+    let copies = json!({"clip": clip, "start": 8, "times": 3});
+    let copies = trial.agent("copy_clip", copies).unwrap();
+    assert_eq!(
+        (copies["clips"].as_array().unwrap().len(), &copies["end"]),
+        (3, &json!(20.0))
+    );
+    trial
+        .agent("set_clip", json!({"clip": clip, "start": 0, "length": 3}))
+        .unwrap();
+    trial
+        .agent("split_clip", json!({"clip": clip, "at": 1}))
+        .unwrap();
+    let points = json!([{"at": 8, "value": -20}, {"at": 0, "value": 0}]);
+    let curve = json!({"track": added, "target": "volume", "points": points});
+    trial.agent("set_automation", curve).unwrap();
+    let arp = json!({"track": added, "arpeggiator": {"enabled": true}});
+    trial.agent("set_instrument", arp).unwrap();
+    let seen = trial.agent("get_track", json!({"track": added})).unwrap();
+    let starts: Vec<_> = seen["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["start"].clone())
+        .collect();
+    assert_eq!(starts, [0.0, 1.0, 8.0, 12.0, 16.0]);
+    assert_eq!(
+        seen["automation"][0]["points"][1],
+        json!({"at": 8.0, "value": -20.0})
+    );
+    assert_eq!(seen["arpeggiator"]["enabled"], true);
+
+    let moved = trial
+        .agent("move_track", json!({"track": added, "before": 1}))
+        .unwrap();
+    assert_eq!(moved["track"], 1);
+    trial.agent("delete_track", json!({"track": 1})).unwrap();
+    let names = |project: &Project| -> Vec<_> {
+        project
+            .tracks
+            .iter()
+            .map(|track| track.name.clone())
+            .collect()
+    };
+    assert_eq!(names(&trial.app.document.project), names(&before));
+    trial.agent("undo", json!({})).unwrap();
+    assert_eq!(trial.app.document.project, before);
 }

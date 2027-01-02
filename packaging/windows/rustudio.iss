@@ -39,6 +39,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "..\..\target\release\rustudio.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\rustudio-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 Source: "..\LICENCES-TIERCES.txt"; DestDir: "{app}"
 

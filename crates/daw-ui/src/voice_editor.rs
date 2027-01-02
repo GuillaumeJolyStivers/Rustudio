@@ -120,6 +120,13 @@ impl VoiceEditor {
         self.clip.is_some()
     }
 
+    /// Se ferme si son clip n'existe plus.
+    pub fn check(&mut self, project: &Project) {
+        if self.clip.is_some_and(|clip| project.find(clip).is_none()) {
+            self.close();
+        }
+    }
+
     /// Vrai si supprimer et tout choisir visent les notes de la voix.
     pub fn is_active(&self) -> bool {
         self.active && self.is_open()

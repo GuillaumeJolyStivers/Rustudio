@@ -11,7 +11,7 @@ $places = @(
 $inno = $places | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $inno) { throw 'Inno Setup 6 est introuvable : https://jrsoftware.org/isdl.php' }
 
-cargo build --release --locked -p daw-ui
+cargo build --release --locked -p daw-ui -p daw-agent
 if ($LASTEXITCODE -ne 0) { throw 'La compilation a échoué.' }
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 & $inno /Q "/DAppVersion=$version" packaging\windows\rustudio.iss

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod analyzer;
 mod app;
 mod arpeggiator;
@@ -92,6 +93,14 @@ fn main() -> eframe::Result {
     // Second processus chargé d'examiner un plugin, qui peut planter.
     if daw_plugins::probe_main(std::env::args_os()) {
         return Ok(());
+    }
+    // `rustudio agent …` : ligne de commande des agents. Sous Windows, qui ne donne pas de
+    // console à ce programme, `rustudio-agent` la remplace.
+    let mut arguments = std::env::args_os().skip(1);
+    if arguments.next().is_some_and(|first| first == "agent") {
+        let arguments = arguments.map(|argument| argument.to_string_lossy().into_owned());
+        let done = daw_agent::command_line(arguments.collect());
+        std::process::exit(i32::from(!done));
     }
     // `rustudio a.wav b.mp3` crée une piste par fichier ; un fichier `.rustudio`
     // est ouvert comme projet.

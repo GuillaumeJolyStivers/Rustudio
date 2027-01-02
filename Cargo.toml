@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/clap-essai", "crates/daw-core", "crates/daw-io", "crates/daw-plugins", "crates/daw-ui"]
+members = ["crates/clap-essai", "crates/daw-agent", "crates/daw-core", "crates/daw-io", "crates/daw-plugins", "crates/daw-ui"]
 default-members = ["crates/daw-ui"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ repository = "https://github.com/GuillaumeJolyStivers/Rustudio"
 publish = false
 
 [workspace.dependencies]
+daw-agent = { path = "crates/daw-agent" }
 daw-core = { path = "crates/daw-core" }
 daw-io = { path = "crates/daw-io" }
 daw-plugins = { path = "crates/daw-plugins" }
@@ -42,6 +43,8 @@ rfd = "0.18.0"
 # Interface binaire des plugins CLAP, et chargement de bibliothèques.
 clap-sys = "0.6.0"
 libloading = "0.8.9"
+# Clé d'accès des agents. Déjà là pour d'autres composants.
+getrandom = "0.4.4"
 windows-sys = "0.61.2"
 # Fenêtres des plugins sous Linux et macOS, déjà présents dans les dépendances d'eframe.
 libc = "0.2"

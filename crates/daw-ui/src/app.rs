@@ -2,6 +2,7 @@ use daw_core::{tr, trf};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -20,10 +21,12 @@ use eframe::egui::{
     ViewportCommand, Window, vec2,
 };
 
+mod agent;
 mod midi;
 #[cfg(test)]
 mod trial;
 
+use crate::agent::Agent;
 use crate::analyzer::{self, Analyzer, Compared};
 use crate::audio_panel::AudioPanel;
 use crate::audition;
@@ -248,6 +251,7 @@ enum Action {
     Collect,
     Versions,
     MissingFiles,
+    Agents,
     AddMarker,
     PreviousMarker,
     NextMarker,
@@ -307,6 +311,7 @@ impl Action {
             self,
             Self::ToggleMetronome
                 | Self::Preferences
+                | Self::Agents
                 | Self::FirstSteps
                 | Self::ListShortcuts
                 | Self::Key(
@@ -417,6 +422,9 @@ pub struct App {
     blamed: Option<String>,
     versions: Versions,
     missing: Missing,
+    agent: Agent,
+    /// La fenêtre a été dessinée depuis le dernier appel de `logic`.
+    drawn: bool,
     /// Fichiers passés en argument, qui attendent la réponse.
     waiting: Vec<PathBuf>,
     quitting: bool,
@@ -433,6 +441,7 @@ impl App {
         app.plugins.start(ctx, &app.settings);
         app.updates.clean();
         app.updates.start(ctx, &app.settings.updates);
+        app.apply_agents(ctx, false);
         if let Some(folder) = recovery_folder() {
             app.guard(&folder);
         }
@@ -516,6 +525,8 @@ impl App {
             blamed: None,
             versions: Versions::default(),
             missing: Missing::default(),
+            agent: Agent::default(),
+            drawn: true,
             quitting: false,
             relaunch: false,
             title: String::new(),
@@ -1114,6 +1125,7 @@ impl App {
         self.send([Command::Pause, Command::Seek(0)]);
         self.resume = None;
         self.document = document;
+        self.agent.forget();
         self.plugins.close_windows();
         self.plugins.relocate(&mut self.document.project);
         self.imports.clear();
@@ -2600,6 +2612,7 @@ impl App {
         let rate = (self.session.as_ref()).map(|session| session.engine.sample_rate());
         if let Some(result) = export.update(ctx, &self.media, &mut self.plugins, rate) {
             self.export = None;
+            self.agent.exported = Some(result.clone());
             self.notice = Some(match result {
                 Ok(text) => Notice::Info(text),
                 Err(error) => Notice::Error(error),
@@ -2727,6 +2740,7 @@ impl App {
             Action::ToggleMetronome => self.metronome = !self.metronome,
             Action::ToggleWriting => self.writer.enabled = !self.writer.enabled,
             Action::MidiDevices => self.midi_panel.open = !self.midi_panel.open,
+            Action::Agents => self.agent.open = !self.agent.open,
             Action::ToggleBrowser => self.browser.open = !self.browser.open,
             Action::Quantize => {
                 let (map, step) = (project.tempo_map(), self.piano.step());
@@ -2992,6 +3006,7 @@ impl App {
                 Action::Tuner,
             );
             ui.separator();
+            item(ui, true, tr!("Agents…", "Agents…"), Action::Agents);
             item(
                 ui,
                 true,
@@ -3621,6 +3636,21 @@ impl App {
                 ui.spinner();
                 ui.label(tr!("Recherche des plugins", "Looking for plugins"));
             }
+            if self.agent.is_on() {
+                let client = self.agent.client();
+                let text = if client.is_empty() {
+                    tr!("Agents : accès ouvert", "Agents: access on").to_owned()
+                } else {
+                    trf!("Agent : {client}", "Agent: {client}")
+                };
+                let hint = tr!(
+                    "Un agent peut piloter Rustudio. Son journal, et le réglage pour couper l'accès",
+                    "An agent can control Rustudio. Its journal, and the setting to turn access off"
+                );
+                if ui.button(text).on_hover_text(hint).clicked() {
+                    self.agent.open = true;
+                }
+            }
             match &self.notice {
                 Some(Notice::Info(text)) => {
                     ui.label(text);
@@ -3839,7 +3869,8 @@ impl App {
     /// Raccourcis clavier, relevés avant les widgets : sinon Espace activerait
     /// aussi le bouton qui a le focus.
     fn shortcuts(&mut self, ctx: &Context, status: Status) -> Option<Action> {
-        let asking = self.confirm.is_some() || !self.orphans.is_empty();
+        let asking =
+            self.confirm.is_some() || !self.orphans.is_empty() || self.agent.question.is_some();
         let free = !asking && !ctx.text_edit_focused() && !self.preferences.is_waiting();
         let project = &mut self.document.project;
         let editable = free && self.recording.is_none();
@@ -4042,6 +4073,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_recording();
         self.poll_calibration();
+        if !std::mem::take(&mut self.drawn) {
+            self.serve_unseen(ctx);
+        }
         self.protect();
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             if self.recording.is_some() {
@@ -4060,6 +4094,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.agent.stop();
         // Tant que la fenêtre principale, leur propriétaire, existe encore.
         self.plugins.close_windows();
         if let Some(recovery) = self.recovery.take() {
@@ -4097,6 +4132,7 @@ impl eframe::App for App {
 
 impl App {
     fn draw(&mut self, ui: &mut Ui) {
+        self.drawn = true;
         let ctx = ui.ctx().clone();
         if self.session.is_some() {
             let errors = self.media.poll(&ctx);
@@ -4137,6 +4173,7 @@ impl App {
         self.open_from_finder(&ctx);
 
         let status = self.poll_engine();
+        self.serve_agents(&ctx);
         self.finish_sampling(status.playhead);
         self.finish_slicing();
         self.follow_recording(status.playhead);
@@ -4372,6 +4409,7 @@ impl App {
         }
         self.confirm_dialog(&ctx);
         self.recovery_dialog(&ctx);
+        self.show_agents(&ctx);
 
         self.settle(&ctx);
         self.update_outside();

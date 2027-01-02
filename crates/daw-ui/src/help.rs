@@ -9,7 +9,7 @@ use crate::shortcuts::{GROUPS, Keys};
 /// Titre, puis paragraphes. Un paragraphe qui commence par un tiret est une étape.
 type Page = (Text, &'static [Text]);
 
-const PAGES: [Page; 8] = [
+const PAGES: [Page; 9] = [
     (
         Text("Premiers pas", "First steps"),
         &[
@@ -189,6 +189,43 @@ const PAGES: [Page; 8] = [
                  ou un ingénieur du son.",
                 "“One per track” gives one file per track, for another program or a \
                  sound engineer.",
+            ),
+        ],
+    ),
+    (
+        Text("Avec un agent", "With an agent"),
+        &[
+            Text(
+                "Un agent est un assistant par IA, comme Claude, qui peut agir dans un \
+                 logiciel. Il lit le projet, écrit des notes et des rythmes, mixe, écoute \
+                 le résultat et exporte.",
+                "An agent is an AI assistant, such as Claude, that can act in a program. It \
+                 reads the project, writes notes and beats, mixes, listens to the result and \
+                 exports.",
+            ),
+            Text(
+                "- Fichier, « Agents… » : cochez « Laisser un agent piloter Rustudio », et \
+                 choisissez ce qu'il peut faire.",
+                "- File, “Agents…”: tick “Let an agent control Rustudio”, and choose what it \
+                 can do.",
+            ),
+            Text(
+                "- « Copier la commande », puis ajoutez-la à votre agent comme serveur MCP.",
+                "- “Copy the command”, then add it to your agent as an MCP server.",
+            ),
+            Text(
+                "- Gardez Rustudio ouvert et demandez, par exemple : « Compose huit mesures \
+                 avec batterie et basse ».",
+                "- Keep Rustudio open and ask, for example: “Compose eight bars with drums \
+                 and bass”.",
+            ),
+            Text(
+                "Son journal dit ce qu'il a fait. « Annuler » défait toute sa tâche en une \
+                 fois. Il demande votre accord pour remplacer un fichier, et ne peut pas \
+                 ouvrir le micro.",
+                "Its journal tells what it did. “Undo” takes its whole task back in one go. It \
+                 asks for your agreement before replacing a file, and cannot open the \
+                 microphone.",
             ),
         ],
     ),
